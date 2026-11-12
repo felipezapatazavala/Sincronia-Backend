@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: sincronia-bhe-backend
+    runtime: docker
+    plan: starter
+    region: ohio
+    healthCheckPath: /health
+    envVars:
+      - key: API_SECRET_KEY
+        generateValue: true
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        value: Sincronía Salud <no-responder@tudominio.cl>
+      - key: SII_TASA_RETENCION
+        value: "0.1525"
+      - key: MAX_CONCURRENT_BROWSERS
+        value: "1"
+      - key: SII_TIMEOUT_SECONDS
+        value: "45"
