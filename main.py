@@ -331,6 +331,7 @@ async def health():
         "status": "ok",
         "service": "sincronia-bhe-backend",
         "api_key_configured": bool(os.getenv("API_SECRET_KEY", "").strip()),
+        "gmail_configured": bool(os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()),
         "resend_configured": bool(os.getenv("RESEND_API_KEY", "").strip()),
         "tasa_retencion_vigente": _tasa_retencion_actual(),
     }

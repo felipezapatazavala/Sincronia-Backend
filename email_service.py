@@ -131,6 +131,34 @@ def _construir_cuerpo_html(
 </html>"""
 
 
+async def _post_gmail_apps_script(
+    payload: dict,
+    webhook_url: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Envía el correo por HTTPS vía Google Apps Script usando la propia cuenta Gmail (sin dominio ni puertos SMTP)."""
+    if client is not None:
+        resp = await client.post(webhook_url, json=payload, follow_redirects=True)
+    else:
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as managed_client:
+            resp = await managed_client.post(webhook_url, json=payload)
+
+    if not (200 <= resp.status_code < 300):
+        return False, f"Error Gmail Apps Script ({resp.status_code}): {resp.text[:300]}"
+
+    try:
+        data = resp.json()
+    except ValueError:
+        text_lower = resp.text.lower()
+        if "<!doctype html" in text_lower or "accounts.google.com" in text_lower:
+            return False, "Gmail Apps Script devolvió una página de login; verifica que el despliegue esté en 'Cualquier persona'."
+        return True, "Correo enviado desde Gmail."
+
+    if isinstance(data, dict) and data.get("ok") is False:
+        return False, f"Error Gmail Apps Script: {data.get('error', 'Rechazado')}"
+    return True, "Correo enviado exitosamente desde tu cuenta Gmail con PDF adjunto."
+
+
 async def _post_resend(
     payload: dict,
     api_key: str,
@@ -153,7 +181,7 @@ async def _post_resend(
 
     detail = resp.text
     if resp.status_code == 403 and "testing emails" in detail.lower():
-        detail += " (Verifica tu dominio en resend.com/domains para enviar a correos externos)."
+        detail += " (Sin dominio en Resend solo envía a tu propio correo; configura GMAIL_APPS_SCRIPT_URL o verifica tu dominio)."
     return False, f"Error Resend ({resp.status_code}): {detail}"
 
 
@@ -174,10 +202,11 @@ async def enviar_boleta_por_correo(
     pdf_bytes: bytes,
     client: Optional[httpx.AsyncClient] = None,
 ) -> tuple[bool, str]:
-    """Envía la boleta oficial en PDF al paciente/apoderado con copia al profesional vía Resend."""
+    """Envía la boleta oficial en PDF al paciente/apoderado vía Gmail Apps Script (si está configurado) o Resend."""
+    gmail_webhook = os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()
     api_key = os.getenv("RESEND_API_KEY", "").strip()
-    if not api_key:
-        return False, "RESEND_API_KEY no configurada; correo omitido."
+    if not gmail_webhook and not api_key:
+        return False, "No hay servicio de correo configurado (GMAIL_APPS_SCRIPT_URL ni RESEND_API_KEY)."
 
     destinatario_limpio = destinatario.strip()
     if not destinatario_limpio:
@@ -224,6 +253,25 @@ async def enviar_boleta_por_correo(
     )
 
     nombre_archivo = f"Boleta_Oficial_SII_{folio}.pdf" if folio > 0 else "Boleta_Oficial_SII.pdf"
+    pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
+    cc_limpio = (cc_profesional or "").strip()
+    incluir_cc = bool(cc_limpio and cc_limpio.lower() != destinatario_limpio.lower())
+
+    if gmail_webhook:
+        gmail_payload = {
+            "secret": os.getenv("GMAIL_APPS_SCRIPT_SECRET", "").strip(),
+            "to": destinatario_limpio,
+            "cc": cc_limpio if incluir_cc else "",
+            "replyTo": cc_limpio if incluir_cc else "",
+            "senderName": prof_mostrar,
+            "subject": asunto,
+            "text": cuerpo_texto,
+            "html": cuerpo_html,
+            "filename": nombre_archivo,
+            "pdfBase64": pdf_b64,
+        }
+        return await _post_gmail_apps_script(gmail_payload, webhook_url=gmail_webhook, client=client)
+
     payload: dict = {
         "from": remitente,
         "to": [destinatario_limpio],
@@ -233,13 +281,12 @@ async def enviar_boleta_por_correo(
         "attachments": [
             {
                 "filename": nombre_archivo,
-                "content": base64.b64encode(pdf_bytes).decode("ascii"),
+                "content": pdf_b64,
             }
         ],
     }
 
-    cc_limpio = (cc_profesional or "").strip()
-    if cc_limpio and cc_limpio.lower() != destinatario_limpio.lower():
+    if incluir_cc:
         payload["cc"] = [cc_limpio]
         payload["reply_to"] = cc_limpio
 
@@ -251,13 +298,29 @@ async def enviar_boleta_por_correo(
 
 async def enviar_correo_prueba(
     destinatario: str,
-    asunto: str = "Prueba de conexión Resend - Sincronía BHE",
+    asunto: str = "Prueba de conexión - Sincronía BHE",
     client: Optional[httpx.AsyncClient] = None,
 ) -> tuple[bool, str]:
-    """Envía un correo simple sin adjuntos para verificar la configuración de Resend."""
+    """Envía un correo simple sin adjuntos para verificar la configuración de Gmail Apps Script o Resend."""
+    gmail_webhook = os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()
+    if gmail_webhook:
+        gmail_payload = {
+            "secret": os.getenv("GMAIL_APPS_SCRIPT_SECRET", "").strip(),
+            "to": destinatario.strip(),
+            "cc": "",
+            "replyTo": "",
+            "senderName": "Sincronía Salud",
+            "subject": asunto,
+            "text": "Conexión exitosa entre el microservicio Sincronía BHE y tu cuenta Gmail.",
+            "html": "<p>Conexión exitosa entre el microservicio <strong>Sincronía BHE</strong> y tu cuenta Gmail.</p>",
+            "filename": "",
+            "pdfBase64": "",
+        }
+        return await _post_gmail_apps_script(gmail_payload, webhook_url=gmail_webhook, client=client)
+
     api_key = os.getenv("RESEND_API_KEY", "").strip()
     if not api_key:
-        return False, "RESEND_API_KEY no configurada."
+        return False, "No hay servicio de correo configurado (GMAIL_APPS_SCRIPT_URL ni RESEND_API_KEY)."
 
     remitente = os.getenv("RESEND_FROM_EMAIL", "Sincronía APP <onboarding@resend.dev>").strip()
     payload = {

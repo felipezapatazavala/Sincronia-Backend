@@ -83,34 +83,119 @@ async def _detectar_captcha_o_bloqueo(page: Page) -> Optional[str]:
     return None
 
 
+_JS_TIENE_FORMULARIO_BHE = """() => {
+    const isVisible = (el) => {
+        if (!el || el.disabled || el.readOnly) return false;
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'input') {
+            const t = (el.type || 'text').toLowerCase();
+            if (!['text', 'number', 'search', 'email', 'tel', ''].includes(t)) return false;
+        }
+        return el.offsetParent !== null || el.getBoundingClientRect().width > 0;
+    };
+    const bySel = Array.from(document.querySelectorAll(
+        'input[name*="rut_dest" i], input[name*="rut_rec" i], input[name*="rut" i]:not([name*="emisor" i])'
+    )).some(isVisible);
+    if (bySel) return true;
+    const rows = Array.from(document.querySelectorAll('tr, .row, .form-group, div'));
+    return rows.some(row => {
+        const txt = (row.innerText || '').toLowerCase();
+        if (!txt || txt.length > 260) return false;
+        if (!txt.includes('rut destinatario') && !txt.includes('r.u.t. destinatario')) return false;
+        return Array.from(row.querySelectorAll('input')).some(isVisible);
+    });
+}"""
+
+_JS_TIENE_RADIOS_RETENCION = """() => {
+    const radios = Array.from(document.querySelectorAll('input[type="radio"]'));
+    if (radios.length === 0) return false;
+    return radios.some(rd => {
+        const txt = (rd.closest('label')?.innerText || rd.parentElement?.innerText || '').toLowerCase();
+        const name = (rd.name || '').toLowerCase();
+        return txt.includes('emisor') || txt.includes('receptor') || txt.includes('retiene')
+            || name.includes('ret') || ['1', '2'].includes(rd.value || '');
+    });
+}"""
+
+
+async def _sincronizar_pagina_activa(page: Page) -> Page:
+    """Si un clic en SII abrió una pestaña emergente, adopta la última pestaña abierta."""
+    try:
+        pages = page.context.pages
+        if pages and pages[-1] is not page and not pages[-1].is_closed():
+            new_page = pages[-1]
+            try:
+                await new_page.wait_for_load_state("domcontentloaded", timeout=8000)
+            except Exception:
+                pass
+            return new_page
+    except Exception:
+        pass
+    return page
+
+
+async def _esperar_en_frames(
+    page: Page,
+    js_predicado: str,
+    timeout_s: float = 10.0,
+    intervalo_s: float = 0.35,
+) -> tuple[bool, Page]:
+    """Espera activamente hasta que `js_predicado` devuelva true en cualquier frame o pestaña."""
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while True:
+        page = await _sincronizar_pagina_activa(page)
+        for frame in [page.main_frame, *page.frames]:
+            try:
+                if await frame.evaluate(js_predicado):
+                    return True, page
+            except Exception:
+                continue
+        if asyncio.get_running_loop().time() >= deadline:
+            return False, page
+        await asyncio.sleep(intervalo_s)
+
+
 async def _buscar_y_clicar_en_frames(
     page: Page,
     textos: list[str],
     excluir: Optional[list[str]] = None,
+    href_substrs: Optional[list[str]] = None,
 ) -> bool:
     """Busca un enlace o botón visible en cualquier frame de la página y hace clic."""
     excluir = [e.lower() for e in (excluir or [])]
     textos_lower = [t.lower() for t in textos]
+    hrefs_lower = [h.lower() for h in (href_substrs or [])]
 
     for frame in [page.main_frame, *page.frames]:
         try:
             clicked = await frame.evaluate(
-                """([textos, excluir]) => {
-                    const els = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"]'));
+                """([textos, excluir, hrefs]) => {
+                    const els = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], span[role="button"]'));
+                    const matchHref = (el) => {
+                        if (!hrefs || hrefs.length === 0) return false;
+                        const href = (el.getAttribute('href') || '').toLowerCase();
+                        return hrefs.some(h => href.includes(h));
+                    };
                     for (const el of els) {
                         const rect = el.getBoundingClientRect();
                         if (rect.width === 0 && rect.height === 0) continue;
-                        const txt = (el.innerText || el.value || '').toLowerCase().trim();
-                        if (!txt || txt.length > 90) continue;
+                        const txt = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').toLowerCase().trim();
+                        if (txt.length > 95) continue;
                         if (excluir.some(e => txt.includes(e))) continue;
-                        if (textos.some(t => txt.includes(t))) {
-                            el.click();
-                            return true;
+                        const isMatch = matchHref(el) || (txt && textos.some(t => txt.includes(t)));
+                        if (!isMatch) continue;
+                        if (txt.includes('emisor de boleta') && el.getAttribute('aria-expanded') === 'true') {
+                            continue;
                         }
+                        if (el.tagName.toLowerCase() === 'a') {
+                            el.removeAttribute('target');
+                        }
+                        el.click();
+                        return true;
                     }
                     return false;
                 }""",
-                [textos_lower, excluir],
+                [textos_lower, excluir, hrefs_lower],
             )
             if clicked:
                 return True
@@ -202,42 +287,109 @@ async def _navegar_a_emision_bhe(
     bhe_url: str,
     portal_url: str,
     timeout_ms: int,
-) -> None:
+) -> Page:
     """Navega desde la sesión autenticada hasta el formulario de Emisión por Contribuyente."""
     await page.goto(bhe_url, wait_until="domcontentloaded", timeout=timeout_ms)
-    await page.wait_for_timeout(700)
+    await page.wait_for_timeout(800)
 
     body_txt = (await page.inner_text("body")).lower()
-    if "no se encontró" in body_txt or "página no encontrada" in body_txt:
+    url_actual = page.url.lower()
+    necesita_portada = (
+        "no se encontró" in body_txt
+        or "página no encontrada" in body_txt
+        or "the requested url was rejected" in body_txt
+        or (
+            "por contribuyente" not in body_txt
+            and "emitir boleta" not in body_txt
+            and "pe_ing_bhe" not in body_txt
+            and "1039-1180" not in url_actual
+            and "bhe" not in url_actual
+        )
+    )
+    if necesita_portada:
         pasos.append("Acceso directo no disponible; navegando desde portada oficial SII")
         await page.goto(portal_url, wait_until="domcontentloaded", timeout=timeout_ms)
-        await _buscar_y_clicar_en_frames(page, ["servicios online"])
-        await page.wait_for_timeout(600)
-        await _buscar_y_clicar_en_frames(page, ["boletas de honorarios", "boleta de honorarios"])
-        await page.wait_for_timeout(800)
+        encontro_serv, page = await _esperar_en_frames(
+            page,
+            "() => (document.body?.innerText || '').toLowerCase().includes('servicios online') || (document.body?.innerText || '').toLowerCase().includes('boletas de honorarios')",
+            timeout_s=8.0,
+        )
+        if encontro_serv:
+            if await _buscar_y_clicar_en_frames(page, ["servicios online"]):
+                await page.wait_for_timeout(700)
+            await _esperar_en_frames(
+                page,
+                "() => (document.body?.innerText || '').toLowerCase().includes('boletas de honorarios') || (document.body?.innerText || '').toLowerCase().includes('boleta de honorarios')",
+                timeout_s=8.0,
+            )
+            await _buscar_y_clicar_en_frames(page, ["boletas de honorarios", "boleta de honorarios"])
+            await page.wait_for_load_state("domcontentloaded")
+            await page.wait_for_timeout(800)
 
-    for _ in range(4):
-        if await _buscar_y_clicar_en_frames(page, ["por contribuyente"]):
+    deadline = asyncio.get_running_loop().time() + min(18.0, timeout_ms / 1000.0)
+    while asyncio.get_running_loop().time() < deadline:
+        page = await _sincronizar_pagina_activa(page)
+
+        hay_form, page = await _esperar_en_frames(page, _JS_TIENE_FORMULARIO_BHE, timeout_s=0.4)
+        if hay_form:
+            return page
+        hay_radios, page = await _esperar_en_frames(page, _JS_TIENE_RADIOS_RETENCION, timeout_s=0.4)
+        if hay_radios:
+            return page
+
+        if await _buscar_y_clicar_en_frames(page, ["por contribuyente"], href_substrs=["pe_ing_bhe"]):
             pasos.append("Clic en 'Por contribuyente'")
-            break
-        if await _buscar_y_clicar_en_frames(page, ["emitir boleta de honorarios"], excluir=["emisor"]):
-            pasos.append("Clic en 'Emitir boleta de honorarios'")
-            await page.wait_for_timeout(600)
+            ok_dest, page = await _esperar_en_frames(
+                page,
+                f"() => ({_JS_TIENE_RADIOS_RETENCION})() || ({_JS_TIENE_FORMULARIO_BHE})()",
+                timeout_s=min(14.0, timeout_ms / 1000.0),
+            )
+            if ok_dest:
+                return page
             continue
+
+        if await _buscar_y_clicar_en_frames(page, ["emitir boleta de honorarios", "emitir boleta"], excluir=["emisor"]):
+            pasos.append("Clic en 'Emitir boleta de honorarios'")
+            await _esperar_en_frames(
+                page,
+                "() => (document.body?.innerText || '').toLowerCase().includes('por contribuyente') || Boolean(document.querySelector(\"a[href*='pe_ing_bhe' i]\"))",
+                timeout_s=4.5,
+            )
+            continue
+
         if await _buscar_y_clicar_en_frames(page, ["emisor de boleta"]):
             pasos.append("Expandiendo menú 'Emisor de boleta'")
             await page.wait_for_timeout(600)
+            continue
 
-    await page.wait_for_load_state("domcontentloaded")
-    await page.wait_for_timeout(800)
+        await page.wait_for_timeout(450)
+
+    return page
 
 
 async def _seleccionar_retencion(
     page: Page,
     tipo_retencion: Literal["emisor", "receptor"],
     pasos: list[str],
-) -> None:
+    timeout_ms: int = 15000,
+) -> Page:
     """Selecciona quién retiene el PPM en el paso inicial de emisión."""
+    ya_en_form, page = await _esperar_en_frames(page, _JS_TIENE_FORMULARIO_BHE, timeout_s=0.5)
+    if ya_en_form:
+        return page
+
+    hay_radios, page = await _esperar_en_frames(
+        page,
+        f"() => ({_JS_TIENE_RADIOS_RETENCION})() || ({_JS_TIENE_FORMULARIO_BHE})()",
+        timeout_s=8.0,
+    )
+    if not hay_radios:
+        return page
+
+    ya_en_form, page = await _esperar_en_frames(page, _JS_TIENE_FORMULARIO_BHE, timeout_s=0.3)
+    if ya_en_form:
+        return page
+
     target_keywords = (
         ["emisor", "contribuyente emisor"] if tipo_retencion == "emisor" else ["receptor", "tercero"]
     )
@@ -266,11 +418,15 @@ async def _seleccionar_retencion(
                 desc = "contribuyente emisor retiene PPM" if tipo_retencion == "emisor" else "receptor retiene PPM"
                 pasos.append(f"Régimen seleccionado: {desc}")
                 await _buscar_y_clicar_en_frames(page, ["continuar", "aceptar", "siguiente"])
-                await page.wait_for_load_state("domcontentloaded")
-                await page.wait_for_timeout(800)
-                return
+                _, page = await _esperar_en_frames(
+                    page,
+                    _JS_TIENE_FORMULARIO_BHE,
+                    timeout_s=min(15.0, timeout_ms / 1000.0),
+                )
+                return page
         except Exception:
             continue
+    return page
 
 
 async def _rellenar_formulario_bhe(
@@ -688,6 +844,7 @@ async def ejecutar_emision_sii(
                     locale="es-CL",
                     timezone_id="America/Santiago",
                     viewport={"width": 1280, "height": 900},
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                     accept_downloads=True,
                 )
                 page = await context.new_page()
@@ -728,7 +885,7 @@ async def ejecutar_emision_sii(
                             pasos_ejecutados=pasos,
                         )
 
-                    await _navegar_a_emision_bhe(
+                    page = await _navegar_a_emision_bhe(
                         page=page,
                         pasos=pasos,
                         bhe_url=bhe_url,
@@ -746,7 +903,12 @@ async def ejecutar_emision_sii(
                             pasos_ejecutados=pasos,
                         )
 
-                    await _seleccionar_retencion(page, tipo_retencion=tipo_retencion, pasos=pasos)
+                    page = await _seleccionar_retencion(
+                        page,
+                        tipo_retencion=tipo_retencion,
+                        pasos=pasos,
+                        timeout_ms=timeout_ms,
+                    )
 
                     rellenado = await _rellenar_formulario_bhe(
                         page=page,
@@ -766,10 +928,11 @@ async def ejecutar_emision_sii(
                             if incluir_screenshot
                             else None
                         )
+                        ultimo_paso = pasos[-1] if pasos else "sin pasos"
                         return ResultadoEmisionSII(
                             ok=False,
                             estado="formulario_no_encontrado",
-                            mensaje="No se encontró el formulario de emisión BHE en el portal SII.",
+                            mensaje=f"No se encontró el formulario de emisión BHE en el portal SII (Último paso: {ultimo_paso} | URL: {page.url}).",
                             url_final=page.url,
                             resumen_sii=resumen_sii,
                             botones_detectados=botones_sii,

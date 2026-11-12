@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -75,6 +76,38 @@ async def _mock_sii_route(route: Route) -> None:
             </body></html>""",
         )
         return
+
+    if "/bhe-menu-lento" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h1>Boletas de Honorarios</h1>
+            <a href="#" aria-expanded="true">Emisor de boleta de honorarios</a>
+            <a href="https://mock-sii.local/bhe-retencion-lento" target="_blank">Por contribuyente</a>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-retencion-lento" in url:
+        await asyncio.sleep(1.3)
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <form action="https://mock-sii.local/bhe-form-lento" method="get">
+              <label><input type="radio" name="ret" value="1"> Receptor retiene</label>
+              <label><input type="radio" name="ret" value="2"> El contribuyente emisor será quien retenga PPM</label>
+              <button type="submit">Continuar</button>
+            </form>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-form-lento" in url:
+        await asyncio.sleep(1.3)
+        # Reutiliza exactamente el formulario oficial simulado tras demora CGI
+        url = url.replace("/bhe-form-lento", "/bhe-form")
 
     if "/bhe-menu" in url:
         await route.fulfill(
@@ -274,6 +307,81 @@ class TestEmailService(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&lt;script&gt;", payload["html"])
         self.assertEqual(base64.b64decode(payload["attachments"][0]["content"]), SAMPLE_PDF)
 
+    async def test_envio_gmail_apps_script_con_pdf_y_error(self):
+        captured: list[dict] = []
+
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+
+        with patch.dict(
+            os.environ,
+            {
+                "GMAIL_APPS_SCRIPT_URL": "https://script.google.com/macros/s/demo/exec",
+                "GMAIL_APPS_SCRIPT_SECRET": "sec_123",
+                "RESEND_API_KEY": "",
+            },
+        ):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as client:
+                ok, detail = await enviar_boleta_por_correo(
+                    destinatario="apoderado@gmail.com",
+                    cc_profesional="terapeuta@gmail.com",
+                    folio=888,
+                    nombre_paciente="Lucas Silva",
+                    nombre_receptor="María Silva",
+                    rut_receptor="11111111-1",
+                    monto_bruto=47198,
+                    retencion_sii=7198,
+                    monto_liquido=40000,
+                    tasa_retencion=0.1525,
+                    glosa="Sesión terapia",
+                    nombre_profesional="Felipe Zapata",
+                    profesion_profesional="Terapeuta",
+                    pdf_bytes=SAMPLE_PDF,
+                    client=client,
+                )
+
+        self.assertTrue(ok)
+        self.assertIn("Gmail", detail)
+        self.assertEqual(len(captured), 1)
+        sent = captured[0]
+        self.assertEqual(sent["secret"], "sec_123")
+        self.assertEqual(sent["to"], "apoderado@gmail.com")
+        self.assertEqual(sent["cc"], "terapeuta@gmail.com")
+        self.assertEqual(sent["filename"], "Boleta_Oficial_SII_888.pdf")
+        self.assertEqual(base64.b64decode(sent["pdfBase64"]), SAMPLE_PDF)
+
+        def fail_handler(_: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"ok": False, "error": "Token secreto inválido."})
+
+        with patch.dict(
+            os.environ,
+            {
+                "GMAIL_APPS_SCRIPT_URL": "https://script.google.com/macros/s/demo/exec",
+                "GMAIL_APPS_SCRIPT_SECRET": "wrong",
+            },
+        ):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)) as client:
+                ok_fail, detail_fail = await enviar_boleta_por_correo(
+                    destinatario="apoderado@gmail.com",
+                    cc_profesional=None,
+                    folio=888,
+                    nombre_paciente="Lucas Silva",
+                    nombre_receptor="María Silva",
+                    rut_receptor="11111111-1",
+                    monto_bruto=47198,
+                    retencion_sii=7198,
+                    monto_liquido=40000,
+                    tasa_retencion=0.1525,
+                    glosa="Sesión terapia",
+                    nombre_profesional="Felipe Zapata",
+                    profesion_profesional="Terapeuta",
+                    pdf_bytes=SAMPLE_PDF,
+                    client=client,
+                )
+        self.assertFalse(ok_fail)
+        self.assertIn("Token secreto inválido", detail_fail)
+
     async def test_cc_no_duplicado_si_coincide_con_destinatario(self):
         captured: list[dict] = []
 
@@ -376,6 +484,24 @@ class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(res_captcha.ok)
             self.assertEqual(res_captcha.estado, "requiere_captcha")
+
+    async def test_navegacion_lenta_con_target_blank_y_acordeon_abierto(self):
+        with patch("sii_automator.async_playwright", _patched_async_playwright):
+            res_lento = await ejecutar_emision_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret123",
+                rut_receptor="12345678-5",
+                nombre_receptor="Juan Pérez",
+                direccion_receptor="Av. Providencia 123",
+                monto_bruto=47198,
+                glosa="Atención psicológica",
+                modo_borrador=True,
+                sii_login_url=f"{self.base_url}/login",
+                sii_bhe_url=f"{self.base_url}/bhe-menu-lento",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_lento.ok, res_lento.mensaje)
+            self.assertEqual(res_lento.estado, "borrador_listo")
 
 
 class TestApiEndpoints(unittest.TestCase):
