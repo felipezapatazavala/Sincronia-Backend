@@ -14,7 +14,7 @@ from playwright.async_api import Route, async_playwright
 import main
 from email_service import enviar_boleta_por_correo, formatear_clp
 from rut_utils import calcular_montos_bhe, es_rut_valido, formatear_rut_api, formatear_rut_visual
-from sii_automator import ResultadoEmisionSII, ejecutar_emision_sii
+from sii_automator import ResultadoAnulacionSII, ResultadoEmisionSII, ejecutar_anulacion_sii, ejecutar_emision_sii
 
 SAMPLE_PDF = (
     b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
@@ -116,6 +116,75 @@ async def _mock_sii_route(route: Route) -> None:
             body="""<!doctype html><html><body>
             <h1>Boletas de Honorarios</h1>
             <a href="https://mock-sii.local/bhe-retencion">Por contribuyente</a>
+            <a href="#" onclick="document.getElementById('sub-anula').style.display='block'; return false;">Anulación y observación de boletas emitidas</a>
+            <div id="sub-anula" style="display:none">
+              <a href="https://mock-sii.local/bhe-anular-form">Anular boletas emitidas</a>
+            </div>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-anular-form" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h2>Anular Boleta de Honorarios Electrónica</h2>
+            <form action="https://mock-sii.local/bhe-anular-confirmar" method="get">
+              <table>
+                <tr><td>Número de Boleta (Folio)</td><td><input name="folio" /></td></tr>
+              </table>
+              <button type="submit">Buscar</button>
+            </form>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-anular-confirmar" in url:
+        es_vca = "folio=8888" in url
+        es_ya = "folio=7777" in url
+        if es_ya:
+            await route.fulfill(
+                status=200,
+                content_type="text/html; charset=utf-8",
+                body="<!doctype html><html><body><p>La Boleta N° 7777 ya se encuentra anulada.</p></body></html>",
+            )
+            return
+        next_action = "https://mock-sii.local/bhe-anular-vca" if es_vca else "https://mock-sii.local/bhe-anular-ok"
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body=f"""<!doctype html><html><body>
+            <h2>Confirmar Anulación de Boleta</h2>
+            <form action="{next_action}" method="get">
+              <label><input type="radio" name="motivo" value="1"> No se efectuó el pago de los servicios</label><br/>
+              <label><input type="radio" name="motivo" value="2"> No se efectuó la prestación de los servicios</label><br/>
+              <label><input type="radio" name="motivo" value="3"> Error en la digitación</label><br/>
+              <button type="submit">Confirmar Anulación</button>
+            </form>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-anular-ok" in url:
+        motivo_txt = "Error en la digitación" if "motivo=3" in url else ("No se efectuó el pago" if "motivo=1" in url else "Otra")
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body=f"""<!doctype html><html><body>
+            <h2>Anulación Confirmada</h2>
+            <p>La Boleta de Honorarios Electrónica ha sido anulada con éxito. Motivo registrado: {motivo_txt}.</p>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-anular-vca" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h2>Solicitud de Anulación Ingresada</h2>
+            <p>Solicitud de anulación registrada. Queda en estado Vigentes con Solicitud de Anulación (VCA) pendiente de confirmación del receptor.</p>
             </body></html>""",
         )
         return
@@ -503,6 +572,63 @@ class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res_lento.ok, res_lento.mensaje)
             self.assertEqual(res_lento.estado, "borrador_listo")
 
+    async def test_anulacion_bhe_inmediata_y_vca(self):
+        with patch("sii_automator.async_playwright", _patched_async_playwright):
+            res_anulada = await ejecutar_anulacion_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret123",
+                folio=4521,
+                motivo="error_digitacion",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_bhe_url=f"{self.base_url}/bhe-menu",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_anulada.ok, res_anulada.mensaje)
+            self.assertEqual(res_anulada.estado, "anulada")
+            self.assertFalse(res_anulada.requiere_confirmacion_receptor)
+            self.assertIn("Error en la digitación", res_anulada.resumen_sii)
+
+            res_borrador = await ejecutar_anulacion_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret123",
+                folio=4521,
+                motivo="no_pago",
+                modo_borrador=True,
+                sii_login_url=f"{self.base_url}/login",
+                sii_bhe_url=f"{self.base_url}/bhe-menu",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_borrador.ok, res_borrador.mensaje)
+            self.assertEqual(res_borrador.estado, "borrador_listo")
+
+            res_vca = await ejecutar_anulacion_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret123",
+                folio=8888,
+                motivo="no_prestacion",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_bhe_url=f"{self.base_url}/bhe-menu",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_vca.ok, res_vca.mensaje)
+            self.assertEqual(res_vca.estado, "solicitud_anulacion_pendiente")
+            self.assertTrue(res_vca.requiere_confirmacion_receptor)
+
+            res_ya = await ejecutar_anulacion_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret123",
+                folio=7777,
+                motivo="error_digitacion",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_bhe_url=f"{self.base_url}/bhe-menu",
+                sii_portal_url=self.base_url,
+            )
+            self.assertFalse(res_ya.ok)
+            self.assertEqual(res_ya.estado, "ya_anulada")
+
 
 class TestApiEndpoints(unittest.TestCase):
     def setUp(self):
@@ -643,6 +769,54 @@ class TestApiEndpoints(unittest.TestCase):
             self.assertIsNotNone(final_body)
             self.assertEqual(final_body["estado"], "completado")
             self.assertEqual(final_body["resultado"]["folio"], 777)
+
+    def test_endpoint_anular_bhe(self):
+        mock_anular = AsyncMock(
+            return_value=ResultadoAnulacionSII(
+                ok=True,
+                estado="anulada",
+                mensaje="Boleta N° 4521 anulada exitosamente ante el SII.",
+                folio=4521,
+                motivo="error_digitacion",
+                requiere_confirmacion_receptor=False,
+                url_final="https://loa.sii.cl/anulada",
+                pasos_ejecutados=["ok"],
+            )
+        )
+        with (
+            patch.dict(os.environ, {"API_SECRET_KEY": "supersecret"}),
+            patch("main.ejecutar_anulacion_sii", mock_anular),
+        ):
+            r_no_key = self.client.post(
+                "/api/v1/bhe/anular",
+                json={"rutEmisor": "11.111.111-1", "clave": "123", "folio": 4521},
+            )
+            self.assertEqual(r_no_key.status_code, 401)
+
+            r_bad_rut = self.client.post(
+                "/api/v1/bhe/anular",
+                headers={"X-API-Key": "supersecret"},
+                json={"rutEmisor": "11.111.111-9", "clave": "123", "folio": 4521},
+            )
+            self.assertEqual(r_bad_rut.status_code, 422)
+
+            r_ok = self.client.post(
+                "/api/v1/bhe/anular",
+                headers={"X-API-Key": "supersecret"},
+                json={
+                    "rutEmisor": "11.111.111-1",
+                    "clave": "secret",
+                    "folio": 4521,
+                    "motivo": "error_digitacion",
+                    "modoBorrador": False,
+                },
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            body = r_ok.json()
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["estado"], "anulada")
+            self.assertEqual(body["folio"], 4521)
+            self.assertFalse(body["requiere_confirmacion_receptor"])
 
 
 if __name__ == "__main__":

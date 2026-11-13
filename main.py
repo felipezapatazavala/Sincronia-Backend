@@ -12,7 +12,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from email_service import enviar_boleta_por_correo, enviar_correo_prueba
 from rut_utils import calcular_montos_bhe, es_rut_valido, formatear_rut_api
-from sii_automator import ejecutar_emision_sii
+from sii_automator import ejecutar_anulacion_sii, ejecutar_emision_sii
 
 load_dotenv()
 
@@ -150,6 +150,42 @@ class AsyncJobResponse(BaseModel):
 class EmailTestRequest(BaseModel):
     destinatario: str
     asunto: str = "Prueba de conexión Resend - Sincronía BHE"
+
+
+class BHEAnularRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    rut_emisor: str = Field(validation_alias=AliasChoices("rut_emisor", "rutEmisor"))
+    clave_tributaria: str = Field(
+        min_length=1,
+        validation_alias=AliasChoices("clave_tributaria", "claveTributaria", "clave"),
+    )
+    folio: int = Field(gt=0)
+    motivo: Literal["error_digitacion", "no_pago", "no_prestacion"] = Field(default="error_digitacion")
+    modo_borrador: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("modo_borrador", "modoBorrador"),
+    )
+    incluir_screenshot: Optional[bool] = Field(
+        default=None,
+        validation_alias=AliasChoices("incluir_screenshot", "incluirScreenshot"),
+    )
+
+
+class BHEAnularResponse(BaseModel):
+    ok: bool
+    estado: str
+    mensaje: str
+    folio: Optional[int] = None
+    motivo: str = "error_digitacion"
+    requiere_confirmacion_receptor: bool = False
+    url_final: str = ""
+    resumen_sii: str = ""
+    botones_detectados: list[str] = Field(default_factory=list)
+    campos_formulario: list[dict] = Field(default_factory=list)
+    alertas_sii: list[str] = Field(default_factory=list)
+    pasos_ejecutados: list[str] = Field(default_factory=list)
+    screenshot_base64: Optional[str] = None
 
 
 _IDEMPOTENCY_CACHE: dict[str, tuple[float, BHEEmitirResponse]] = {}
@@ -415,3 +451,40 @@ async def probar_resend(
     _verificar_api_key(x_api_key, authorization)
     ok, detalle = await enviar_correo_prueba(destinatario=req.destinatario, asunto=req.asunto)
     return {"ok": ok, "detalle": detalle}
+
+
+@app.post("/api/v1/bhe/anular", response_model=BHEAnularResponse)
+async def anular_bhe(
+    req: BHEAnularRequest,
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    _verificar_api_key(x_api_key, authorization)
+    if not es_rut_valido(req.rut_emisor):
+        raise HTTPException(status_code=422, detail="El RUT del profesional emisor no es válido (Módulo 11).")
+
+    rut_emisor_fmt = formatear_rut_api(req.rut_emisor)
+    incluir_shot = req.incluir_screenshot if req.incluir_screenshot is not None else req.modo_borrador
+    resultado = await ejecutar_anulacion_sii(
+        rut_emisor=rut_emisor_fmt,
+        clave_tributaria=req.clave_tributaria,
+        folio=req.folio,
+        motivo=req.motivo,
+        modo_borrador=req.modo_borrador,
+        incluir_screenshot=incluir_shot,
+    )
+    return BHEAnularResponse(
+        ok=resultado.ok,
+        estado=resultado.estado,
+        mensaje=resultado.mensaje,
+        folio=resultado.folio,
+        motivo=resultado.motivo,
+        requiere_confirmacion_receptor=resultado.requiere_confirmacion_receptor,
+        url_final=resultado.url_final,
+        resumen_sii=resultado.resumen_sii,
+        botones_detectados=resultado.botones_detectados,
+        campos_formulario=resultado.campos_formulario,
+        alertas_sii=resultado.alertas_sii,
+        pasos_ejecutados=resultado.pasos_ejecutados,
+        screenshot_base64=resultado.screenshot_base64,
+    )

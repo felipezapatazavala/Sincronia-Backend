@@ -50,6 +50,23 @@ class ResultadoEmisionSII:
     screenshot_base64: Optional[str] = None
 
 
+@dataclass
+class ResultadoAnulacionSII:
+    ok: bool
+    estado: str
+    mensaje: str
+    folio: Optional[int] = None
+    motivo: str = "error_digitacion"
+    requiere_confirmacion_receptor: bool = False
+    url_final: str = ""
+    resumen_sii: str = ""
+    botones_detectados: list[str] = field(default_factory=list)
+    campos_formulario: list[dict] = field(default_factory=list)
+    alertas_sii: list[str] = field(default_factory=list)
+    pasos_ejecutados: list[str] = field(default_factory=list)
+    screenshot_base64: Optional[str] = None
+
+
 async def _detectar_captcha_o_bloqueo(page: Page) -> Optional[str]:
     """Detecta si el SII presentó un CAPTCHA o verificación anti-bot (sin intentar evadirlo)."""
     captcha_selectors = (
@@ -114,6 +131,39 @@ _JS_TIENE_RADIOS_RETENCION = """() => {
         const name = (rd.name || '').toLowerCase();
         return txt.includes('emisor') || txt.includes('receptor') || txt.includes('retiene')
             || name.includes('ret') || ['1', '2'].includes(rd.value || '');
+    });
+}"""
+
+_JS_TIENE_FORMULARIO_ANULACION = """() => {
+    const isVisible = (el) => {
+        if (!el || el.disabled || el.readOnly) return false;
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'input') {
+            const t = (el.type || 'text').toLowerCase();
+            if (!['text', 'number', 'search', ''].includes(t)) return false;
+        }
+        return el.offsetParent !== null || el.getBoundingClientRect().width > 0;
+    };
+    const byAttr = Array.from(document.querySelectorAll('input')).some(el => {
+        if (!isVisible(el)) return false;
+        const key = ((el.name || '') + ' ' + (el.id || '')).toLowerCase();
+        return key.includes('folio') || key.includes('num_bol') || key.includes('n_bol') || key.includes('nro_bol') || key.includes('boleta');
+    });
+    if (byAttr) return true;
+    const rows = Array.from(document.querySelectorAll('tr, .row, .form-group, div'));
+    return rows.some(row => {
+        const txt = (row.innerText || '').toLowerCase();
+        if (!txt || txt.length > 260) return false;
+        if (
+            !txt.includes('folio')
+            && !txt.includes('número de boleta')
+            && !txt.includes('numero de boleta')
+            && !txt.includes('n° de boleta')
+            && !txt.includes('n° boleta')
+        ) {
+            return false;
+        }
+        return Array.from(row.querySelectorAll('input')).some(isVisible);
     });
 }"""
 
@@ -281,14 +331,14 @@ async def _autenticar_en_sii(
     return True, "ok"
 
 
-async def _navegar_a_emision_bhe(
+async def _abrir_portada_bhe_si_necesario(
     page: Page,
     pasos: list[str],
     bhe_url: str,
     portal_url: str,
     timeout_ms: int,
 ) -> Page:
-    """Navega desde la sesión autenticada hasta el formulario de Emisión por Contribuyente."""
+    """Abre el portal de Boletas de Honorarios (con respaldo desde portada SII si el acceso directo falla)."""
     await page.goto(bhe_url, wait_until="domcontentloaded", timeout=timeout_ms)
     await page.wait_for_timeout(800)
 
@@ -301,6 +351,8 @@ async def _navegar_a_emision_bhe(
         or (
             "por contribuyente" not in body_txt
             and "emitir boleta" not in body_txt
+            and "anular boleta" not in body_txt
+            and "anulaci" not in body_txt
             and "pe_ing_bhe" not in body_txt
             and "1039-1180" not in url_actual
             and "bhe" not in url_actual
@@ -325,6 +377,18 @@ async def _navegar_a_emision_bhe(
             await _buscar_y_clicar_en_frames(page, ["boletas de honorarios", "boleta de honorarios"])
             await page.wait_for_load_state("domcontentloaded")
             await page.wait_for_timeout(800)
+    return page
+
+
+async def _navegar_a_emision_bhe(
+    page: Page,
+    pasos: list[str],
+    bhe_url: str,
+    portal_url: str,
+    timeout_ms: int,
+) -> Page:
+    """Navega desde la sesión autenticada hasta el formulario de Emisión por Contribuyente."""
+    page = await _abrir_portada_bhe_si_necesario(page, pasos, bhe_url, portal_url, timeout_ms)
 
     deadline = asyncio.get_running_loop().time() + min(18.0, timeout_ms / 1000.0)
     while asyncio.get_running_loop().time() < deadline:
@@ -353,6 +417,62 @@ async def _navegar_a_emision_bhe(
             await _esperar_en_frames(
                 page,
                 "() => (document.body?.innerText || '').toLowerCase().includes('por contribuyente') || Boolean(document.querySelector(\"a[href*='pe_ing_bhe' i]\"))",
+                timeout_s=4.5,
+            )
+            continue
+
+        if await _buscar_y_clicar_en_frames(page, ["emisor de boleta"]):
+            pasos.append("Expandiendo menú 'Emisor de boleta'")
+            await page.wait_for_timeout(600)
+            continue
+
+        await page.wait_for_timeout(450)
+
+    return page
+
+
+async def _navegar_a_anulacion_bhe(
+    page: Page,
+    pasos: list[str],
+    bhe_url: str,
+    portal_url: str,
+    timeout_ms: int,
+) -> Page:
+    """Navega desde la sesión autenticada hasta el formulario de Anulación de Boletas Emitidas."""
+    page = await _abrir_portada_bhe_si_necesario(page, pasos, bhe_url, portal_url, timeout_ms)
+
+    deadline = asyncio.get_running_loop().time() + min(18.0, timeout_ms / 1000.0)
+    while asyncio.get_running_loop().time() < deadline:
+        page = await _sincronizar_pagina_activa(page)
+
+        hay_form, page = await _esperar_en_frames(page, _JS_TIENE_FORMULARIO_ANULACION, timeout_s=0.4)
+        if hay_form:
+            return page
+
+        if await _buscar_y_clicar_en_frames(
+            page,
+            ["anular boletas emitidas", "anular boleta emitida", "anular boleta", "anular por contribuyente"],
+            excluir=["anulación y observación", "anulacion y observacion", "observaci", "manual", "ayuda", "emisor"],
+            href_substrs=["anula"],
+        ):
+            pasos.append("Clic en 'Anular boletas emitidas'")
+            ok_dest, page = await _esperar_en_frames(
+                page,
+                _JS_TIENE_FORMULARIO_ANULACION,
+                timeout_s=min(14.0, timeout_ms / 1000.0),
+            )
+            if ok_dest:
+                return page
+            continue
+
+        if await _buscar_y_clicar_en_frames(
+            page,
+            ["anulación y observación", "anulacion y observacion", "anulación de boletas", "anulacion de boletas"],
+        ):
+            pasos.append("Expandiendo menú 'Anulación y observación de boletas'")
+            await _esperar_en_frames(
+                page,
+                "() => (document.body?.innerText || '').toLowerCase().includes('anular boleta') || Boolean(document.querySelector(\"a[href*='anula' i]\"))",
                 timeout_s=4.5,
             )
             continue
@@ -799,28 +919,17 @@ async def _capturar_pdf_oficial(page: Page, pasos: list[str]) -> tuple[bytes, bo
             pass
 
 
-async def ejecutar_emision_sii(
+async def _ejecutar_con_sesion_sii(
     rut_emisor: str,
     clave_tributaria: str,
-    rut_receptor: str,
-    monto_bruto: int,
-    glosa: str,
-    nombre_receptor: str = "",
-    direccion_receptor: str = "",
-    region_receptor: str = "",
-    comuna_receptor: str = "",
-    tipo_retencion: Literal["emisor", "receptor"] = "emisor",
-    modo_borrador: bool = True,
-    incluir_screenshot: bool = False,
-    sii_login_url: Optional[str] = None,
-    sii_bhe_url: Optional[str] = None,
-    sii_portal_url: Optional[str] = None,
-) -> ResultadoEmisionSII:
-    """Ejecuta el flujo completo de emisión de BHE ante el SII usando Chromium headless."""
-    pasos: list[str] = []
+    pasos: list[str],
+    sii_login_url: Optional[str],
+    incluir_screenshot: bool,
+    resultado_error_fn,
+    operacion_fn,
+):
+    """Abre navegador Chromium autenticado en el SII bajo el semáforo global y ejecuta `operacion_fn`."""
     login_url = (sii_login_url or os.getenv("SII_LOGIN_URL") or DEFAULT_SII_LOGIN_URL).strip()
-    bhe_url = (sii_bhe_url or os.getenv("SII_BHE_URL") or DEFAULT_SII_BHE_URL).strip()
-    portal_url = (sii_portal_url or os.getenv("SII_PORTAL_URL") or DEFAULT_SII_PORTAL_URL).strip()
     timeout_ms = max(10, int(os.getenv("SII_TIMEOUT_SECONDS", "45"))) * 1000
 
     semaphore = _get_browser_semaphore()
@@ -870,173 +979,22 @@ async def ejecutar_emision_sii(
                     )
                     if not autenticado:
                         if auth_estado == "requiere_captcha":
-                            return ResultadoEmisionSII(
-                                ok=False,
-                                estado="requiere_captcha",
-                                mensaje="El SII solicitó verificación humana (CAPTCHA). Intenta nuevamente más tarde o emite manualmente.",
-                                url_final=page.url,
-                                pasos_ejecutados=pasos,
+                            return resultado_error_fn(
+                                "requiere_captcha",
+                                "El SII solicitó verificación humana (CAPTCHA). Intenta nuevamente más tarde.",
+                                page.url,
+                                alertas_sii,
+                                None,
                             )
-                        return ResultadoEmisionSII(
-                            ok=False,
-                            estado="error_autenticacion",
-                            mensaje="RUT o Clave Tributaria rechazados por el SII.",
-                            url_final=page.url,
-                            pasos_ejecutados=pasos,
+                        return resultado_error_fn(
+                            "error_autenticacion",
+                            "RUT o Clave Tributaria rechazados por el SII.",
+                            page.url,
+                            alertas_sii,
+                            None,
                         )
 
-                    page = await _navegar_a_emision_bhe(
-                        page=page,
-                        pasos=pasos,
-                        bhe_url=bhe_url,
-                        portal_url=portal_url,
-                        timeout_ms=timeout_ms,
-                    )
-
-                    captcha_nav = await _detectar_captcha_o_bloqueo(page)
-                    if captcha_nav:
-                        return ResultadoEmisionSII(
-                            ok=False,
-                            estado="requiere_captcha",
-                            mensaje=captcha_nav,
-                            url_final=page.url,
-                            pasos_ejecutados=pasos,
-                        )
-
-                    page = await _seleccionar_retencion(
-                        page,
-                        tipo_retencion=tipo_retencion,
-                        pasos=pasos,
-                        timeout_ms=timeout_ms,
-                    )
-
-                    rellenado = await _rellenar_formulario_bhe(
-                        page=page,
-                        rut_receptor=rut_receptor,
-                        nombre_receptor=nombre_receptor,
-                        direccion_receptor=direccion_receptor,
-                        region_receptor=region_receptor,
-                        comuna_receptor=comuna_receptor,
-                        monto_bruto=monto_bruto,
-                        glosa=glosa,
-                        pasos=pasos,
-                    )
-                    if not rellenado:
-                        resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
-                        captura = (
-                            base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
-                            if incluir_screenshot
-                            else None
-                        )
-                        ultimo_paso = pasos[-1] if pasos else "sin pasos"
-                        return ResultadoEmisionSII(
-                            ok=False,
-                            estado="formulario_no_encontrado",
-                            mensaje=f"No se encontró el formulario de emisión BHE en el portal SII (Último paso: {ultimo_paso} | URL: {page.url}).",
-                            url_final=page.url,
-                            resumen_sii=resumen_sii,
-                            botones_detectados=botones_sii,
-                            campos_formulario=campos_sii,
-                            alertas_sii=alertas_sii,
-                            pasos_ejecutados=pasos,
-                            screenshot_base64=captura,
-                        )
-
-                    alertas_antes = len(alertas_sii)
-                    await _buscar_y_clicar_en_frames(
-                        page,
-                        ["confirmar emisión", "confirmar emision", "confirmar", "continuar", "borrador", "siguiente"],
-                    )
-                    await page.wait_for_load_state("domcontentloaded")
-                    await page.wait_for_timeout(1200)
-
-                    resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
-                    nuevas_alertas = alertas_sii[alertas_antes:]
-                    sigue_en_formulario = any(
-                        "confirmar emisi" in b.lower() for b in botones_sii
-                    ) and any("prestaci" in resumen_sii.lower() for _ in [1])
-
-                    if nuevas_alertas or sigue_en_formulario:
-                        png_bytes = await page.screenshot(full_page=True)
-                        _guardar_preview_local_si_corresponde(png_bytes)
-                        captura = base64.b64encode(png_bytes).decode("ascii") if incluir_screenshot else None
-                        motivo = "; ".join(nuevas_alertas) if nuevas_alertas else "El SII mantuvo el formulario sin avanzar al borrador."
-                        return ResultadoEmisionSII(
-                            ok=False,
-                            estado="error_validacion_formulario",
-                            mensaje=f"Validación SII en formulario: {motivo}",
-                            url_final=page.url,
-                            resumen_sii=resumen_sii,
-                            botones_detectados=botones_sii,
-                            campos_formulario=campos_sii,
-                            alertas_sii=alertas_sii,
-                            pasos_ejecutados=pasos,
-                            screenshot_base64=captura,
-                        )
-
-                    pasos.append("Borrador generado en el SII")
-
-                    if modo_borrador:
-                        png_bytes = await page.screenshot(full_page=True)
-                        _guardar_preview_local_si_corresponde(png_bytes)
-                        captura = base64.b64encode(png_bytes).decode("ascii") if incluir_screenshot else None
-                        return ResultadoEmisionSII(
-                            ok=True,
-                            estado="borrador_listo",
-                            mensaje="Prueba exitosa hasta borrador (sin emitir boleta real).",
-                            url_final=page.url,
-                            resumen_sii=resumen_sii,
-                            botones_detectados=botones_sii,
-                            campos_formulario=campos_sii,
-                            alertas_sii=alertas_sii,
-                            pasos_ejecutados=pasos,
-                            screenshot_base64=captura,
-                        )
-
-                    emitido = await _buscar_y_clicar_en_frames(
-                        page,
-                        ["emitir boleta", "emitir"],
-                        excluir=["emisor"],
-                    )
-                    if not emitido:
-                        captura = (
-                            base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
-                            if incluir_screenshot
-                            else None
-                        )
-                        return ResultadoEmisionSII(
-                            ok=False,
-                            estado="boton_emitir_no_encontrado",
-                            mensaje="No se encontró el botón definitivo de emisión en el borrador SII.",
-                            url_final=page.url,
-                            pasos_ejecutados=pasos,
-                            screenshot_base64=captura,
-                        )
-
-                    await page.wait_for_load_state("domcontentloaded")
-                    await page.wait_for_timeout(1200)
-                    pasos.append("Boleta confirmada y emitida ante el SII")
-
-                    folio, codigo_verificacion = await _extraer_folio_y_verificacion(page)
-                    captura = (
-                        base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
-                        if incluir_screenshot
-                        else None
-                    )
-                    pdf_bytes, pdf_oficial = await _capturar_pdf_oficial(page, pasos)
-
-                    return ResultadoEmisionSII(
-                        ok=True,
-                        estado="emitida",
-                        mensaje=f"Boleta N° {folio or 'S/N'} emitida exitosamente.",
-                        folio=folio,
-                        pdf_bytes=pdf_bytes,
-                        pdf_es_oficial_sii=pdf_oficial,
-                        url_final=page.url,
-                        codigo_verificacion=codigo_verificacion,
-                        pasos_ejecutados=pasos,
-                        screenshot_base64=captura,
-                    )
+                    return await operacion_fn(page, alertas_sii, timeout_ms)
                 except Exception as inner_err:
                     captura_err = None
                     url_err = ""
@@ -1048,13 +1006,12 @@ async def ejecutar_emision_sii(
                                 captura_err = base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
                     except Exception:
                         pass
-                    return ResultadoEmisionSII(
-                        ok=False,
-                        estado="error_automatizacion",
-                        mensaje=f"{type(inner_err).__name__}: {inner_err}",
-                        url_final=url_err,
-                        pasos_ejecutados=pasos,
-                        screenshot_base64=captura_err,
+                    return resultado_error_fn(
+                        "error_automatizacion",
+                        f"{type(inner_err).__name__}: {inner_err}",
+                        url_err,
+                        alertas_sii,
+                        captura_err,
                     )
                 finally:
                     if context:
@@ -1062,10 +1019,620 @@ async def ejecutar_emision_sii(
                     if browser:
                         await browser.close()
         except Exception as outer_err:
+            return resultado_error_fn(
+                "error_navegador",
+                f"{type(outer_err).__name__}: {outer_err}",
+                "",
+                [],
+                None,
+            )
+
+
+async def _rellenar_folio_y_motivo_anulacion(
+    page: Page,
+    folio: int,
+    motivo: Literal["error_digitacion", "no_pago", "no_prestacion"],
+    pasos: list[str],
+) -> tuple[bool, bool]:
+    """Completa folio y motivo (si los campos están en pantalla). Devuelve (folio_ingresado, motivo_marcado)."""
+    motivo_cfg = {
+        "error_digitacion": {"incluir": ["digitaci", "error en los datos", "error"], "excluir": [], "pref": "3"},
+        "no_pago": {"incluir": ["pago", "no se efectuó el pago", "no se efectuo el pago"], "excluir": ["prestaci"], "pref": "1"},
+        "no_prestacion": {"incluir": ["prestaci", "servicio"], "excluir": ["pago"], "pref": "2"},
+    }[motivo]
+
+    folio_ok = False
+    motivo_ok = False
+
+    for frame in [page.main_frame, *page.frames]:
+        try:
+            res = await frame.evaluate(
+                """([folioStr, incluir, excluir, prefVal]) => {
+                    const isVisible = (el) => {
+                        if (!el || el.disabled || el.readOnly) return false;
+                        return el.offsetParent !== null || el.getBoundingClientRect().width > 0;
+                    };
+                    const setVal = (el, val) => {
+                        el.focus();
+                        el.value = val;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.dispatchEvent(new Event('blur', { bubbles: true }));
+                    };
+
+                    let folioFound = false;
+                    let folioIn = Array.from(document.querySelectorAll(
+                        'input[name*="folio" i], input[id*="folio" i], input[name*="num_bol" i], input[name*="n_bol" i], input[name*="nro_bol" i], input[name*="boleta" i]'
+                    )).find(el => isVisible(el) && ['text', 'number', 'search', ''].includes((el.type || 'text').toLowerCase()));
+
+                    if (!folioIn) {
+                        const rows = Array.from(document.querySelectorAll('tr, .row, .form-group, div'));
+                        for (const row of rows) {
+                            const txt = (row.innerText || '').toLowerCase();
+                            if (!txt || txt.length > 260) continue;
+                            if (txt.includes('folio') || txt.includes('número de boleta') || txt.includes('numero de boleta') || txt.includes('n° boleta') || txt.includes('n° de boleta')) {
+                                folioIn = Array.from(row.querySelectorAll('input')).find(el => isVisible(el) && ['text', 'number', 'search', ''].includes((el.type || 'text').toLowerCase()));
+                                if (folioIn) break;
+                            }
+                        }
+                    }
+
+                    if (folioIn) {
+                        setVal(folioIn, folioStr);
+                        folioFound = true;
+                    }
+
+                    let motivoFound = false;
+                    const radios = Array.from(document.querySelectorAll('input[type="radio"]')).filter(el => !el.disabled);
+                    if (radios.length > 0) {
+                        for (const rd of radios) {
+                            const rowTxt = (rd.closest('label')?.innerText || rd.closest('tr')?.innerText || rd.parentElement?.innerText || '').toLowerCase();
+                            if (excluir.some(ex => rowTxt.includes(ex))) continue;
+                            if (incluir.some(k => rowTxt.includes(k))) {
+                                rd.checked = true;
+                                rd.click();
+                                rd.dispatchEvent(new Event('change', { bubbles: true }));
+                                motivoFound = true;
+                                break;
+                            }
+                        }
+                        if (!motivoFound) {
+                            const byVal = radios.find(rd => rd.value === prefVal);
+                            if (byVal) {
+                                byVal.checked = true;
+                                byVal.click();
+                                byVal.dispatchEvent(new Event('change', { bubbles: true }));
+                                motivoFound = true;
+                            }
+                        }
+                    }
+
+                    if (!motivoFound) {
+                        const selects = Array.from(document.querySelectorAll('select')).filter(isVisible);
+                        for (const sel of selects) {
+                            const opt = Array.from(sel.options).find(o => {
+                                const t = (o.text || '').toLowerCase();
+                                return !excluir.some(ex => t.includes(ex)) && incluir.some(k => t.includes(k));
+                            });
+                            if (opt) {
+                                sel.value = opt.value;
+                                sel.dispatchEvent(new Event('change', { bubbles: true }));
+                                motivoFound = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    return { folioFound, motivoFound };
+                }""",
+                [str(folio), motivo_cfg["incluir"], motivo_cfg["excluir"], motivo_cfg["pref"]],
+            )
+            if res.get("folioFound"):
+                folio_ok = True
+            if res.get("motivoFound"):
+                motivo_ok = True
+        except Exception:
+            continue
+
+    if folio_ok:
+        pasos.append(f"Folio N° {folio} ingresado en el formulario de anulación SII")
+    if motivo_ok:
+        pasos.append(f"Motivo de anulación seleccionado ({motivo})")
+    return folio_ok, motivo_ok
+
+
+def _evaluar_texto_resultado_anulacion(
+    resumen_sii: str,
+    alertas_sii: list[str],
+    folio: int,
+    motivo: str,
+    url_final: str,
+    botones_sii: list[str],
+    campos_sii: list[dict],
+    pasos: list[str],
+    captura: Optional[str],
+) -> ResultadoAnulacionSII:
+    """Clasifica la respuesta final del SII tras intentar anular una boleta."""
+    texto_eval = (resumen_sii + "\n" + "\n".join(alertas_sii)).lower()
+
+    if any(
+        kw in texto_eval
+        for kw in (
+            "solicitud de anulación",
+            "solicitud de anulacion",
+            "vigentes con solicitud",
+            "pendiente de confirmación",
+            "confirmación del receptor",
+            "aceptación del receptor",
+        )
+    ):
+        return ResultadoAnulacionSII(
+            ok=True,
+            estado="solicitud_anulacion_pendiente",
+            mensaje=f"Solicitud de anulación ingresada para la Boleta N° {folio}. Queda pendiente de confirmación del receptor en el SII (VCA).",
+            folio=folio,
+            motivo=motivo,
+            requiere_confirmacion_receptor=True,
+            url_final=url_final,
+            resumen_sii=resumen_sii,
+            botones_detectados=botones_sii,
+            campos_formulario=campos_sii,
+            alertas_sii=alertas_sii,
+            pasos_ejecutados=pasos,
+            screenshot_base64=captura,
+        )
+
+    if any(
+        kw in texto_eval
+        for kw in (
+            "ha sido anulada",
+            "boleta anulada",
+            "anulación exitosa",
+            "anulacion exitosa",
+            "anulada exitosamente",
+            "anulada con éxito",
+            "anulada con exito",
+            "fue anulada",
+            "confirmada la anulación",
+        )
+    ):
+        return ResultadoAnulacionSII(
+            ok=True,
+            estado="anulada",
+            mensaje=f"Boleta N° {folio} anulada exitosamente ante el SII.",
+            folio=folio,
+            motivo=motivo,
+            requiere_confirmacion_receptor=False,
+            url_final=url_final,
+            resumen_sii=resumen_sii,
+            botones_detectados=botones_sii,
+            campos_formulario=campos_sii,
+            alertas_sii=alertas_sii,
+            pasos_ejecutados=pasos,
+            screenshot_base64=captura,
+        )
+
+    if any(kw in texto_eval for kw in ("ya se encuentra anulada", "ya está anulada", "ya esta anulada")):
+        return ResultadoAnulacionSII(
+            ok=False,
+            estado="ya_anulada",
+            mensaje=f"La Boleta N° {folio} ya se encontraba anulada en el SII.",
+            folio=folio,
+            motivo=motivo,
+            url_final=url_final,
+            resumen_sii=resumen_sii,
+            botones_detectados=botones_sii,
+            campos_formulario=campos_sii,
+            alertas_sii=alertas_sii,
+            pasos_ejecutados=pasos,
+            screenshot_base64=captura,
+        )
+
+    motivo_alerta = "; ".join(alertas_sii) if alertas_sii else (resumen_sii[:300] or "El SII no confirmó la anulación de la boleta.")
+    return ResultadoAnulacionSII(
+        ok=False,
+        estado="rechazo_sii",
+        mensaje=f"No se pudo confirmar la anulación en el SII: {motivo_alerta}",
+        folio=folio,
+        motivo=motivo,
+        url_final=url_final,
+        resumen_sii=resumen_sii,
+        botones_detectados=botones_sii,
+        campos_formulario=campos_sii,
+        alertas_sii=alertas_sii,
+        pasos_ejecutados=pasos,
+        screenshot_base64=captura,
+    )
+
+
+async def ejecutar_emision_sii(
+    rut_emisor: str,
+    clave_tributaria: str,
+    rut_receptor: str,
+    monto_bruto: int,
+    glosa: str,
+    nombre_receptor: str = "",
+    direccion_receptor: str = "",
+    region_receptor: str = "",
+    comuna_receptor: str = "",
+    tipo_retencion: Literal["emisor", "receptor"] = "emisor",
+    modo_borrador: bool = True,
+    incluir_screenshot: bool = False,
+    sii_login_url: Optional[str] = None,
+    sii_bhe_url: Optional[str] = None,
+    sii_portal_url: Optional[str] = None,
+) -> ResultadoEmisionSII:
+    """Ejecuta el flujo completo de emisión de BHE ante el SII usando Chromium headless."""
+    pasos: list[str] = []
+    bhe_url = (sii_bhe_url or os.getenv("SII_BHE_URL") or DEFAULT_SII_BHE_URL).strip()
+    portal_url = (sii_portal_url or os.getenv("SII_PORTAL_URL") or DEFAULT_SII_PORTAL_URL).strip()
+
+    def make_err(estado: str, msg: str, url: str, alertas: list[str], shot: Optional[str]) -> ResultadoEmisionSII:
+        return ResultadoEmisionSII(
+            ok=False,
+            estado=estado,
+            mensaje=msg,
+            url_final=url,
+            alertas_sii=alertas,
+            pasos_ejecutados=pasos,
+            screenshot_base64=shot,
+        )
+
+    async def _flujo_emision(page: Page, alertas_sii: list[str], timeout_ms: int) -> ResultadoEmisionSII:
+        page = await _navegar_a_emision_bhe(
+            page=page,
+            pasos=pasos,
+            bhe_url=bhe_url,
+            portal_url=portal_url,
+            timeout_ms=timeout_ms,
+        )
+
+        captcha_nav = await _detectar_captcha_o_bloqueo(page)
+        if captcha_nav:
+            return make_err("requiere_captcha", captcha_nav, page.url, alertas_sii, None)
+
+        page = await _seleccionar_retencion(
+            page,
+            tipo_retencion=tipo_retencion,
+            pasos=pasos,
+            timeout_ms=timeout_ms,
+        )
+
+        rellenado = await _rellenar_formulario_bhe(
+            page=page,
+            rut_receptor=rut_receptor,
+            nombre_receptor=nombre_receptor,
+            direccion_receptor=direccion_receptor,
+            region_receptor=region_receptor,
+            comuna_receptor=comuna_receptor,
+            monto_bruto=monto_bruto,
+            glosa=glosa,
+            pasos=pasos,
+        )
+        if not rellenado:
+            resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            ultimo_paso = pasos[-1] if pasos else "sin pasos"
             return ResultadoEmisionSII(
                 ok=False,
-                estado="error_navegador",
-                mensaje=f"{type(outer_err).__name__}: {outer_err}",
-                url_final="",
+                estado="formulario_no_encontrado",
+                mensaje=f"No se encontró el formulario de emisión BHE en el portal SII (Último paso: {ultimo_paso} | URL: {page.url}).",
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
                 pasos_ejecutados=pasos,
+                screenshot_base64=captura,
             )
+
+        alertas_antes = len(alertas_sii)
+        await _buscar_y_clicar_en_frames(
+            page,
+            ["confirmar emisión", "confirmar emision", "confirmar", "continuar", "borrador", "siguiente"],
+        )
+        await page.wait_for_load_state("domcontentloaded")
+        await page.wait_for_timeout(1200)
+
+        resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+        nuevas_alertas = alertas_sii[alertas_antes:]
+        sigue_en_formulario = any(
+            "confirmar emisi" in b.lower() for b in botones_sii
+        ) and any("prestaci" in resumen_sii.lower() for _ in [1])
+
+        if nuevas_alertas or sigue_en_formulario:
+            png_bytes = await page.screenshot(full_page=True)
+            _guardar_preview_local_si_corresponde(png_bytes)
+            captura = base64.b64encode(png_bytes).decode("ascii") if incluir_screenshot else None
+            motivo = "; ".join(nuevas_alertas) if nuevas_alertas else "El SII mantuvo el formulario sin avanzar al borrador."
+            return ResultadoEmisionSII(
+                ok=False,
+                estado="error_validacion_formulario",
+                mensaje=f"Validación SII en formulario: {motivo}",
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        pasos.append("Borrador generado en el SII")
+
+        if modo_borrador:
+            png_bytes = await page.screenshot(full_page=True)
+            _guardar_preview_local_si_corresponde(png_bytes)
+            captura = base64.b64encode(png_bytes).decode("ascii") if incluir_screenshot else None
+            return ResultadoEmisionSII(
+                ok=True,
+                estado="borrador_listo",
+                mensaje="Prueba exitosa hasta borrador (sin emitir boleta real).",
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        emitido = await _buscar_y_clicar_en_frames(
+            page,
+            ["emitir boleta", "emitir"],
+            excluir=["emisor"],
+        )
+        if not emitido:
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            return ResultadoEmisionSII(
+                ok=False,
+                estado="boton_emitir_no_encontrado",
+                mensaje="No se encontró el botón definitivo de emisión en el borrador SII.",
+                url_final=page.url,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        await page.wait_for_load_state("domcontentloaded")
+        await page.wait_for_timeout(1200)
+        pasos.append("Boleta confirmada y emitida ante el SII")
+
+        folio, codigo_verificacion = await _extraer_folio_y_verificacion(page)
+        captura = (
+            base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+            if incluir_screenshot
+            else None
+        )
+        pdf_bytes, pdf_oficial = await _capturar_pdf_oficial(page, pasos)
+
+        return ResultadoEmisionSII(
+            ok=True,
+            estado="emitida",
+            mensaje=f"Boleta N° {folio or 'S/N'} emitida exitosamente.",
+            folio=folio,
+            pdf_bytes=pdf_bytes,
+            pdf_es_oficial_sii=pdf_oficial,
+            url_final=page.url,
+            codigo_verificacion=codigo_verificacion,
+            pasos_ejecutados=pasos,
+            screenshot_base64=captura,
+        )
+
+    return await _ejecutar_con_sesion_sii(
+        rut_emisor=rut_emisor,
+        clave_tributaria=clave_tributaria,
+        pasos=pasos,
+        sii_login_url=sii_login_url,
+        incluir_screenshot=incluir_screenshot,
+        resultado_error_fn=make_err,
+        operacion_fn=_flujo_emision,
+    )
+
+
+async def ejecutar_anulacion_sii(
+    rut_emisor: str,
+    clave_tributaria: str,
+    folio: int,
+    motivo: Literal["error_digitacion", "no_pago", "no_prestacion"] = "error_digitacion",
+    modo_borrador: bool = False,
+    incluir_screenshot: bool = False,
+    sii_login_url: Optional[str] = None,
+    sii_bhe_url: Optional[str] = None,
+    sii_portal_url: Optional[str] = None,
+) -> ResultadoAnulacionSII:
+    """Anula una Boleta de Honorarios Electrónica emitida en el portal oficial del SII."""
+    pasos: list[str] = []
+    bhe_url = (sii_bhe_url or os.getenv("SII_BHE_URL") or DEFAULT_SII_BHE_URL).strip()
+    portal_url = (sii_portal_url or os.getenv("SII_PORTAL_URL") or DEFAULT_SII_PORTAL_URL).strip()
+
+    def make_err(estado: str, msg: str, url: str, alertas: list[str], shot: Optional[str]) -> ResultadoAnulacionSII:
+        return ResultadoAnulacionSII(
+            ok=False,
+            estado=estado,
+            mensaje=msg,
+            folio=folio,
+            motivo=motivo,
+            url_final=url,
+            alertas_sii=alertas,
+            pasos_ejecutados=pasos,
+            screenshot_base64=shot,
+        )
+
+    async def _flujo_anulacion(page: Page, alertas_sii: list[str], timeout_ms: int) -> ResultadoAnulacionSII:
+        page = await _navegar_a_anulacion_bhe(
+            page=page,
+            pasos=pasos,
+            bhe_url=bhe_url,
+            portal_url=portal_url,
+            timeout_ms=timeout_ms,
+        )
+
+        captcha_nav = await _detectar_captcha_o_bloqueo(page)
+        if captcha_nav:
+            return make_err("requiere_captcha", captcha_nav, page.url, alertas_sii, None)
+
+        folio_ok, _ = await _rellenar_folio_y_motivo_anulacion(page, folio, motivo, pasos)
+        if not folio_ok:
+            resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            ultimo_paso = pasos[-1] if pasos else "sin pasos"
+            return ResultadoAnulacionSII(
+                ok=False,
+                estado="formulario_no_encontrado",
+                mensaje=f"No se encontró el formulario de anulación de boletas en el SII (Último paso: {ultimo_paso} | URL: {page.url}).",
+                folio=folio,
+                motivo=motivo,
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        resumen_pre, botones_pre, campos_pre = await _inspeccionar_vista_sii(page)
+        if modo_borrador and len(botones_pre) > 0:
+            # Si SII requiere paso previo de búsqueda antes de confirmar, avanzamos solo si el botón es de búsqueda.
+            tiene_busqueda = any(
+                any(k in b.lower() for k in ("buscar", "consultar", "continuar"))
+                for b in botones_pre
+            )
+            if not tiene_busqueda:
+                captura = (
+                    base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                    if incluir_screenshot
+                    else None
+                )
+                return ResultadoAnulacionSII(
+                    ok=True,
+                    estado="borrador_listo",
+                    mensaje=f"Borrador de anulación listo para Folio N° {folio} (sin anular).",
+                    folio=folio,
+                    motivo=motivo,
+                    url_final=page.url,
+                    resumen_sii=resumen_pre,
+                    botones_detectados=botones_pre,
+                    campos_formulario=campos_pre,
+                    alertas_sii=alertas_sii,
+                    pasos_ejecutados=pasos,
+                    screenshot_base64=captura,
+                )
+
+        alertas_antes = len(alertas_sii)
+        clicked_step1 = await _buscar_y_clicar_en_frames(
+            page,
+            ["buscar", "consultar", "continuar", "confirmar anulaci", "anular boleta", "aceptar", "anular"],
+            excluir=["volver", "cancelar", "cerrar", "emisor", "observaci"],
+        )
+        if clicked_step1:
+            await page.wait_for_load_state("domcontentloaded")
+            await page.wait_for_timeout(1200)
+            pasos.append("Formulario de anulación enviado en el SII")
+
+        resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+        nuevas_alertas = alertas_sii[alertas_antes:]
+
+        # Si el SII mostró pantalla intermedia (p. ej. tras Buscar Folio, ahora pide Motivo y/o Confirmar anulación)
+        necesita_confirmacion = any(
+            any(k in b.lower() for k in ("confirmar anulaci", "anular boleta", "confirmar", "anular"))
+            and not any(ex in b.lower() for ex in ("volver", "cancelar", "cerrar"))
+            for b in botones_sii
+        ) and not any(
+            kw in resumen_sii.lower()
+            for kw in ("ha sido anulada", "boleta anulada", "anulación exitosa", "solicitud de anulación")
+        )
+
+        if nuevas_alertas and not necesita_confirmacion:
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            return ResultadoAnulacionSII(
+                ok=False,
+                estado="rechazo_sii",
+                mensaje=f"El SII rechazó la anulación: {'; '.join(nuevas_alertas)}",
+                folio=folio,
+                motivo=motivo,
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        if necesita_confirmacion:
+            await _rellenar_folio_y_motivo_anulacion(page, folio, motivo, pasos)
+            if modo_borrador:
+                captura = (
+                    base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                    if incluir_screenshot
+                    else None
+                )
+                return ResultadoAnulacionSII(
+                    ok=True,
+                    estado="borrador_listo",
+                    mensaje=f"Borrador de anulación listo para Folio N° {folio} (sin anular).",
+                    folio=folio,
+                    motivo=motivo,
+                    url_final=page.url,
+                    resumen_sii=resumen_sii,
+                    botones_detectados=botones_sii,
+                    campos_formulario=campos_sii,
+                    alertas_sii=alertas_sii,
+                    pasos_ejecutados=pasos,
+                    screenshot_base64=captura,
+                )
+
+            confirmado = await _buscar_y_clicar_en_frames(
+                page,
+                ["confirmar anulaci", "anular boleta", "confirmar", "anular"],
+                excluir=["volver", "cancelar", "cerrar", "emisor", "observaci"],
+            )
+            if confirmado:
+                await page.wait_for_load_state("domcontentloaded")
+                await page.wait_for_timeout(1200)
+                pasos.append("Confirmación de anulación enviada al SII")
+                resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+
+        captura = (
+            base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+            if incluir_screenshot
+            else None
+        )
+        return _evaluar_texto_resultado_anulacion(
+            resumen_sii=resumen_sii,
+            alertas_sii=alertas_sii,
+            folio=folio,
+            motivo=motivo,
+            url_final=page.url,
+            botones_sii=botones_sii,
+            campos_sii=campos_sii,
+            pasos=pasos,
+            captura=captura,
+        )
+
+    return await _ejecutar_con_sesion_sii(
+        rut_emisor=rut_emisor,
+        clave_tributaria=clave_tributaria,
+        pasos=pasos,
+        sii_login_url=sii_login_url,
+        incluir_screenshot=incluir_screenshot,
+        resultado_error_fn=make_err,
+        operacion_fn=_flujo_anulacion,
+    )
