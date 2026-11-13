@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import time
@@ -8,13 +9,20 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 from playwright.async_api import Route, async_playwright
 
 import main
 from email_service import enviar_boleta_por_correo, formatear_clp
 from rut_utils import calcular_montos_bhe, es_rut_valido, formatear_rut_api, formatear_rut_visual
+from security import calcular_hmac_handshake
 from sii_automator import ResultadoAnulacionSII, ResultadoEmisionSII, ejecutar_anulacion_sii, ejecutar_emision_sii
+from storekit_verifier import StoreKitVerificationError, verificar_transaccion_storekit
 
 SAMPLE_PDF = (
     b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
@@ -458,7 +466,13 @@ class TestEmailService(unittest.IsolatedAsyncioTestCase):
             captured.append(json.loads(request.content.decode("utf-8")))
             return httpx.Response(200, json={"id": "email_456"})
 
-        with patch.dict(os.environ, {"RESEND_API_KEY": "re_test_123"}):
+        with patch.dict(
+            os.environ,
+            {
+                "RESEND_API_KEY": "re_test_123",
+                "RESEND_REPLY_TO": "contacto@sincroniapp.cl",
+            },
+        ):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                 ok, _ = await enviar_boleta_por_correo(
                     destinatario="igual@example.com",
@@ -479,6 +493,7 @@ class TestEmailService(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertTrue(ok)
         self.assertNotIn("cc", captured[0])
+        self.assertEqual(captured[0]["reply_to"], "contacto@sincroniapp.cl")
 
 
 class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
@@ -632,9 +647,7 @@ class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
 
 class TestApiEndpoints(unittest.TestCase):
     def setUp(self):
-        main._IDEMPOTENCY_CACHE.clear()
-        main._INFLIGHT_IDEMPOTENCY.clear()
-        main._JOBS.clear()
+        main.reset_runtime_state(":memory:")
         self.client = TestClient(main.app)
 
     def test_auth_y_validacion_rut(self):
@@ -817,6 +830,464 @@ class TestApiEndpoints(unittest.TestCase):
             self.assertEqual(body["estado"], "anulada")
             self.assertEqual(body["folio"], 4521)
             self.assertFalse(body["requiere_confirmacion_receptor"])
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _build_apple_style_chain_and_jws(
+    bundle_id: str = "com.felipe.consulta360",
+    product_id: str = "com.felipe.consulta360.pro.anual",
+    environment: str = "Production",
+    revocation_date=None,
+    expires_offset_sec: int = 86400,
+) -> tuple[bytes, str]:
+    now = datetime.now(timezone.utc)
+    root_key = ec.generate_private_key(ec.SECP384R1())
+    inter_key = ec.generate_private_key(ec.SECP256R1())
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+
+    root_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test Apple Root G3")])
+    inter_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test Apple WWDR")])
+    leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test App Store Leaf")])
+
+    root_cert = (
+        x509.CertificateBuilder()
+        .subject_name(root_name)
+        .issuer_name(root_name)
+        .public_key(root_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=10))
+        .not_valid_after(now + timedelta(days=3650))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(root_key, hashes.SHA384())
+    )
+    inter_cert = (
+        x509.CertificateBuilder()
+        .subject_name(inter_name)
+        .issuer_name(root_name)
+        .public_key(inter_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=5))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(root_key, hashes.SHA384())
+    )
+    leaf_cert = (
+        x509.CertificateBuilder()
+        .subject_name(leaf_name)
+        .issuer_name(inter_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=90))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(inter_key, hashes.SHA256())
+    )
+
+    x5c = [
+        base64.b64encode(leaf_cert.public_bytes(serialization.Encoding.DER)).decode("ascii"),
+        base64.b64encode(inter_cert.public_bytes(serialization.Encoding.DER)).decode("ascii"),
+    ]
+    header = {"alg": "ES256", "x5c": x5c}
+    now_ms = int(now.timestamp() * 1000)
+    payload = {
+        "transactionId": "2000000123456789",
+        "originalTransactionId": "2000000123456000",
+        "bundleId": bundle_id,
+        "productId": product_id,
+        "signedDate": now_ms,
+        "expiresDate": now_ms + expires_offset_sec * 1000,
+        "revocationDate": revocation_date,
+        "environment": environment,
+    }
+    h_b64 = _b64url(json.dumps(header).encode("utf-8"))
+    p_b64 = _b64url(json.dumps(payload).encode("utf-8"))
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    der_sig = leaf_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    jws = f"{h_b64}.{p_b64}.{_b64url(raw_sig)}"
+    root_pem = root_cert.public_bytes(serialization.Encoding.PEM)
+    return root_pem, jws
+
+
+class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
+    def setUp(self):
+        main.reset_runtime_state(":memory:")
+        self.client = TestClient(main.app)
+        self.env_base = {
+            "JWT_SECRET_KEY": "jwt_test_secret_muy_largo_y_seguro_123456",
+            "APP_HANDSHAKE_SECRET": "handshake_test_secret_654321",
+            "ADMIN_API_KEY": "admin_only_secret_999",
+            "API_SECRET_KEY": "legacy_secret_old",
+            "ALLOW_LEGACY_API_KEY": "false",
+            "ALLOW_INSECURE_NO_AUTH": "false",
+            "APPLE_BUNDLE_ID": "com.felipe.consulta360",
+            "FREE_MONTHLY_BHE_LIMIT": "3",
+        }
+
+    def _auth_headers_handshake(self, device_id: str, nonce: str, ts: int | None = None) -> dict[str, str]:
+        ts_val = int(time.time()) if ts is None else ts
+        sig = calcular_hmac_handshake(self.env_base["APP_HANDSHAKE_SECRET"], device_id, ts_val, nonce)
+        return {
+            "X-Sincronia-Timestamp": str(ts_val),
+            "X-Sincronia-Nonce": nonce,
+            "X-Sincronia-Signature": sig,
+        }
+
+    def _obtener_jwt(
+        self,
+        device_id: str,
+        rut_emisor: str = "11111111-1",
+        nonce: str | None = None,
+        storekit_transactions: list[str] | None = None,
+    ) -> dict:
+        nonce_val = nonce or f"nonce-{device_id}-{time.time_ns()}"
+        r = self.client.post(
+            "/api/v1/auth/session",
+            headers=self._auth_headers_handshake(device_id, nonce_val),
+            json={
+                "deviceId": device_id,
+                "rutEmisor": rut_emisor,
+                "bundleId": "com.felipe.consulta360",
+                "storekitTransactions": storekit_transactions or [],
+            },
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def test_storekit_jws_verificacion_criptografica(self):
+        from storekit_verifier import APPLE_ROOT_G3_SHA256, _load_trusted_roots
+        from cryptography.hazmat.primitives import hashes as _hashes
+
+        bundled_roots = _load_trusted_roots()
+        self.assertEqual(len(bundled_roots), 1)
+        self.assertEqual(bundled_roots[0].fingerprint(_hashes.SHA256()), APPLE_ROOT_G3_SHA256)
+
+        root_pem, valid_jws = _build_apple_style_chain_and_jws()
+        ent = verificar_transaccion_storekit(valid_jws, trusted_root_pem=root_pem)
+        self.assertEqual(ent.product_id, "com.felipe.consulta360.pro.anual")
+        self.assertEqual(ent.environment, "Production")
+
+        # Cadena no confiable (otro Root CA) debe ser rechazada
+        other_root, forged_jws = _build_apple_style_chain_and_jws()
+        self.assertNotEqual(root_pem, other_root)
+        with self.assertRaises(StoreKitVerificationError):
+            verificar_transaccion_storekit(forged_jws, trusted_root_pem=root_pem)
+
+        # Payload manipulado falla firma ES256
+        h, p, s = valid_jws.split(".")
+        tampered = f"{h}.{_b64url(b'{\"bundleId\":\"evil\"}')}.{s}"
+        with self.assertRaises(StoreKitVerificationError):
+            verificar_transaccion_storekit(tampered, trusted_root_pem=root_pem)
+
+        # Expirado o revocado falla
+        r_exp, exp_jws = _build_apple_style_chain_and_jws(expires_offset_sec=-120)
+        with self.assertRaises(StoreKitVerificationError):
+            verificar_transaccion_storekit(exp_jws, trusted_root_pem=r_exp)
+
+        r_rev, rev_jws = _build_apple_style_chain_and_jws(revocation_date=int(time.time() * 1000))
+        with self.assertRaises(StoreKitVerificationError):
+            verificar_transaccion_storekit(rev_jws, trusted_root_pem=r_rev)
+
+        # Ambiente Xcode bloqueado en producción, permitido solo con flag explícita
+        _, xcode_jws = _build_apple_style_chain_and_jws(environment="Xcode")
+        with self.assertRaises(StoreKitVerificationError):
+            verificar_transaccion_storekit(xcode_jws, trusted_root_pem=root_pem, allow_xcode_test=False)
+        ent_xcode = verificar_transaccion_storekit(xcode_jws, trusted_root_pem=root_pem, allow_xcode_test=True)
+        self.assertEqual(ent_xcode.environment, "Xcode")
+
+    def test_auth_session_anti_replay_y_actualizacion_pro(self):
+        root_pem, valid_jws = _build_apple_style_chain_and_jws()
+        with (
+            patch.dict(os.environ, self.env_base),
+            patch("storekit_verifier.DEFAULT_ROOT_CERT_PATH", new=None),
+            patch("storekit_verifier._load_trusted_roots") as mock_roots,
+        ):
+            from cryptography import x509 as _x509
+
+            mock_roots.return_value = [_x509.load_pem_x509_certificate(root_pem)]
+
+            headers = self._auth_headers_handshake("device-aaa-1111", "nonce-unico-123456")
+            payload = {"deviceId": "device-aaa-1111", "rutEmisor": "11.111.111-1", "bundleId": "com.felipe.consulta360"}
+            r1 = self.client.post("/api/v1/auth/session", headers=headers, json=payload)
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r1.json()["plan"], "free")
+            self.assertEqual(r1.json()["quota"]["limit"], 3)
+
+            # Reutilizar exactamente el mismo handshake+nonce debe rechazarse (anti-replay)
+            r_replay = self.client.post("/api/v1/auth/session", headers=headers, json=payload)
+            self.assertEqual(r_replay.status_code, 401)
+
+            # Con recibo Apple JWS válido asciende a PRO
+            r_pro = self.client.post(
+                "/api/v1/auth/session",
+                headers=self._auth_headers_handshake("device-aaa-1111", "nonce-unico-223456"),
+                json={**payload, "storekitTransactions": [valid_jws]},
+            )
+            self.assertEqual(r_pro.status_code, 200)
+            self.assertEqual(r_pro.json()["plan"], "pro")
+            self.assertIsNone(r_pro.json()["quota"]["limit"])
+
+    def test_cuota_gratuita_y_aislamiento_multitenant(self):
+        folio_counter = {"n": 100}
+
+        async def _emitir_ok(**kwargs):
+            folio_counter["n"] += 1
+            return ResultadoEmisionSII(
+                ok=True,
+                estado="emitida",
+                mensaje=f"Emitida N° {folio_counter['n']}",
+                folio=folio_counter["n"],
+                pdf_bytes=SAMPLE_PDF,
+                pdf_es_oficial_sii=True,
+            )
+
+        mock_sii = AsyncMock(side_effect=_emitir_ok)
+        mock_anular = AsyncMock(
+            return_value=ResultadoAnulacionSII(
+                ok=True,
+                estado="anulada",
+                mensaje="Boleta anulada",
+                folio=101,
+                motivo="error_digitacion",
+            )
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    **self.env_base,
+                    "RATE_LIMIT_BHE_PER_MIN": "20",
+                    "RATE_LIMIT_RUT_PER_MIN": "20",
+                },
+            ),
+            patch("main.ejecutar_emision_sii", mock_sii),
+            patch("main.ejecutar_anulacion_sii", mock_anular),
+        ):
+            # Legacy API Key deshabilitada por defecto cuando JWT está configurado
+            r_legacy = self.client.post(
+                "/api/v1/bhe/emitir",
+                headers={"X-API-Key": "legacy_secret_old"},
+                json={"rutEmisor": "11111111-1", "clave": "abc", "rutReceptor": "12345678-5", "monto": 10000, "glosa": "Sesion"},
+            )
+            self.assertEqual(r_legacy.status_code, 401)
+
+            tok_a = self._obtener_jwt("device-user-a-0001", "11.111.111-1")["access_token"]
+            tok_b = self._obtener_jwt("device-user-b-0002", "76.192.340-4")["access_token"]
+
+            # Usuario A consume 3 boletas reales gratuitas
+            for idx in range(3):
+                r = self.client.post(
+                    "/api/v1/bhe/emitir",
+                    headers={"Authorization": f"Bearer {tok_a}"},
+                    json={
+                        "rutEmisor": "11111111-1",
+                        "clave": "abc",
+                        "rutReceptor": "12345678-5",
+                        "monto": 25000,
+                        "glosa": "Psicoterapia",
+                        "modoBorrador": False,
+                        "enviarCorreo": False,
+                        "idempotencyKey": f"shared-idem-{idx}",
+                    },
+                )
+                self.assertEqual(r.status_code, 200, r.text)
+
+            # 4ta boleta real bloqueada con 402 Payment Required
+            r4 = self.client.post(
+                "/api/v1/bhe/emitir",
+                headers={"Authorization": f"Bearer {tok_a}"},
+                json={
+                    "rutEmisor": "11111111-1",
+                    "clave": "abc",
+                    "rutReceptor": "12345678-5",
+                    "monto": 25000,
+                    "glosa": "Psicoterapia",
+                    "modoBorrador": False,
+                    "enviarCorreo": False,
+                },
+            )
+            self.assertEqual(r4.status_code, 402)
+            self.assertEqual(mock_sii.await_count, 3)
+
+            # Otro dispositivo intentando emitir con el MISMO RUT gratuito también queda bloqueado
+            tok_reinstall = self._obtener_jwt("device-user-a-reinstall", "11111111-1")["access_token"]
+            r_bypass = self.client.post(
+                "/api/v1/bhe/emitir",
+                headers={"Authorization": f"Bearer {tok_reinstall}"},
+                json={
+                    "rutEmisor": "11111111-1",
+                    "clave": "abc",
+                    "rutReceptor": "12345678-5",
+                    "monto": 25000,
+                    "glosa": "Psicoterapia",
+                    "modoBorrador": False,
+                    "enviarCorreo": False,
+                },
+            )
+            self.assertEqual(r_bypass.status_code, 402)
+
+            # Aislamiento idempotencyKey entre User A y User B: User B emite con misma key "shared-idem-0" sin recibir folio de A
+            r_b = self.client.post(
+                "/api/v1/bhe/emitir",
+                headers={"Authorization": f"Bearer {tok_b}"},
+                json={
+                    "rutEmisor": "76.192.340-4",
+                    "clave": "xyz",
+                    "rutReceptor": "12345678-5",
+                    "monto": 35000,
+                    "glosa": "Terapia",
+                    "modoBorrador": False,
+                    "enviarCorreo": False,
+                    "idempotencyKey": "shared-idem-0",
+                },
+            )
+            self.assertEqual(r_b.status_code, 200)
+            self.assertFalse(r_b.json()["desde_cache_idempotencia"])
+            self.assertEqual(r_b.json()["folio"], 104)
+
+            # Anular el folio 101 de A restablece 1 cupo en el mismo mes (sin doble reintegro)
+            r_anu = self.client.post(
+                "/api/v1/bhe/anular",
+                headers={"Authorization": f"Bearer {tok_a}"},
+                json={"rutEmisor": "11111111-1", "clave": "abc", "folio": 101, "modoBorrador": False},
+            )
+            self.assertEqual(r_anu.status_code, 200)
+            r_status = self.client.get("/api/v1/account/status", headers={"Authorization": f"Bearer {tok_a}"})
+            self.assertEqual(r_status.status_code, 200)
+            self.assertEqual(r_status.json()["quota"]["used"], 2)
+            self.assertEqual(r_status.json()["quota"]["remaining"], 1)
+
+            # Usuario regular NO puede llamar a /api/v1/email/test
+            r_mail_forbidden = self.client.post(
+                "/api/v1/email/test",
+                headers={"Authorization": f"Bearer {tok_a}"},
+                json={"destinatario": "paciente@demo.cl"},
+            )
+            self.assertEqual(r_mail_forbidden.status_code, 401)
+
+            # ACL en jobs asíncronos: User B no puede leer un job de User A
+            r_job_a = self.client.post(
+                "/api/v1/bhe/emitir-async",
+                headers={"Authorization": f"Bearer {tok_a}"},
+                json={
+                    "rutEmisor": "11111111-1",
+                    "clave": "abc",
+                    "rutReceptor": "12345678-5",
+                    "monto": 25000,
+                    "glosa": "Psicoterapia",
+                    "modoBorrador": False,
+                    "enviarCorreo": False,
+                },
+            )
+            self.assertEqual(r_job_a.status_code, 202)
+            job_id_a = r_job_a.json()["job_id"]
+            r_job_b = self.client.get(f"/api/v1/bhe/jobs/{job_id_a}", headers={"Authorization": f"Bearer {tok_b}"})
+            self.assertEqual(r_job_b.status_code, 403)
+
+    def test_rate_limiting_lockout_sii_y_crlf(self):
+        env_strict = {
+            **self.env_base,
+            "RATE_LIMIT_AUTH_PER_5MIN": "3",
+            "RATE_LIMIT_BHE_PER_MIN": "3",
+            "SII_MAX_AUTH_FAILURES": "2",
+            "SII_AUTH_LOCKOUT_SECONDS": "120",
+        }
+        mock_bad_pass = AsyncMock(
+            return_value=ResultadoEmisionSII(
+                ok=False,
+                estado="error_autenticacion",
+                mensaje="RUT o Clave Tributaria rechazados por el SII.",
+            )
+        )
+        with patch.dict(os.environ, env_strict), patch("main.ejecutar_emision_sii", mock_bad_pass):
+            tok = self._obtener_jwt("device-rate-0001", "11111111-1")["access_token"]
+
+            # Inyección CRLF rechazada antes de llegar al SII
+            r_crlf = self.client.post(
+                "/api/v1/bhe/emitir",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={
+                    "rutEmisor": "11111111-1",
+                    "clave": "abc",
+                    "rutReceptor": "12345678-5",
+                    "correoReceptor": "victim@demo.cl\r\nBcc: spam@evil.com",
+                    "monto": 15000,
+                    "glosa": "Psicoterapia",
+                    "modoBorrador": True,
+                },
+            )
+            self.assertEqual(r_crlf.status_code, 422)
+
+            # 2 intentos fallidos de clave SII -> bloquea temporalmente el RUT sin seguir golpeando sii.cl
+            for _ in range(2):
+                r_fail = self.client.post(
+                    "/api/v1/bhe/emitir",
+                    headers={"Authorization": f"Bearer {tok}"},
+                    json={
+                        "rutEmisor": "11111111-1",
+                        "clave": "bad",
+                        "rutReceptor": "12345678-5",
+                        "monto": 15000,
+                        "glosa": "Psicoterapia",
+                        "modoBorrador": True,
+                    },
+                )
+                self.assertEqual(r_fail.status_code, 200)
+                self.assertEqual(r_fail.json()["estado"], "error_autenticacion")
+
+            r_lock = self.client.post(
+                "/api/v1/bhe/emitir",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={
+                    "rutEmisor": "11111111-1",
+                    "clave": "bad",
+                    "rutReceptor": "12345678-5",
+                    "monto": 15000,
+                    "glosa": "Psicoterapia",
+                    "modoBorrador": True,
+                },
+            )
+            self.assertEqual(r_lock.status_code, 429)
+            self.assertIn("Retry-After", r_lock.headers)
+            self.assertEqual(mock_bad_pass.await_count, 2)
+
+            # 4to intento en /auth/session dentro de 5 min bloqueado por rate-limit IP (límite = 3)
+            self._obtener_jwt("device-rate-0002", "76.192.340-4")
+            self._obtener_jwt("device-rate-0003", "10.000.013-K")
+            r_rl_auth = self.client.post(
+                "/api/v1/auth/session",
+                headers=self._auth_headers_handshake("device-rate-0004", "nonce-rate-0004"),
+                json={"deviceId": "device-rate-0004", "rutEmisor": "11111111-1", "bundleId": "com.felipe.consulta360"},
+            )
+            self.assertEqual(r_rl_auth.status_code, 429)
+            self.assertIn("Retry-After", r_rl_auth.headers)
+
+    def test_rutas_web_publicas_y_seguridad_assets(self):
+        for ruta, texto in [
+            ("/", "Sincronía"),
+            ("/soporte", "Soporte Técnico"),
+            ("/privacidad", "Política de Privacidad"),
+            ("/terminos", "Términos del Servicio"),
+        ]:
+            resp = self.client.get(ruta)
+            self.assertEqual(resp.status_code, 200, f"Fallo en {ruta}")
+            self.assertIn("text/html", resp.headers.get("content-type", ""))
+            self.assertIn(texto, resp.text)
+
+        css = self.client.get("/styles.css")
+        self.assertEqual(css.status_code, 200)
+        self.assertIn("text/css", css.headers.get("content-type", ""))
+
+        icon = self.client.get("/assets/sincronia-icon.png")
+        self.assertEqual(icon.status_code, 200)
+        self.assertIn("image/png", icon.headers.get("content-type", ""))
+
+        bad_asset = self.client.get("/assets/..%2Fmain.py")
+        self.assertEqual(bad_asset.status_code, 404)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="es-CL">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Política de Privacidad | Sincronía</title>
+    <meta name="description" content="Política de Privacidad de Sincronía: cómo protegemos tus datos clínicos locales, iCloud privado, Keychain SII, envío de PDF y verificación StoreKit 2.">
+    <link rel="canonical" href="https://sincronia-bhe-backend-production.up.railway.app/privacidad">
+    <link rel="icon" type="image/png" href="/assets/favicon.png">
+    <link rel="apple-touch-icon" href="/assets/sincronia-icon.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+
+    <header>
+        <div class="container">
+            <nav>
+                <a href="/" class="logo">
+                    <img src="/assets/sincronia-icon.png" alt="Ícono de Sincronía">
+                    <span>Sincronía</span>
+                </a>
+                <div class="nav-links">
+                    <a href="/">Inicio</a>
+                    <a href="/#planes">Planes</a>
+                    <a href="/privacidad" class="active">Privacidad</a>
+                    <a href="/terminos">Términos</a>
+                    <a href="mailto:felipe.zapata.zavala@gmail.com" class="btn-header">Contacto</a>
+                </div>
+            </nav>
+        </div>
+    </header>
+
+    <section class="legal-hero">
+        <div class="container">
+            <h1>Política de Privacidad</h1>
+            <p class="legal-meta">Sincronía (iOS / iPadOS • Bundle ID <code>com.felipe.consulta360</code>) • Última actualización: 13 de noviembre de 2026</p>
+        </div>
+    </section>
+
+    <main class="legal-wrapper">
+        <article class="legal-card">
+            <div class="legal-callout">
+                <strong>Resumen ejecutivo:</strong> Tus datos clínicos y fichas de pacientes pertenecen solo a ti. Se almacenan en tu dispositivo y en tu iCloud privado; <strong>nunca vendemos datos, nunca mostramos publicidad ni realizamos rastreo entre aplicaciones o sitios web</strong>.
+            </div>
+
+            <h2>1. Responsable del Tratamiento</h2>
+            <p>La aplicación <strong>Sincronía</strong> es desarrollada y operada por <strong>Felipe Zapata</strong>, con domicilio en Santiago, República de Chile. Esta política regula el tratamiento de información conforme a la Ley N° 19.628 sobre Protección de la Vida Privada, su reforma (Ley N° 21.719) y las Directrices de Privacidad del App Store de Apple.</p>
+            <p>Correo de contacto para privacidad y soporte: <a href="mailto:felipe.zapata.zavala@gmail.com">felipe.zapata.zavala@gmail.com</a>.</p>
+
+            <h2>2. Qué Datos se Almacenan y Dónde</h2>
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Categoría de Dato</th>
+                        <th>Dónde se Almacena</th>
+                        <th>Uso Exclusivo</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><strong>Datos clínicos y de consulta</strong> (pacientes, apoderados, agenda, sesiones, pagos, notas, foto de perfil)</td>
+                        <td>Localmente en tu iPhone/iPad (<strong>SwiftData</strong>) y, si tienes iCloud activo, en tu contenedor privado de <strong>Apple iCloud (CloudKit)</strong>.</td>
+                        <td>Operación de tu agenda, control de cobros y respaldo personal entre tus dispositivos Apple. El desarrollador no tiene acceso a esta base clínica.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Clave Tributaria del SII</strong></td>
+                        <td>Exclusivamente en el <strong>Keychain local</strong> de iOS/iPadOS (cifrado por hardware, no sincronizado a terceros).</td>
+                        <td>Autenticarte en el portal del SII únicamente cuando tú solicitas emitir o anular una Boleta de Honorarios Electrónica.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Emisión / anulación BHE y envío de PDF</strong> (RUT emisor, RUT y nombre del receptor, monto, glosa, folio, correo destinatario)</td>
+                        <td>Transmitidos cifrados por <strong>HTTPS/TLS</strong> al microservicio propio de automatización SII y al servicio de envío de correo configurado.</td>
+                        <td>Ejecutar en tiempo real la acción tributaria ante <code>sii.cl</code>, descargar el PDF oficial emitido y enviarlo al paciente/apoderado si así lo configuraste.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Control de cuota y suscripciones</strong> (ID técnico anónimo en Keychain, RUT emisor, conteo mensual de folios, JWS de StoreKit 2)</td>
+                        <td>Base de datos técnica aislada en el servidor del servicio.</td>
+                        <td>Hacer cumplir el límite mensual del Plan Gratuito (3 BHE/mes), prevenir doble emisión (idempotencia) y validar criptográficamente tu suscripción Apple.</td>
+                    </tr>
+                </tbody>
+            </table>
+
+            <h2>3. Confidencialidad de Credenciales SII</h2>
+            <p>Cuando utilizas el servicio en la nube para emitir o anular una boleta en el Servicio de Impuestos Internos (SII):</p>
+            <ul>
+                <li>Tu Clave Tributaria viaja cifrada mediante TLS hacia el servidor de automatización y se utiliza exclusivamente en memoria RAM durante el flujo de esa solicitud.</li>
+                <li>La clave <strong>nunca</strong> se guarda en archivos, bases de datos, copias de seguridad del servidor ni registros (logs) técnicos.</li>
+                <li>No almacenamos ni indexamos el cuerpo clínico de tus atenciones en servidores comerciales.</li>
+            </ul>
+
+            <h2>4. Envío de Correos Electrónicos (Comprobantes BHE)</h2>
+            <p>Cuando solicitas despachar automáticamente la boleta oficial en PDF al paciente o apoderado (con copia opcional a tu correo), los datos mínimos del comprobante se transmiten al servicio de correo autorizado configurado en el servidor (<strong>Gmail vía Google Apps Script</strong> o proveedor SMTP/transaccional compatible, con dirección de respuesta hacia tu correo profesional). Si el servicio automático no está activo o alcanza su cuota diaria, la app conserva el PDF oficial en tu dispositivo para que puedas enviarlo directamente desde tu aplicación de Mail, Gmail o WhatsApp.</p>
+
+            <h2>5. Pagos, Suscripciones y StoreKit 2</h2>
+            <p>Todos los pagos de <strong>Sincronía PRO</strong> se procesan exclusivamente a través del sistema oficial In-App Purchase de <strong>Apple App Store (StoreKit 2)</strong>. Sincronía no recopila, procesa ni almacena números de tarjetas de crédito ni datos bancarios. El servidor recibe únicamente el token criptográfico de transacción emitido por Apple (JWS) para verificar la vigencia de tu plan.</p>
+
+            <h2>6. Cero Publicidad y Cero Rastreo (Tracking)</h2>
+            <ul>
+                <li>Sincronía declara <strong>no realizar rastreo</strong> (<code>NSPrivacyTracking = false</code>).</li>
+                <li>No utilizamos SDKs publicitarios, redes de anuncios, píxeles de seguimiento ni perfilamiento comercial.</li>
+                <li>Jamás vendemos, arrendamos ni cedemos información tuya o de tus pacientes a terceros.</li>
+            </ul>
+
+            <h2>7. Seguridad, Retención y Tus Derechos</h2>
+            <ul>
+                <li><strong>Control local total:</strong> Puedes eliminar todos tus pacientes desde la pestaña <em>Mi Consulta → Vaciar Directorio de Pacientes</em> o borrando la aplicación y sus respaldos en iCloud.</li>
+                <li><strong>Registros técnicos de servicio:</strong> Las claves de idempotencia expiran automáticamente tras completar el flujo de emisión, y los contadores mensuales se limitan a registros numéricos/técnicos indispensables para operar las cuotas y prevenir abuso.</li>
+                <li><strong>Derechos de acceso, rectificación y supresión:</strong> Puedes ejercer en cualquier momento tus derechos conforme a la legislación chilena escribiendo a <a href="mailto:felipe.zapata.zavala@gmail.com?subject=Privacidad%20Sincronia">felipe.zapata.zavala@gmail.com</a>.</li>
+            </ul>
+
+            <h2>8. Cambios a esta Política</h2>
+            <p>Si actualizamos esta Política de Privacidad para reflejar nuevas funcionalidades o exigencias legales, publicaremos la nueva versión en esta misma dirección (<code>/privacidad</code>) actualizando la fecha de vigencia en la parte superior.</p>
+        </article>
+    </main>
+
+    <footer>
+        <div class="container">
+            <div class="footer-links">
+                <a href="/">Inicio</a>
+                <a href="/privacidad">Política de Privacidad</a>
+                <a href="/terminos">Términos del Servicio</a>
+                <a href="mailto:felipe.zapata.zavala@gmail.com">Soporte</a>
+            </div>
+            <p><strong>Sincronía</strong> &copy; 2026 Felipe Zapata. Todos los derechos reservados.</p>
+            <p>Santiago, Chile • Contacto: felipe.zapata.zavala@gmail.com</p>
+        </div>
+    </footer>
+
+</body>
+</html>

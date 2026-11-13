@@ -13,6 +13,13 @@ def formatear_clp(valor: int) -> str:
     return f"${valor:,}".replace(",", ".")
 
 
+def _sanitizar_linea(texto: Optional[str]) -> str:
+    """Elimina saltos de línea para prevenir inyección de cabeceras en correos."""
+    if not texto:
+        return ""
+    return texto.replace("\r", " ").replace("\n", " ").replace("\x00", "").strip()
+
+
 def _construir_cuerpo_texto(
     receptor_mostrar: str,
     nombre_paciente: str,
@@ -208,21 +215,21 @@ async def enviar_boleta_por_correo(
     if not gmail_webhook and not api_key:
         return False, "No hay servicio de correo configurado (GMAIL_APPS_SCRIPT_URL ni RESEND_API_KEY)."
 
-    destinatario_limpio = destinatario.strip()
+    destinatario_limpio = _sanitizar_linea(destinatario)
     if not destinatario_limpio:
         return False, "Correo del receptor vacío; correo omitido."
 
-    remitente = os.getenv("RESEND_FROM_EMAIL", "Sincronía APP <onboarding@resend.dev>").strip()
-    app_store_url = os.getenv("APP_STORE_URL", "").strip()
-    receptor_mostrar = nombre_receptor.strip() or nombre_paciente.strip() or "Paciente"
-    paciente_mostrar = nombre_paciente.strip() or receptor_mostrar
-    prof_mostrar = nombre_profesional.strip() or "Tu Profesional de Salud"
-    especialidad = profesion_profesional.strip()
+    remitente = _sanitizar_linea(os.getenv("RESEND_FROM_EMAIL", "Sincronía APP <onboarding@resend.dev>"))
+    app_store_url = _sanitizar_linea(os.getenv("APP_STORE_URL", ""))
+    receptor_mostrar = _sanitizar_linea(nombre_receptor) or _sanitizar_linea(nombre_paciente) or "Paciente"
+    paciente_mostrar = _sanitizar_linea(nombre_paciente) or receptor_mostrar
+    prof_mostrar = _sanitizar_linea(nombre_profesional) or "Tu Profesional de Salud"
+    especialidad = _sanitizar_linea(profesion_profesional)
     rut_fmt = formatear_rut_visual(rut_receptor)
     tasa_pct = f"{tasa_retencion * 100:.2f}%".replace(".", ",")
     folio_asunto = f"N° {folio}" if folio > 0 else "Oficial SII"
 
-    asunto = f"Boleta de Honorarios Electrónica {folio_asunto} - {prof_mostrar}"
+    asunto = _sanitizar_linea(f"Boleta de Honorarios Electrónica {folio_asunto} - {prof_mostrar}")
     cuerpo_texto = _construir_cuerpo_texto(
         receptor_mostrar=receptor_mostrar,
         nombre_paciente=paciente_mostrar,
@@ -254,7 +261,7 @@ async def enviar_boleta_por_correo(
 
     nombre_archivo = f"Boleta_Oficial_SII_{folio}.pdf" if folio > 0 else "Boleta_Oficial_SII.pdf"
     pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
-    cc_limpio = (cc_profesional or "").strip()
+    cc_limpio = _sanitizar_linea(cc_profesional)
     incluir_cc = bool(cc_limpio and cc_limpio.lower() != destinatario_limpio.lower())
 
     if gmail_webhook:
@@ -289,6 +296,10 @@ async def enviar_boleta_por_correo(
     if incluir_cc:
         payload["cc"] = [cc_limpio]
         payload["reply_to"] = cc_limpio
+    else:
+        reply_to_fallback = _sanitizar_linea(os.getenv("RESEND_REPLY_TO", ""))
+        if reply_to_fallback:
+            payload["reply_to"] = reply_to_fallback
 
     ok, msg = await _post_resend(payload, api_key=api_key, client=client)
     if ok:
@@ -302,15 +313,17 @@ async def enviar_correo_prueba(
     client: Optional[httpx.AsyncClient] = None,
 ) -> tuple[bool, str]:
     """Envía un correo simple sin adjuntos para verificar la configuración de Gmail Apps Script o Resend."""
+    dest_limpio = _sanitizar_linea(destinatario)
+    asunto_limpio = _sanitizar_linea(asunto) or "Prueba de conexión - Sincronía BHE"
     gmail_webhook = os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()
     if gmail_webhook:
         gmail_payload = {
             "secret": os.getenv("GMAIL_APPS_SCRIPT_SECRET", "").strip(),
-            "to": destinatario.strip(),
+            "to": dest_limpio,
             "cc": "",
             "replyTo": "",
             "senderName": "Sincronía Salud",
-            "subject": asunto,
+            "subject": asunto_limpio,
             "text": "Conexión exitosa entre el microservicio Sincronía BHE y tu cuenta Gmail.",
             "html": "<p>Conexión exitosa entre el microservicio <strong>Sincronía BHE</strong> y tu cuenta Gmail.</p>",
             "filename": "",
@@ -322,11 +335,11 @@ async def enviar_correo_prueba(
     if not api_key:
         return False, "No hay servicio de correo configurado (GMAIL_APPS_SCRIPT_URL ni RESEND_API_KEY)."
 
-    remitente = os.getenv("RESEND_FROM_EMAIL", "Sincronía APP <onboarding@resend.dev>").strip()
+    remitente = _sanitizar_linea(os.getenv("RESEND_FROM_EMAIL", "Sincronía APP <onboarding@resend.dev>"))
     payload = {
         "from": remitente,
-        "to": [destinatario.strip()],
-        "subject": asunto,
+        "to": [dest_limpio],
+        "subject": asunto_limpio,
         "text": "Conexión exitosa entre el microservicio Sincronía BHE y Resend.",
     }
     return await _post_resend(payload, api_key=api_key, client=client)

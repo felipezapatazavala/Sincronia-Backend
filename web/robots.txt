@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sincronia-bhe-backend-production.up.railway.app/sitemap.xml

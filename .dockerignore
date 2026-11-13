@@ -4,5 +4,6 @@ __pycache__
 .env
 .pytest_cache
 tests
+data
 .git
 .DS_Store

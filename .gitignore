@@ -3,4 +3,5 @@ __pycache__/
 *.py[cod]
 .env
 .pytest_cache/
+data/
 .DS_Store

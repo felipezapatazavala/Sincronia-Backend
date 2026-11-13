@@ -1,51 +1,38 @@
-# Sincronía Backend — Microservicio Propio de Emisión BHE (SII + Resend)
+# Sincronía Backend — Microservicio BHE SII + Web Legal ($0 dominio)
 
-Microservicio ligero en **FastAPI + Playwright (Chromium) + Resend** diseñado para correr en contenedores económicos (~$5 USD/mes en Railway o $7 USD/mes en Render) y emitir Boletas de Honorarios Electrónicas (BHE) directamente en el SII sin pagar comisión por boleta ($0/boleta) ni abrir apps externas desde iOS.
+Microservicio seguro en **FastAPI + Playwright (Chromium) + SQLite WAL + Google Apps Script** diseñado para operar en **Railway** sin comprar dominio propio ni pagar comisión por boleta ($0/boleta).
 
-## Flujo completo
+## Qué incluye ahora
 
-1. La app iOS envía `POST /api/v1/bhe/emitir` con `rutEmisor`, `clave`, `rutReceptor`, `monto`, `glosa` y `correos` (`paciente` y `profesional`).
-2. El servidor valida ambos RUT con **Módulo 11** antes de abrir el navegador y calcula montos brutos/líquidos con retención vigente **2026 (15,25%)**.
-3. Protegido por un semáforo de concurrencia (`MAX_CONCURRENT_BROWSERS=1` para cuidar la RAM de 512 MB), abre Chromium headless, inicia sesión en el SII, rellena el formulario BHE, confirma la emisión (o se detiene en vista previa si `modoBorrador: true`) y captura el PDF oficial de **Ver boleta**.
-4. Si `enviarCorreo: true` y la boleta fue emitida, despacha automáticamente el correo vía **Resend** (3.000 correos gratis/mes) al paciente con copia al profesional y el PDF oficial adjunto.
-5. Si el SII muestra un CAPTCHA/verificación humana, responde de forma explícita `estado: "requiere_captcha"` sin intentar evadirlo.
+1. **Emisión y Anulación BHE en el SII (`POST /api/v1/bhe/emitir`, `/emitir-async`, `/anular`):**
+   - Valida ambos RUT con **Módulo 11** y calcula montos con la retención vigente **2026 (15,25%)**.
+   - Controla concurrencia con semáforo (`MAX_CONCURRENT_BROWSERS=1`) y devuelve el PDF oficial de **Ver boleta**.
+   - Si el SII muestra un CAPTCHA/verificación humana, responde `estado: "requiere_captcha"` sin intentar evadirlo.
+2. **Autenticación multiusuario JWT + Cuota Gratuita + StoreKit 2 (`POST /api/v1/auth/session`):**
+   - Handshake anti-replay HMAC-SHA256 con la app iOS, JWT `HS256`, verificación criptográfica local de recibos **Apple StoreKit 2** (`Apple Root CA - G3`), cuota gratuita de 3 BHE/mes por dispositivo/RUT y rate limiting.
+3. **Web pública, Privacidad y Términos (`/` , `/privacidad`, `/terminos`, `/soporte`):**
+   - Servidos directamente desde `./web/` por FastAPI bajo HTTPS en `https://sincronia-bhe-backend-production.up.railway.app`, sin pagar hosting aparte ni dominio propio.
+4. **Envío automático de PDF por correo SIN dominio (`gmail_apps_script.js`):**
+   - Funciona con una cuenta `@gmail.com` gratuita (~100 correos/día gratis) enviando el PDF adjunto al paciente con `replyTo` hacia el correo del profesional. Si se alcanza la cuota diaria o no se configura webhook, la app iOS conserva el PDF para enviarlo en 1 toque desde el teléfono.
 
-## Ejecución local en Mac
+---
+
+## Despliegue y variables obligatorias en Railway
+
+1. Verifica que Railway monte opcionalmente un **Volume en `/data`** (si no hay Volume, usa `./data/sincronia.db` dentro del contenedor mientras dure el deploy).
+2. Configura las variables en Railway (referencia completa en `.env.example`):
+   - `JWT_SECRET_KEY`: secreto largo exclusivo del servidor (`openssl rand -hex 32`).
+   - `APP_HANDSHAKE_SECRET`: secreto compartido con `SincroniaBHEService.swift`.
+   - `ADMIN_API_KEY`: clave secreta para endpoints administrativos (`/api/v1/email/test`).
+   - `GMAIL_APPS_SCRIPT_URL` y `GMAIL_APPS_SCRIPT_SECRET`: URL y token tras instalar `gmail_apps_script.js` en [script.google.com](https://script.google.com).
+   - *(Solo si en el futuro compras dominio propio)*: `RESEND_API_KEY`, `RESEND_FROM_EMAIL` y `RESEND_REPLY_TO`.
+   - `SII_TASA_RETENCION=0.1525`
+
+---
+
+## Pruebas locales en Mac
 
 ```bash
 cd /Users/felipe/.gemini/antigravity/scratch/SincroniaBackend
-cp .env.example .env
-# Edita .env con tu API_SECRET_KEY y RESEND_API_KEY
-source .venv/bin/activate
-uvicorn main:app --reload --port 8000
+PYTHONPATH=.:tests .venv/bin/python -m unittest discover -s tests -v
 ```
-
-Abre Swagger UI para probar en segundos sin compilar TestFlight:
-`http://127.0.0.1:8000/docs`
-
-- Usa `"modoBorrador": true` para probar login, navegación y llenado hasta el borrador del SII **sin emitir una boleta tributaria real**.
-- Para probar correos sin tocar el SII usa `POST /api/v1/email/test`.
-- Para probar la suite automatizada local (sin red, con servidor SII simulado en Chromium):
-  ```bash
-  .venv/bin/python -m unittest discover -s tests -v
-  ```
-
-## Despliegue en Railway (~$5 USD/mes)
-
-1. Sube `SincroniaBackend` a un repositorio privado de GitHub (o usa `railway up` desde esta carpeta).
-2. Railway detectará automáticamente `Dockerfile` y `railway.toml` (con healthcheck en `/health`).
-3. Configura las variables de entorno en Railway:
-   - `API_SECRET_KEY`: clave secreta larga compartida con tu app iOS.
-   - `RESEND_API_KEY`: tu API key de Resend.
-   - `RESEND_FROM_EMAIL`: por ejemplo `Sincronía Salud <boletas@tudominio.cl>` (recuerda verificar tu dominio en [resend.com/domains](https://resend.com/domains) para poder enviar a cualquier paciente; con `onboarding@resend.dev` Resend solo entrega a tu propio correo de cuenta).
-   - `SII_TASA_RETENCION`: `0.1525` (año 2026).
-
-## Despliegue alternativo en Render
-
-El archivo `render.yaml` deja listo el servicio Docker Web con healthcheck en `/health` y variables de entorno.
-
-## Notas operacionales importantes
-
-- **Resiliencia ante cambios del SII:** Dado que el SII no dispone de una API REST pública oficial para BHE, si el portal web del SII cambia un selector HTML o texto de botón, solo actualizas `sii_automator.py` y redeployas en minutos sin esperar revisión en App Store.
-- **Seguridad:** La `clave` tributaria nunca se registra en logs ni en capturas de pantalla. En iOS, almacénala siempre en **Keychain** (`SincroniaBHEService.swift` incluye `KeychainSII`).
-- **Idempotencia:** Envía siempre `idempotencyKey` (o header `X-Idempotency-Key`) por cita/pago para evitar emitir dos boletas si se corta la señal móvil del teléfono.
