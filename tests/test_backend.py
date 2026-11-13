@@ -1015,6 +1015,10 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
         self.assertEqual(ent.product_id, "com.felipe.consulta360.pro.anual")
         self.assertEqual(ent.environment, "Production")
 
+        root_sem, sem_jws = _build_apple_style_chain_and_jws(product_id="com.felipe.consulta360.pro.semestral")
+        ent_sem = verificar_transaccion_storekit(sem_jws, trusted_root_pem=root_sem)
+        self.assertEqual(ent_sem.product_id, "com.felipe.consulta360.pro.semestral")
+
         # Cadena no confiable (otro Root CA) debe ser rechazada
         other_root, forged_jws = _build_apple_style_chain_and_jws()
         self.assertNotEqual(root_pem, other_root)

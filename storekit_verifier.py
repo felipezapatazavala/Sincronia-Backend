@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 DEFAULT_BUNDLE_ID = "com.felipe.consulta360"
 PRO_PRODUCT_IDS = frozenset({
     "com.felipe.consulta360.pro.anual",
+    "com.felipe.consulta360.pro.semestral",
     "com.felipe.consulta360.pro.mensual",
 })
 APPLE_ROOT_G3_SHA256 = bytes.fromhex(
