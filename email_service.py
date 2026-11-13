@@ -315,20 +315,43 @@ async def enviar_correo_prueba(
     """Envía un correo simple sin adjuntos para verificar la configuración de Gmail Apps Script o Resend."""
     dest_limpio = _sanitizar_linea(destinatario)
     asunto_limpio = _sanitizar_linea(asunto) or "Prueba de conexión - Sincronía BHE"
+    return await _despachar_correo_simple(
+        destinatario=dest_limpio,
+        asunto=asunto_limpio,
+        cuerpo_texto="Conexión exitosa entre el microservicio Sincronía BHE y tu servicio de correo.",
+        cuerpo_html="<p>Conexión exitosa entre el microservicio <strong>Sincronía BHE</strong> y tu servicio de correo.</p>",
+        sender_name="Sincronía Salud",
+        client=client,
+    )
+
+
+async def _despachar_correo_simple(
+    destinatario: str,
+    asunto: str,
+    cuerpo_texto: str,
+    cuerpo_html: str,
+    sender_name: str,
+    reply_to: str = "",
+    metadata_extra: Optional[dict] = None,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Despacha un correo sin adjuntos vía Gmail Apps Script o Resend."""
     gmail_webhook = os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()
     if gmail_webhook:
-        gmail_payload = {
+        gmail_payload: dict = {
             "secret": os.getenv("GMAIL_APPS_SCRIPT_SECRET", "").strip(),
-            "to": dest_limpio,
+            "to": destinatario,
             "cc": "",
-            "replyTo": "",
-            "senderName": "Sincronía Salud",
-            "subject": asunto_limpio,
-            "text": "Conexión exitosa entre el microservicio Sincronía BHE y tu cuenta Gmail.",
-            "html": "<p>Conexión exitosa entre el microservicio <strong>Sincronía BHE</strong> y tu cuenta Gmail.</p>",
+            "replyTo": reply_to,
+            "senderName": sender_name,
+            "subject": asunto,
+            "text": cuerpo_texto,
+            "html": cuerpo_html,
             "filename": "",
             "pdfBase64": "",
         }
+        if metadata_extra:
+            gmail_payload.update(metadata_extra)
         return await _post_gmail_apps_script(gmail_payload, webhook_url=gmail_webhook, client=client)
 
     api_key = os.getenv("RESEND_API_KEY", "").strip()
@@ -336,10 +359,80 @@ async def enviar_correo_prueba(
         return False, "No hay servicio de correo configurado (GMAIL_APPS_SCRIPT_URL ni RESEND_API_KEY)."
 
     remitente = _sanitizar_linea(os.getenv("RESEND_FROM_EMAIL", "Sincronía APP <onboarding@resend.dev>"))
-    payload = {
+    payload: dict = {
         "from": remitente,
-        "to": [dest_limpio],
-        "subject": asunto_limpio,
-        "text": "Conexión exitosa entre el microservicio Sincronía BHE y Resend.",
+        "to": [destinatario],
+        "subject": asunto,
+        "text": cuerpo_texto,
+        "html": cuerpo_html,
     }
+    if reply_to:
+        payload["reply_to"] = reply_to
     return await _post_resend(payload, api_key=api_key, client=client)
+
+
+async def enviar_consulta_soporte(
+    nombre: str,
+    correo_usuario: str,
+    motivo: str,
+    mensaje: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Envía una consulta del formulario web de soporte sin exponer correos en el frontend."""
+    dest_soporte = (
+        _sanitizar_linea(os.getenv("SOPORTE_EMAIL", ""))
+        or _sanitizar_linea(os.getenv("RESEND_REPLY_TO", ""))
+    )
+    if not dest_soporte:
+        return False, "Destino de soporte no configurado (SOPORTE_EMAIL)."
+
+    nombre_limpio = _sanitizar_linea(nombre) or "Usuario Sincronía"
+    correo_limpio = _sanitizar_linea(correo_usuario)
+    motivo_limpio = _sanitizar_linea(motivo) or "Soporte Técnico"
+    mensaje_limpio = mensaje.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "").strip()
+
+    esc = html.escape
+    mensaje_html = esc(mensaje_limpio).replace("\n", "<br>")
+    asunto = _sanitizar_linea(f"[Sincronía Soporte] {motivo_limpio} — {nombre_limpio}")
+    cuerpo_texto = (
+        f"Nueva consulta recibida desde el formulario de Soporte de Sincronía\n\n"
+        f"• Nombre: {nombre_limpio}\n"
+        f"• Correo para responder: {correo_limpio}\n"
+        f"• Motivo: {motivo_limpio}\n\n"
+        f"--- MENSAJE ---\n"
+        f"{mensaje_limpio}\n"
+    )
+    cuerpo_html = (
+        "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8FAFC;padding:20px;'>"
+        "<div style='max-width:600px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;overflow:hidden;'>"
+        "<div style='background:linear-gradient(135deg,#8525DE,#D94690);padding:18px 24px;color:#FFFFFF;'>"
+        "<div style='font-size:12px;text-transform:uppercase;letter-spacing:0.8px;opacity:0.9;'>Sincronía • Formulario Web</div>"
+        f"<div style='font-size:19px;font-weight:700;margin-top:4px;'>{esc(motivo_limpio)}</div>"
+        "</div>"
+        "<div style='padding:22px 24px;font-size:14px;line-height:1.6;'>"
+        f"<p style='margin:0 0 8px;'><strong>Nombre:</strong> {esc(nombre_limpio)}</p>"
+        f"<p style='margin:0 0 8px;'><strong>Responder a:</strong> {esc(correo_limpio)}</p>"
+        f"<p style='margin:0 0 16px;'><strong>Motivo:</strong> {esc(motivo_limpio)}</p>"
+        "<div style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:14px 16px;color:#1E293B;'>"
+        f"{mensaje_html}"
+        "</div></div></div></body></html>"
+    )
+
+    ok, detail = await _despachar_correo_simple(
+        destinatario=dest_soporte,
+        asunto=asunto,
+        cuerpo_texto=cuerpo_texto,
+        cuerpo_html=cuerpo_html,
+        sender_name="Sincronía Soporte",
+        reply_to=correo_limpio,
+        metadata_extra={
+            "tipo": "soporte",
+            "nombre": nombre_limpio,
+            "motivo": motivo_limpio,
+            "mensaje": mensaje_limpio,
+        },
+        client=client,
+    )
+    if ok:
+        return True, "Consulta enviada a Soporte."
+    return False, detail

@@ -25,6 +25,7 @@ Microservicio seguro en **FastAPI + Playwright (Chromium) + SQLite WAL + Google 
    - `APP_HANDSHAKE_SECRET`: secreto compartido con `SincroniaBHEService.swift`.
    - `ADMIN_API_KEY`: clave secreta para endpoints administrativos (`/api/v1/email/test`).
    - `GMAIL_APPS_SCRIPT_URL` y `GMAIL_APPS_SCRIPT_SECRET`: URL y token tras instalar `gmail_apps_script.js` en [script.google.com](https://script.google.com).
+   - `SOPORTE_EMAIL`: correo privado donde llegarán las consultas enviadas desde el formulario web `/soporte` (nunca se expone en el sitio).
    - *(Solo si en el futuro compras dominio propio)*: `RESEND_API_KEY`, `RESEND_FROM_EMAIL` y `RESEND_REPLY_TO`.
    - `SII_TASA_RETENCION=0.1525`
 

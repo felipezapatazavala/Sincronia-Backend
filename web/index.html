@@ -163,11 +163,53 @@
     <section id="soporte" class="section">
         <div class="container">
             <div class="support-box">
-                <h3>¿Necesitas Ayuda o Soporte Técnico?</h3>
-                <p>Si tienes dudas sobre facturación en el SII, suscripciones PRO, envío de correos o recuperación de cuenta, escríbenos directamente.</p>
-                <a href="mailto:felipe.zapata.zavala@gmail.com?subject=Soporte%20Sincronia" class="contact-email">
-                    ✉️ Contactar a Soporte: felipe.zapata.zavala@gmail.com
-                </a>
+                <div class="support-header">
+                    <h3>¿Necesitas Ayuda o Soporte Técnico?</h3>
+                    <p>Escríbenos directamente a través de este formulario si tienes dudas sobre boletas en el SII, suscripciones PRO, envío de correos o solicitudes de privacidad.</p>
+                </div>
+
+                <form id="soporte-form" class="support-form" novalidate>
+                    <div class="hp-field" aria-hidden="true">
+                        <label for="soporte-website">Sitio web</label>
+                        <input id="soporte-website" name="website" type="text" tabindex="-1" autocomplete="off">
+                    </div>
+
+                    <div class="form-row">
+                        <div class="form-field">
+                            <label for="soporte-nombre">Nombre completo</label>
+                            <input id="soporte-nombre" name="nombre" type="text" placeholder="Ej. Camila Rojas" required minlength="2" maxlength="120">
+                        </div>
+
+                        <div class="form-field">
+                            <label for="soporte-correo">Tu correo para responderte</label>
+                            <input id="soporte-correo" name="correo" type="email" placeholder="nombre@ejemplo.cl" required maxlength="254">
+                            <span class="field-hint">Solo lo usaremos para contestar tu consulta.</span>
+                        </div>
+                    </div>
+
+                    <div class="form-field">
+                        <label for="soporte-motivo">Motivo de la consulta</label>
+                        <select id="soporte-motivo" name="motivo" required>
+                            <option value="Soporte Técnico">Soporte Técnico / Uso de la app</option>
+                            <option value="Boletas SII">Boletas de Honorarios Electrónicas (SII)</option>
+                            <option value="Suscripción PRO">Suscripción Sincronía PRO / Facturación Apple</option>
+                            <option value="Privacidad y Datos">Privacidad y Derechos sobre Datos</option>
+                            <option value="Otro">Otro tema</option>
+                        </select>
+                    </div>
+
+                    <div class="form-field">
+                        <label for="soporte-mensaje">Mensaje</label>
+                        <textarea id="soporte-mensaje" name="mensaje" placeholder="Cuéntanos brevemente qué necesitas o qué ocurrió (sin incluir tu Clave Tributaria SII)." required minlength="10" maxlength="3000"></textarea>
+                    </div>
+
+                    <div class="form-actions">
+                        <button id="soporte-btn" type="submit" class="btn-submit">Enviar Consulta a Soporte</button>
+                        <span class="form-privacy-note">Nunca compartas tu Clave SII ni datos de pacientes.</span>
+                    </div>
+
+                    <div id="soporte-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+                </form>
             </div>
         </div>
     </section>
@@ -195,12 +237,83 @@
                 <a href="/">Inicio</a>
                 <a href="/privacidad">Política de Privacidad</a>
                 <a href="/terminos">Términos del Servicio</a>
-                <a href="mailto:felipe.zapata.zavala@gmail.com">Soporte</a>
+                <a href="/soporte#soporte">Soporte</a>
             </div>
             <p><strong>Sincronía</strong> &copy; 2026 Felipe Zapata. Todos los derechos reservados.</p>
             <p>Gestión clínica y tributaria para profesionales independientes en Chile.</p>
         </div>
     </footer>
+
+    <script>
+        (function () {
+            if (/^\/soporte\/?$/.test(window.location.pathname) && !window.location.hash) {
+                var sec = document.getElementById("soporte");
+                if (sec) {
+                    sec.scrollIntoView({ behavior: "smooth" });
+                }
+            }
+
+            var form = document.getElementById("soporte-form");
+            var btn = document.getElementById("soporte-btn");
+            var feedback = document.getElementById("soporte-feedback");
+            if (!form || !btn || !feedback) return;
+
+            function mostrar(tipo, texto) {
+                feedback.className = "form-feedback " + tipo;
+                feedback.textContent = texto;
+            }
+
+            form.addEventListener("submit", async function (e) {
+                e.preventDefault();
+                feedback.className = "form-feedback";
+                feedback.textContent = "";
+
+                var nombre = (document.getElementById("soporte-nombre").value || "").trim();
+                var correo = (document.getElementById("soporte-correo").value || "").trim();
+                var motivo = (document.getElementById("soporte-motivo").value || "Soporte Técnico").trim();
+                var mensaje = (document.getElementById("soporte-mensaje").value || "").trim();
+                var website = (document.getElementById("soporte-website").value || "").trim();
+
+                if (nombre.length < 2) {
+                    mostrar("err", "Por favor ingresa tu nombre completo.");
+                    return;
+                }
+                if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(correo)) {
+                    mostrar("err", "Por favor ingresa un correo electrónico válido para responderte.");
+                    return;
+                }
+                if (mensaje.length < 10) {
+                    mostrar("err", "Por favor describe tu consulta en al menos 10 caracteres.");
+                    return;
+                }
+
+                btn.disabled = true;
+                btn.textContent = "Enviando consulta...";
+
+                try {
+                    var resp = await fetch("/api/soporte", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ nombre: nombre, correo: correo, motivo: motivo, mensaje: mensaje, website: website })
+                    });
+                    var data = {};
+                    try { data = await resp.json(); } catch (_) {}
+
+                    if (resp.ok && data.ok) {
+                        mostrar("ok", data.mensaje || "¡Mensaje enviado! Te responderemos a la brevedad.");
+                        form.reset();
+                    } else {
+                        mostrar("err", data.detail || "No pudimos enviar tu consulta en este momento. Intenta nuevamente en unos minutos.");
+                    }
+                } catch (_) {
+                    mostrar("err", "Error de conexión al enviar la consulta. Verifica tu internet e inténtalo de nuevo.");
+                } finally {
+                    btn.disabled = false;
+                    btn.textContent = "Enviar Consulta a Soporte";
+                }
+            });
+        })();
+    </script>
 
 </body>
 </html>

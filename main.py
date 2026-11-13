@@ -15,7 +15,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from email_service import enviar_boleta_por_correo, enviar_correo_prueba
+from email_service import enviar_boleta_por_correo, enviar_consulta_soporte, enviar_correo_prueba
 from rate_limiter import (
     SIIAuthLockoutTracker,
     SlidingWindowRateLimiter,
@@ -343,6 +343,16 @@ class BHEAnularResponse(BaseModel):
     alertas_sii: list[str] = Field(default_factory=list)
     pasos_ejecutados: list[str] = Field(default_factory=list)
     screenshot_base64: Optional[str] = None
+
+
+class SoporteContactoRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    nombre: str = Field(min_length=2, max_length=120)
+    correo: str = Field(min_length=5, max_length=254)
+    motivo: str = Field(default="Soporte Técnico", min_length=2, max_length=80)
+    mensaje: str = Field(min_length=10, max_length=3000)
+    website: str = Field(default="", max_length=120)
 
 
 # --- Helpers de negocio y seguridad ---
@@ -752,7 +762,60 @@ async def health():
         "api_key_configured": bool(os.getenv("API_SECRET_KEY", "").strip()),
         "gmail_configured": bool(os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()),
         "resend_configured": bool(os.getenv("RESEND_API_KEY", "").strip()),
+        "soporte_configured": bool(os.getenv("SOPORTE_EMAIL", "").strip() or os.getenv("RESEND_REPLY_TO", "").strip()),
         "tasa_retencion_vigente": _tasa_retencion_actual(),
+    }
+
+
+@app.post("/api/soporte", include_in_schema=False)
+async def enviar_soporte_web(
+    req: SoporteContactoRequest,
+    request: Request,
+    response: Response,
+):
+    """Recibe consultas desde el formulario web /soporte sin exponer correos en HTML."""
+    if req.website.strip():
+        return {"ok": True, "mensaje": "Tu consulta fue recibida por el equipo de Sincronía."}
+
+    nombre = limpiar_y_validar_texto_linea(req.nombre, "nombre")
+    if len(nombre) < 2:
+        raise HTTPException(status_code=422, detail="Ingresa tu nombre completo (mínimo 2 caracteres).")
+
+    correo = validar_email_opcional(req.correo, "correo")
+    if not correo:
+        raise HTTPException(status_code=422, detail="Ingresa un correo electrónico válido para responderte.")
+
+    motivo = limpiar_y_validar_texto_linea(req.motivo, "motivo") or "Soporte Técnico"
+    mensaje_limpio = req.mensaje.replace("\x00", "").strip()
+    if len(mensaje_limpio) < 10:
+        raise HTTPException(status_code=422, detail="Describe brevemente tu consulta (mínimo 10 caracteres).")
+
+    client_ip = extraer_ip_cliente(request)
+    rate_res = exigir_rate_limit(
+        _RATE_LIMITER,
+        bucket=f"soporte:{client_ip}",
+        limit=_env_int("RATE_LIMIT_SOPORTE_PER_10MIN", 5),
+        window_seconds=600,
+        mensaje="Has enviado varias consultas seguidas. Por favor espera unos minutos antes de volver a escribir.",
+    )
+    for k, v in headers_rate_limit(rate_res).items():
+        response.headers[k] = v
+
+    ok, _ = await enviar_consulta_soporte(
+        nombre=nombre,
+        correo_usuario=correo,
+        motivo=motivo,
+        mensaje=mensaje_limpio,
+    )
+    if not ok:
+        raise HTTPException(
+            status_code=503,
+            detail="No pudimos enviar tu consulta en este momento. Inténtalo nuevamente en unos minutos.",
+        )
+
+    return {
+        "ok": True,
+        "mensaje": "¡Mensaje enviado! Te responderemos a la brevedad al correo que indicaste.",
     }
 
 

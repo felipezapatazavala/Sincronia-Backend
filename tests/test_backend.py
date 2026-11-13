@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from playwright.async_api import Route, async_playwright
 
 import main
-from email_service import enviar_boleta_por_correo, formatear_clp
+from email_service import enviar_boleta_por_correo, enviar_consulta_soporte, formatear_clp
 from rut_utils import calcular_montos_bhe, es_rut_valido, formatear_rut_api, formatear_rut_visual
 from security import calcular_hmac_handshake
 from sii_automator import ResultadoAnulacionSII, ResultadoEmisionSII, ejecutar_anulacion_sii, ejecutar_emision_sii
@@ -494,6 +494,50 @@ class TestEmailService(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertNotIn("cc", captured[0])
         self.assertEqual(captured[0]["reply_to"], "contacto@sincroniapp.cl")
+
+    async def test_envio_consulta_soporte_escapa_html_y_usa_reply_to(self):
+        captured: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+
+        with patch.dict(
+            os.environ,
+            {
+                "GMAIL_APPS_SCRIPT_URL": "https://script.google.com/macros/s/demo/exec",
+                "GMAIL_APPS_SCRIPT_SECRET": "sec_soporte",
+                "SOPORTE_EMAIL": "destino-oculto@gmail.com",
+            },
+        ):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                ok, detail = await enviar_consulta_soporte(
+                    nombre="Camila Rojas",
+                    correo_usuario="camila@consulta.cl",
+                    motivo="Boletas SII",
+                    mensaje="Hola <script>alert(1)</script>\nSegunda línea",
+                    client=client,
+                )
+
+        self.assertTrue(ok)
+        self.assertIn("Soporte", detail)
+        self.assertEqual(len(captured), 1)
+        payload = captured[0]
+        self.assertEqual(payload["to"], "destino-oculto@gmail.com")
+        self.assertEqual(payload["replyTo"], "camila@consulta.cl")
+        self.assertEqual(payload["tipo"], "soporte")
+        self.assertNotIn("<script>", payload["html"])
+        self.assertIn("&lt;script&gt;", payload["html"])
+        self.assertIn("Segunda línea", payload["text"])
+
+        with patch.dict(os.environ, {"SOPORTE_EMAIL": "", "RESEND_REPLY_TO": ""}):
+            ok_missing, _ = await enviar_consulta_soporte(
+                nombre="Camila Rojas",
+                correo_usuario="camila@consulta.cl",
+                motivo="Otro",
+                mensaje="Necesito ayuda con mi cuenta.",
+            )
+        self.assertFalse(ok_missing)
 
 
 class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
@@ -1277,6 +1321,11 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             self.assertEqual(resp.status_code, 200, f"Fallo en {ruta}")
             self.assertIn("text/html", resp.headers.get("content-type", ""))
             self.assertIn(texto, resp.text)
+            self.assertNotIn("felipe.zapata.zavala@gmail.com", resp.text.lower())
+            self.assertNotIn("mailto:", resp.text.lower())
+
+        soporte_html = self.client.get("/soporte").text
+        self.assertIn('id="soporte-form"', soporte_html)
 
         css = self.client.get("/styles.css")
         self.assertEqual(css.status_code, 200)
@@ -1288,6 +1337,102 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
 
         bad_asset = self.client.get("/assets/..%2Fmain.py")
         self.assertEqual(bad_asset.status_code, 404)
+
+    def test_formulario_soporte_publico_rate_limit_y_honeypot(self):
+        with patch.dict(
+            os.environ,
+            {
+                "SOPORTE_EMAIL": "",
+                "RESEND_REPLY_TO": "",
+                "RATE_LIMIT_SOPORTE_PER_10MIN": "2",
+            },
+        ):
+            r_health_off = self.client.get("/health")
+            self.assertEqual(r_health_off.status_code, 200)
+            self.assertFalse(r_health_off.json()["soporte_configured"])
+
+            r_503 = self.client.post(
+                "/api/soporte",
+                json={
+                    "nombre": "Camila Rojas",
+                    "correo": "camila@consulta.cl",
+                    "motivo": "Soporte Técnico",
+                    "mensaje": "No puedo emitir mi boleta de esta sesión.",
+                    "website": "",
+                },
+            )
+            self.assertEqual(r_503.status_code, 503)
+            self.assertNotIn("SOPORTE_EMAIL", r_503.text)
+
+        main._RATE_LIMITER.reset()
+        mock_envio = AsyncMock(return_value=(True, "Consulta enviada a Soporte."))
+        with (
+            patch("main.enviar_consulta_soporte", mock_envio),
+            patch.dict(
+                os.environ,
+                {
+                    "SOPORTE_EMAIL": "soporte-privado@example.com",
+                    "RATE_LIMIT_SOPORTE_PER_10MIN": "2",
+                },
+            ),
+        ):
+            r_health_on = self.client.get("/health")
+            self.assertTrue(r_health_on.json()["soporte_configured"])
+
+            # Validaciones de formato (correo inválido y mensaje corto)
+            r_bad_mail = self.client.post(
+                "/api/soporte",
+                json={
+                    "nombre": "Camila Rojas",
+                    "correo": "correo-invalido",
+                    "motivo": "Soporte Técnico",
+                    "mensaje": "Mensaje de prueba suficientemente largo.",
+                },
+            )
+            self.assertEqual(r_bad_mail.status_code, 422)
+
+            # Honeypot relleno: responde 200 silencioso pero NO despacha correo
+            r_bot = self.client.post(
+                "/api/soporte",
+                json={
+                    "nombre": "Bot Spam",
+                    "correo": "bot@spam.invalid",
+                    "motivo": "Otro",
+                    "mensaje": "Compra enlaces baratos ahora mismo.",
+                    "website": "https://spam.invalid",
+                },
+            )
+            self.assertEqual(r_bot.status_code, 200)
+            self.assertEqual(mock_envio.await_count, 0)
+
+            # 2 envíos legítimos permitidos
+            for idx in range(2):
+                r_ok = self.client.post(
+                    "/api/soporte",
+                    json={
+                        "nombre": f"Ps. Andrés {idx}",
+                        "correo": "andres@consulta.cl",
+                        "motivo": "Boletas SII",
+                        "mensaje": "Consulta válida sobre boletas emitidas hoy.",
+                    },
+                )
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertTrue(r_ok.json()["ok"])
+
+            self.assertEqual(mock_envio.await_count, 2)
+
+            # 3er envío en la ventana bloqueado por rate limit
+            r_rl = self.client.post(
+                "/api/soporte",
+                json={
+                    "nombre": "Ps. Andrés 3",
+                    "correo": "andres@consulta.cl",
+                    "motivo": "Otro",
+                    "mensaje": "Tercer mensaje consecutivo dentro de la misma ventana.",
+                },
+            )
+            self.assertEqual(r_rl.status_code, 429)
+            self.assertIn("Retry-After", r_rl.headers)
 
 
 if __name__ == "__main__":

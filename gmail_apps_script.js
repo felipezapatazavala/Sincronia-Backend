@@ -16,6 +16,9 @@
  */
 
 const SECRET_TOKEN = "CAMBIA_ESTE_SECRETO";
+// Opcional: si deseas guardar además cada consulta del formulario de soporte en una hoja de Google Sheets,
+// pega aquí el ID de la hoja (ej. lo que va entre /d/ y /edit en la URL de Google Sheets).
+const SOPORTE_SHEET_ID = "";
 
 function doPost(e) {
   try {
@@ -26,7 +29,27 @@ function doPost(e) {
       return jsonResponse({ ok: false, error: "Token secreto inválido." });
     }
 
-    if (!data.to) {
+    let recipient = data.to || "";
+    if (recipient === "__PROPIO__") {
+      recipient = Session.getEffectiveUser().getEmail();
+    }
+
+    if (data.tipo === "soporte" && SOPORTE_SHEET_ID) {
+      try {
+        const sheet = SpreadsheetApp.openById(SOPORTE_SHEET_ID).getSheets()[0];
+        sheet.appendRow([
+          new Date(),
+          data.nombre || "",
+          data.replyTo || "",
+          data.motivo || "",
+          data.mensaje || ""
+        ]);
+      } catch (_sheetErr) {
+        // Si falla el registro opcional en Sheets, igual enviamos el correo de soporte.
+      }
+    }
+
+    if (!recipient) {
       return jsonResponse({ ok: false, error: "Falta correo destinatario." });
     }
 
@@ -43,7 +66,7 @@ function doPost(e) {
     }
 
     GmailApp.sendEmail(
-      data.to,
+      recipient,
       data.subject || "Boleta de Honorarios Electrónica SII",
       data.text || "",
       options
