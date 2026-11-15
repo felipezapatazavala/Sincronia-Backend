@@ -1328,6 +1328,12 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             self.assertNotIn("felipe.zapata.zavala@gmail.com", resp.text.lower())
             self.assertNotIn("mailto:", resp.text.lower())
 
+            head_resp = self.client.head(ruta)
+            self.assertEqual(head_resp.status_code, 200, f"Fallo HEAD en {ruta}")
+
+        self.assertEqual(self.client.head("/privacidad/").status_code, 200)
+        self.assertEqual(self.client.head("/health").status_code, 200)
+
         soporte_html = self.client.get("/soporte").text
         self.assertIn('id="soporte-form"', soporte_html)
 

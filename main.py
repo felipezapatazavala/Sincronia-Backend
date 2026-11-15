@@ -704,52 +704,52 @@ def _serve_web_file(rel_path: str, media_type: Optional[str] = None, cache_secon
 
 
 # --- Endpoints públicos (Web, Privacidad, Términos y Salud) ---
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_home():
     return _serve_web_file("index.html", "text/html; charset=utf-8", cache_seconds=300)
 
 
-@app.get("/soporte", include_in_schema=False)
-@app.get("/soporte/", include_in_schema=False)
+@app.api_route("/soporte", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/soporte/", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_soporte():
     return _serve_web_file("index.html", "text/html; charset=utf-8", cache_seconds=300)
 
 
-@app.get("/privacidad", include_in_schema=False)
-@app.get("/privacidad/", include_in_schema=False)
+@app.api_route("/privacidad", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/privacidad/", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_privacidad():
     return _serve_web_file("privacidad/index.html", "text/html; charset=utf-8", cache_seconds=300)
 
 
-@app.get("/terminos", include_in_schema=False)
-@app.get("/terminos/", include_in_schema=False)
+@app.api_route("/terminos", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/terminos/", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_terminos():
     return _serve_web_file("terminos/index.html", "text/html; charset=utf-8", cache_seconds=300)
 
 
-@app.get("/styles.css", include_in_schema=False)
+@app.api_route("/styles.css", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_styles():
     return _serve_web_file("styles.css", "text/css; charset=utf-8", cache_seconds=3600)
 
 
-@app.get("/robots.txt", include_in_schema=False)
+@app.api_route("/robots.txt", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_robots():
     return _serve_web_file("robots.txt", "text/plain; charset=utf-8", cache_seconds=3600)
 
 
-@app.get("/sitemap.xml", include_in_schema=False)
+@app.api_route("/sitemap.xml", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_sitemap():
     return _serve_web_file("sitemap.xml", "application/xml; charset=utf-8", cache_seconds=3600)
 
 
-@app.get("/assets/{asset_name}", include_in_schema=False)
+@app.api_route("/assets/{asset_name}", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_asset(asset_name: str):
     if "/" in asset_name or "\\" in asset_name or asset_name in ("", ".", ".."):
         raise HTTPException(status_code=404, detail="Asset no encontrado.")
     return _serve_web_file(f"assets/{asset_name}", cache_seconds=86400)
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {
         "status": "ok",
