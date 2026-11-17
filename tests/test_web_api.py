@@ -1,0 +1,348 @@
+import os
+import time
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from fastapi.testclient import TestClient
+
+import main
+from sii_automator import ResultadoAnulacionSII, ResultadoEmisionSII
+
+SAMPLE_PDF = (
+    b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+    b"2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n"
+    b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
+    b"xref\n0 4\n0000000000 65535 f \n"
+    b"trailer<</Size 4/Root 1 0 R>>\nstartxref\n149\n%%EOF\n"
+)
+
+
+class TestWebAndAndroidApi(unittest.TestCase):
+    def setUp(self):
+        main.reset_runtime_state(":memory:")
+        self.client = TestClient(main.app)
+        self.env = {
+            "JWT_SECRET_KEY": "jwt_web_test_secret_muy_largo_y_seguro_987654",
+            "APP_HANDSHAKE_SECRET": "handshake_test_secret_123456",
+            "ADMIN_API_KEY": "admin_test_key_123",
+            "FREE_MONTHLY_BHE_LIMIT": "3",
+        }
+
+    def _register(self, email: str, full_name: str = "Dra. Sofía Prueba"):
+        with patch.dict(os.environ, self.env, clear=False):
+            return self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": email, "password": "ClaveSegura123!", "fullName": full_name},
+            )
+
+    def test_auth_registro_login_y_perfil(self):
+        r1 = self._register("sofia@consulta.cl", "Dra. Sofía")
+        self.assertEqual(r1.status_code, 200, r1.text)
+        body = r1.json()
+        self.assertIn("access_token", body)
+        self.assertEqual(body["account"]["plan"], "free")
+        self.assertEqual(body["quota"]["limit"], 3)
+        self.assertEqual(body["quota"]["remaining"], 3)
+
+        # Registro duplicado
+        r_dup = self._register("sofia@consulta.cl")
+        self.assertEqual(r_dup.status_code, 409)
+
+        # Login fallido
+        with patch.dict(os.environ, self.env, clear=False):
+            r_bad = self.client.post(
+                "/api/v1/web/auth/login",
+                json={"email": "sofia@consulta.cl", "password": "incorrecta"},
+            )
+            self.assertEqual(r_bad.status_code, 401)
+
+            r_ok = self.client.post(
+                "/api/v1/web/auth/login",
+                json={"email": "sofia@consulta.cl", "password": "ClaveSegura123!"},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            token = r_ok.json()["access_token"]
+
+            r_prof = self.client.put(
+                "/api/v1/web/profile",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"profesional": {"rutSII": "16.890.421-5", "profesion": "Psicóloga"}},
+            )
+            self.assertEqual(r_prof.status_code, 200, r_prof.text)
+            self.assertEqual(r_prof.json()["profesional"]["rutSII"], "16.890.421-5")
+
+    def test_aislamiento_multitenant_y_topes_agenda(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            t_a = self._register("usera@consulta.cl", "Prof A").json()["access_token"]
+            t_b = self._register("userb@consulta.cl", "Prof B").json()["access_token"]
+
+            p_res = self.client.post(
+                "/api/v1/web/patients",
+                headers={"Authorization": f"Bearer {t_a}"},
+                json={"nombre": "Paciente A", "rut": "16.420.315-8", "valorSesion": 40000},
+            )
+            self.assertEqual(p_res.status_code, 200, p_res.text)
+            pid = p_res.json()["id"]
+
+            # User B no ve ni puede eliminar paciente de User A
+            b_list = self.client.get("/api/v1/web/patients", headers={"Authorization": f"Bearer {t_b}"})
+            self.assertEqual(b_list.json()["items"], [])
+            b_del = self.client.delete(f"/api/v1/web/patients/{pid}", headers={"Authorization": f"Bearer {t_b}"})
+            self.assertEqual(b_del.status_code, 404)
+
+            # Tope de horario en citas y bloqueos
+            c1 = self.client.post(
+                "/api/v1/web/appointments",
+                headers={"Authorization": f"Bearer {t_a}"},
+                json={
+                    "pacienteID": pid,
+                    "nombrePaciente": "Paciente A",
+                    "fecha": "2026-11-20T15:00:00Z",
+                    "duracion": 60,
+                    "modalidad": "Online",
+                },
+            )
+            self.assertEqual(c1.status_code, 200, c1.text)
+
+            c_conflict = self.client.post(
+                "/api/v1/web/appointments",
+                headers={"Authorization": f"Bearer {t_a}"},
+                json={
+                    "pacienteID": pid,
+                    "nombrePaciente": "Paciente A",
+                    "fecha": "2026-11-20T15:30:00Z",
+                    "duracion": 60,
+                },
+            )
+            self.assertEqual(c_conflict.status_code, 409)
+
+    def test_importar_exportar_backup_compatible_ios(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            token = self._register("backup@consulta.cl", "Dra. Backup").json()["access_token"]
+            ios_backup = {
+                "schemaVersion": 1,
+                "app": "Sincronía",
+                "exportedAt": "2026-11-15T20:00:00Z",
+                "profesional": {"nombre": "Dra. Camila iOS", "rutSII": "16.890.421-5"},
+                "glosasBoleta": {"prestacionPersonalizada": "PSICOTERAPIA"},
+                "pacientes": [
+                    {
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "nombre": "Lucas Herrera",
+                        "rut": "24.112.900-4",
+                        "valorSesion": 38000,
+                        "modalidad": "Online",
+                        "esMenorDeEdad": True,
+                        "nombreBoleta": "Carolina Díaz",
+                        "rutBoleta": "14.908.112-7",
+                        "correoBoleta": "carolina@ejemplo.cl",
+                    }
+                ],
+                "citas": [
+                    {
+                        "id": "22222222-2222-2222-2222-222222222222",
+                        "pacienteID": "11111111-1111-1111-1111-111111111111",
+                        "nombrePaciente": "Lucas Herrera",
+                        "fecha": "2026-11-15T16:00:00Z",
+                        "duracion": 60,
+                        "modalidad": "Online",
+                        "estado": "Realizada",
+                        "notas": "Desde iOS",
+                        "linkReunion": "",
+                    }
+                ],
+                "pagos": [
+                    {
+                        "id": "33333333-3333-3333-3333-333333333333",
+                        "pacienteID": "11111111-1111-1111-1111-111111111111",
+                        "nombrePaciente": "Lucas Herrera",
+                        "citaID": "22222222-2222-2222-2222-222222222222",
+                        "fecha": "2026-11-15T17:00:00Z",
+                        "monto": 38000,
+                        "medio": "Transferencia bancaria",
+                        "observacion": "",
+                        "boletaEmitida": False,
+                        "folioBoleta": None,
+                        "urlPdfBoleta": "",
+                        "retencionSII": 0,
+                        "montoBruto": 0,
+                    }
+                ],
+            }
+
+            imp1 = self.client.post(
+                "/api/v1/web/backup/import",
+                headers={"Authorization": f"Bearer {token}"},
+                json=ios_backup,
+            )
+            self.assertEqual(imp1.status_code, 200, imp1.text)
+            self.assertEqual(imp1.json()["pacientesNuevos"], 1)
+            self.assertEqual(imp1.json()["citasNuevas"], 1)
+            self.assertEqual(imp1.json()["pagosNuevos"], 1)
+
+            # Reimportar mismo respaldo no duplica
+            imp2 = self.client.post(
+                "/api/v1/web/backup/import",
+                headers={"Authorization": f"Bearer {token}"},
+                json=ios_backup,
+            )
+            self.assertEqual(imp2.status_code, 200)
+            self.assertEqual(imp2.json()["pacientesNuevos"], 0)
+
+            exp = self.client.get("/api/v1/web/backup/export", headers={"Authorization": f"Bearer {token}"})
+            self.assertEqual(exp.status_code, 200)
+            exp_data = exp.json()
+            self.assertEqual(exp_data["schemaVersion"], 1)
+            self.assertEqual(len(exp_data["pacientes"]), 1)
+            self.assertEqual(exp_data["pacientes"][0]["rutBoleta"], "14.908.112-7")
+
+    def test_emision_cuota_y_anulacion_pro_y_webhook_mp(self):
+        mock_emit = AsyncMock(
+            side_effect=[
+                ResultadoEmisionSII(True, "emitida", "OK 1", folio=501, pdf_bytes=SAMPLE_PDF, pdf_es_oficial_sii=True),
+                ResultadoEmisionSII(True, "emitida", "OK 2", folio=502, pdf_bytes=SAMPLE_PDF, pdf_es_oficial_sii=True),
+                ResultadoEmisionSII(True, "emitida", "OK 3", folio=503, pdf_bytes=SAMPLE_PDF, pdf_es_oficial_sii=True),
+                ResultadoEmisionSII(True, "emitida", "OK 4", folio=504, pdf_bytes=SAMPLE_PDF, pdf_es_oficial_sii=True),
+            ]
+        )
+        mock_annul = AsyncMock(
+            return_value=ResultadoAnulacionSII(ok=True, estado="anulada", mensaje="Anulada en SII", folio=501)
+        )
+
+        with patch.dict(os.environ, {**self.env, "MERCADOPAGO_ACCESS_TOKEN": "mp_test_token"}, clear=False):
+            with patch("main.ejecutar_emision_sii", mock_emit), patch("main.ejecutar_anulacion_sii", mock_annul):
+                reg = self._register("siiweb@consulta.cl", "Dra. Web SII").json()
+                token = reg["access_token"]
+                user_id = reg["account"]["userId"]
+                headers = {"Authorization": f"Bearer {token}"}
+
+                self.client.put(
+                    "/api/v1/web/profile",
+                    headers=headers,
+                    json={"profesional": {"rutSII": "16.890.421-5", "correo": "siiweb@consulta.cl"}},
+                )
+                pac = self.client.post(
+                    "/api/v1/web/patients",
+                    headers=headers,
+                    json={"nombre": "Paciente SII", "rut": "16.420.315-8", "correo": "pac@ejemplo.cl", "valorSesion": 40000},
+                ).json()
+                appt = self.client.post(
+                    "/api/v1/web/appointments",
+                    headers=headers,
+                    json={
+                        "pacienteID": pac["id"],
+                        "nombrePaciente": pac["nombre"],
+                        "fecha": "2026-11-16T12:00:00Z",
+                        "duracion": 60,
+                        "modalidad": "Online",
+                        "estado": "Realizada",
+                    },
+                ).json()
+
+                # Crear 4 pagos y emitir boletas: 3 pasan, la 4a responde 402
+                pay_ids = []
+                for idx in range(4):
+                    pay = self.client.post(
+                        "/api/v1/web/payments",
+                        headers=headers,
+                        json={
+                            "pacienteID": pac["id"],
+                            "nombrePaciente": pac["nombre"],
+                            "citaID": appt["id"],
+                            "fecha": f"2026-11-16T1{idx}:00:00Z",
+                            "monto": 40000,
+                        },
+                    ).json()
+                    pay_ids.append(pay["id"])
+
+                for idx in range(3):
+                    em = self.client.post(
+                        f"/api/v1/web/payments/{pay_ids[idx]}/emitir-bhe",
+                        headers=headers,
+                        json={"claveTributaria": "clave123", "enviarCorreo": False},
+                    )
+                    self.assertEqual(em.status_code, 200, em.text)
+                    self.assertEqual(em.json()["payment"]["folioBoleta"], 501 + idx)
+
+                em4 = self.client.post(
+                    f"/api/v1/web/payments/{pay_ids[3]}/emitir-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "enviarCorreo": False},
+                )
+                self.assertEqual(em4.status_code, 402)
+
+                # PDF almacenado accesible
+                pdf_res = self.client.get(f"/api/v1/web/payments/{pay_ids[0]}/pdf", headers=headers)
+                self.assertEqual(pdf_res.status_code, 200)
+                self.assertEqual(pdf_res.content[:4], b"%PDF")
+
+                # Anulación en SII bloqueada sin PRO (402)
+                an_free = self.client.post(
+                    f"/api/v1/web/payments/{pay_ids[0]}/anular-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "motivo": "error_digitacion"},
+                )
+                self.assertEqual(an_free.status_code, 402)
+
+                # Simular webhook aprobado de Mercado Pago -> sube a PRO en vivo
+                class FakeMPResponse:
+                    status_code = 200
+
+                    def json(self_inner):
+                        return {"status": "approved", "external_reference": f"{user_id}|mensual"}
+
+                with patch("web_routes.httpx.AsyncClient.get", AsyncMock(return_value=FakeMPResponse())):
+                    wh = self.client.post("/api/v1/web/billing/mercadopago/webhook", json={"data": {"id": "mp_pay_999"}})
+                    self.assertEqual(wh.status_code, 200)
+                    self.assertTrue(wh.json()["processed"])
+
+                # Ahora el mismo JWT ya opera como PRO: puede emitir la 4a y anular la 1a
+                em4_pro = self.client.post(
+                    f"/api/v1/web/payments/{pay_ids[3]}/emitir-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "enviarCorreo": False},
+                )
+                self.assertEqual(em4_pro.status_code, 200, em4_pro.text)
+                self.assertEqual(em4_pro.json()["quota"]["plan"], "pro")
+
+                an_pro = self.client.post(
+                    f"/api/v1/web/payments/{pay_ids[0]}/anular-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "motivo": "error_digitacion"},
+                )
+                self.assertEqual(an_pro.status_code, 200, an_pro.text)
+                self.assertFalse(an_pro.json()["payment"]["boletaEmitida"])
+
+    def test_pwa_app_web_rutas_y_seguridad(self):
+        app_root = self.client.get("/app/")
+        self.assertEqual(app_root.status_code, 200)
+        self.assertIn("text/html", app_root.headers.get("content-type", ""))
+        self.assertIn("Sincronía", app_root.text)
+
+        self.assertEqual(self.client.head("/app").status_code, 200)
+
+        manifest = self.client.get("/app/manifest.webmanifest")
+        self.assertEqual(manifest.status_code, 200)
+        self.assertIn("application/manifest+json", manifest.headers.get("content-type", ""))
+        self.assertEqual(manifest.json()["start_url"], "/app/")
+
+        sw = self.client.get("/app/sw.js")
+        self.assertEqual(sw.status_code, 200)
+
+        spa_fallback = self.client.get("/app/pacientes")
+        self.assertEqual(spa_fallback.status_code, 200)
+        self.assertIn("text/html", spa_fallback.headers.get("content-type", ""))
+
+        bad_traversal = self.client.get("/app/..%2Fmain.py")
+        self.assertEqual(bad_traversal.status_code, 404)
+
+        bad_missing_ext = self.client.get("/app/secret.env")
+        self.assertEqual(bad_missing_ext.status_code, 404)
+
+        # Landing iOS sigue intacta en /
+        landing = self.client.get("/")
+        self.assertEqual(landing.status_code, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

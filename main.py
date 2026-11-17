@@ -12,6 +12,7 @@ from typing import Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
@@ -36,6 +37,8 @@ from security import (
 from sii_automator import ejecutar_anulacion_sii, ejecutar_emision_sii
 from storekit_verifier import seleccionar_mejor_entitlement
 from tenant_store import QuotaStatus, TenantStore, periodo_actual_chile
+from web_routes import build_web_router
+from web_store import WebStore
 
 load_dotenv()
 
@@ -53,6 +56,23 @@ app = FastAPI(
     openapi_url="/openapi.json" if ENABLE_DOCS else None,
 )
 
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost",
+    "https://localhost",
+    "capacitor://localhost",
+    "https://sincronia-bhe-backend-production.up.railway.app",
+]
+_env_cors = [o.strip() for o in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_env_cors or _DEFAULT_CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Idempotency-Key", "X-API-Key", "X-Admin-Key"],
+)
+
 IDEMPOTENCY_TTL_SECONDS = 900
 JOB_TTL_SECONDS = 1800
 SESSION_JWT_TTL_SECONDS = 43200  # 12 horas
@@ -68,6 +88,7 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
 
 # --- Estado global (single-worker asyncio) ---
 _STORE: Optional[TenantStore] = None
+_WEB_STORE: Optional[WebStore] = None
 _RATE_LIMITER = SlidingWindowRateLimiter()
 _SII_LOCKOUT = SIIAuthLockoutTracker()
 _INFLIGHT_IDEMPOTENCY: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Future]] = {}
@@ -87,9 +108,16 @@ def get_store() -> TenantStore:
     return _STORE
 
 
-def reset_runtime_state(db_path: Optional[str] = None) -> None:
+def get_web_store() -> WebStore:
+    global _WEB_STORE
+    if _WEB_STORE is None:
+        _WEB_STORE = WebStore()
+    return _WEB_STORE
+
+
+def reset_runtime_state(db_path: Optional[str] = None, web_db_target: Optional[str] = None) -> None:
     """Reinicia almacén, rate limiters y bloqueos SII (uso en tests)."""
-    global _STORE, _ACTIVE_AND_QUEUED_BROWSERS
+    global _STORE, _WEB_STORE, _ACTIVE_AND_QUEUED_BROWSERS
     _RATE_LIMITER.reset()
     _SII_LOCKOUT.reset()
     _INFLIGHT_IDEMPOTENCY.clear()
@@ -102,6 +130,14 @@ def reset_runtime_state(db_path: Optional[str] = None) -> None:
         _STORE = TenantStore(db_path=db_path)
     elif _STORE is not None:
         _STORE.reset_for_tests()
+
+    resolved_web = web_db_target if web_db_target is not None else (":memory:" if db_path == ":memory:" else None)
+    if resolved_web is not None:
+        if _WEB_STORE is not None:
+            _WEB_STORE.close()
+        _WEB_STORE = WebStore(target=resolved_web)
+    elif _WEB_STORE is not None:
+        _WEB_STORE.reset_for_tests()
 
 
 @app.middleware("http")
@@ -689,18 +725,62 @@ async def _procesar_emision(
 
 
 _WEB_DIR = (Path(__file__).resolve().parent / "web").resolve()
+_APP_WEB_DIR = (Path(__file__).resolve().parent / "app_web").resolve()
+
+
+def _serve_directory_file(
+    base_dir: Path,
+    rel_path: str,
+    media_type: Optional[str] = None,
+    cache_control: Optional[str] = None,
+) -> FileResponse:
+    """Sirve archivos estáticos públicos protegiendo contra path traversal."""
+    target = (base_dir / rel_path).resolve()
+    if not target.is_relative_to(base_dir) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Recurso no encontrado.")
+    if target.suffix == ".webmanifest":
+        resolved_media = "application/manifest+json; charset=utf-8"
+    else:
+        resolved_media = media_type or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    resp = FileResponse(path=target, media_type=resolved_media)
+    if cache_control:
+        resp.headers["Cache-Control"] = cache_control
+    return resp
 
 
 def _serve_web_file(rel_path: str, media_type: Optional[str] = None, cache_seconds: int = 300) -> FileResponse:
-    """Sirve archivos estáticos públicos desde ./web protegiendo contra path traversal."""
-    target = (_WEB_DIR / rel_path).resolve()
-    if not target.is_relative_to(_WEB_DIR) or not target.is_file():
+    """Sirve archivos estáticos de la landing pública ./web."""
+    cache_ctrl = f"public, max-age={cache_seconds}" if cache_seconds > 0 else None
+    return _serve_directory_file(_WEB_DIR, rel_path, media_type=media_type, cache_control=cache_ctrl)
+
+
+@app.api_route("/app", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/app/", methods=["GET", "HEAD"], include_in_schema=False)
+async def pwa_app_index():
+    return _serve_directory_file(
+        _APP_WEB_DIR,
+        "index.html",
+        media_type="text/html; charset=utf-8",
+        cache_control="no-cache",
+    )
+
+
+@app.api_route("/app/{subpath:path}", methods=["GET", "HEAD"], include_in_schema=False)
+async def pwa_app_static(subpath: str):
+    cleaned = subpath.lstrip("/")
+    if not cleaned:
+        return await pwa_app_index()
+    target = (_APP_WEB_DIR / cleaned).resolve()
+    if not target.is_relative_to(_APP_WEB_DIR):
         raise HTTPException(status_code=404, detail="Recurso no encontrado.")
-    resolved_media = media_type or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-    resp = FileResponse(path=target, media_type=resolved_media)
-    if cache_seconds > 0:
-        resp.headers["Cache-Control"] = f"public, max-age={cache_seconds}"
-    return resp
+    if target.is_file():
+        is_immutable_asset = cleaned.startswith("assets/")
+        cache_ctrl = "public, max-age=86400" if is_immutable_asset else "no-cache"
+        return _serve_directory_file(_APP_WEB_DIR, cleaned, cache_control=cache_ctrl)
+    # Solo hace fallback SPA para rutas de navegación sin extensión
+    if "." in Path(cleaned).name:
+        raise HTTPException(status_code=404, detail="Recurso no encontrado.")
+    return await pwa_app_index()
 
 
 # --- Endpoints públicos (Web, Privacidad, Términos y Salud) ---
@@ -1151,3 +1231,21 @@ async def anular_bhe(
         pasos_ejecutados=resultado.pasos_ejecutados,
         screenshot_base64=resultado.screenshot_base64,
     )
+
+
+app.include_router(
+    build_web_router(
+        get_store=get_store,
+        get_web_store=get_web_store,
+        process_emission=_procesar_emision,
+        run_annulment=lambda **kwargs: ejecutar_anulacion_sii(**kwargs),
+        admit_browser=_admitir_navegador,
+        check_sii_lockout=_verificar_bloqueo_sii,
+        record_sii_result=_registrar_resultado_auth_sii,
+        enforce_bhe_rate_limit=_exigir_rate_limit_usuario_y_bhe,
+        enforce_api_rate_limit=_exigir_rate_limit_api,
+        emit_request_model=BHEEmitirRequest,
+        rate_limiter=_RATE_LIMITER,
+        jwt_ttl_seconds=SESSION_JWT_TTL_SECONDS,
+    )
+)

@@ -196,6 +196,7 @@ def autenticar_bhe(
     authorization: Optional[str],
     x_admin_key: Optional[str],
     now_ts: Optional[float] = None,
+    web_store: Optional[object] = None,
 ) -> AuthenticatedPrincipal:
     now = now_ts if now_ts is not None else time.time()
     bearer = _extraer_bearer(authorization)
@@ -226,6 +227,19 @@ def autenticar_bhe(
                 is_admin=False,
                 auth_mode="jwt",
             )
+
+        if web_store is not None and hasattr(web_store, "get_account_by_id"):
+            web_user = web_store.get_account_by_id(sub, now_ts=now)
+            if web_user is not None:
+                return AuthenticatedPrincipal(
+                    user_id=web_user.user_id,
+                    device_id=web_user.device_scope_id,
+                    rut_emisor=str(claims.get("rut") or ""),
+                    plan=web_user.plan,
+                    plan_expires_at=web_user.plan_expires_at,
+                    is_admin=False,
+                    auth_mode="web_jwt",
+                )
 
         # Respaldo seguro si la BD fue recreada en redeploy sin volumen persistente
         raw_plan = str(claims.get("plan") or "free")

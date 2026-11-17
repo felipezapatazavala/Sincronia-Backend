@@ -1,0 +1,1005 @@
+import base64
+import hashlib
+import hmac
+import os
+import time
+import unicodedata
+from datetime import datetime, timezone
+from typing import Any, Callable, Literal, Optional
+
+import httpx
+from fastapi import APIRouter, Header, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+
+from rate_limiter import SlidingWindowRateLimiter, exigir_rate_limit, extraer_ip_cliente, headers_rate_limit
+from rut_utils import es_rut_valido, formatear_rut_api
+from security import (
+    AuthenticatedPrincipal,
+    autenticar_bhe,
+    crear_jwt_sesion,
+    limpiar_y_validar_texto_linea,
+    validar_email_opcional,
+)
+from web_store import WebAccountRecord, WebStore
+
+PRO_PLANS = {
+    "mensual": {
+        "id": "mensual",
+        "product_id": "com.felipe.consulta360.pro.mensual",
+        "titulo": "Sincronía PRO Mensual",
+        "precio_clp": 14990,
+        "dias": 31,
+        "badge": "Flexible",
+        "descripcion": "Boletas SII ilimitadas, anulación directa, analítica semanal y reportes PDF/Excel.",
+    },
+    "semestral": {
+        "id": "semestral",
+        "product_id": "com.felipe.consulta360.pro.semestral",
+        "titulo": "Sincronía PRO 6 Meses",
+        "precio_clp": 74990,
+        "dias": 184,
+        "badge": "Ahorra $14.950",
+        "descripcion": "6 meses completos de Sincronía PRO ($12.498/mes equivalente).",
+    },
+    "anual": {
+        "id": "anual",
+        "product_id": "com.felipe.consulta360.pro.anual",
+        "titulo": "Sincronía PRO Anual",
+        "precio_clp": 149990,
+        "dias": 366,
+        "badge": "2 meses gratis",
+        "descripcion": "12 meses de acceso total al costo de 10 meses ($12.499/mes).",
+    },
+}
+
+_PRESTACION_MAP = [
+    ("psicolog", "PSICOTERAPIA"),
+    ("psiquiat", "PSIQUIATRÍA"),
+    ("kinesiolog", "KINESIOLOGÍA"),
+    ("fonoaudiolog", "FONOAUDIOLOGÍA"),
+    ("nutricion", "NUTRICIÓN"),
+    ("matron", "MATRONERÍA"),
+    ("enfermer", "ENFERMERÍA"),
+    ("odontolog", "ODONTOLOGÍA"),
+    ("dentist", "ODONTOLOGÍA"),
+    ("medic", "MEDICINA GENERAL"),
+]
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+    fullName: str = Field(default="", max_length=160)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class GoogleAuthRequest(BaseModel):
+    idToken: str = Field(min_length=20, max_length=8192)
+
+
+class ProfileUpdateRequest(BaseModel):
+    profesional: Optional[dict[str, Any]] = None
+    glosasBoleta: Optional[dict[str, Any]] = None
+    plantillasMensajes: Optional[dict[str, str]] = None
+
+
+class PatientPayload(BaseModel):
+    id: Optional[str] = None
+    nombre: str = Field(min_length=1, max_length=200)
+    rut: str = Field(default="", max_length=32)
+    direccion: str = Field(default="", max_length=250)
+    adultoResponsable: str = Field(default="", max_length=200)
+    telefono: str = Field(default="", max_length=40)
+    correo: str = Field(default="", max_length=254)
+    valorSesion: int = Field(default=35000, ge=0, le=50_000_000)
+    modalidad: Literal["Presencial", "Online"] = "Presencial"
+    fechaRegistro: Optional[str] = None
+    fechaPrimeraSesion: Optional[str] = None
+    esActivo: bool = True
+    esMenorDeEdad: bool = False
+    parentescoApoderado: str = Field(default="Madre", max_length=60)
+    telefonoApoderado: str = Field(default="", max_length=40)
+    boletaAOtro: bool = False
+    nombreBoleta: str = Field(default="", max_length=200)
+    rutBoleta: str = Field(default="", max_length=32)
+    correoBoleta: str = Field(default="", max_length=254)
+
+
+class AppointmentPayload(BaseModel):
+    id: Optional[str] = None
+    pacienteID: str = Field(min_length=4, max_length=64)
+    nombrePaciente: str = Field(min_length=1, max_length=200)
+    fecha: str
+    duracion: int = Field(default=60, ge=15, le=480)
+    modalidad: Literal["Presencial", "Online"] = "Presencial"
+    estado: Literal["Agendada", "Realizada", "Cancelada"] = "Agendada"
+    notas: str = Field(default="", max_length=4000)
+    linkReunion: str = Field(default="", max_length=500)
+    ignoreConflict: bool = False
+
+
+class BlockPayload(BaseModel):
+    id: Optional[str] = None
+    fechaInicio: str
+    duracionMinutos: int = Field(default=60, ge=15, le=1440)
+    motivo: str = Field(default="Espacio no disponible", max_length=200)
+    nota: str = Field(default="", max_length=1000)
+
+
+class PaymentPayload(BaseModel):
+    id: Optional[str] = None
+    pacienteID: str = Field(min_length=4, max_length=64)
+    nombrePaciente: str = Field(min_length=1, max_length=200)
+    citaID: Optional[str] = None
+    fecha: str
+    monto: int = Field(gt=0, le=500_000_000)
+    medio: str = Field(default="Transferencia bancaria", max_length=100)
+    observacion: str = Field(default="", max_length=1000)
+
+
+class EmitWebBHERequest(BaseModel):
+    claveTributaria: str = Field(min_length=1, max_length=128)
+    modoBorrador: bool = False
+    enviarCorreo: bool = True
+
+
+class AnnulWebBHERequest(BaseModel):
+    claveTributaria: str = Field(default="", max_length=128)
+    motivo: Literal["error_digitacion", "no_pago", "no_prestacion"] = "error_digitacion"
+    soloRegistroLocal: bool = False
+
+
+class MercadoPagoCheckoutRequest(BaseModel):
+    planId: Literal["mensual", "semestral", "anual"]
+
+
+class GooglePlayVerifyRequest(BaseModel):
+    productId: str = Field(min_length=3, max_length=128)
+    purchaseToken: str = Field(min_length=10, max_length=2048)
+
+
+def _strip_accents_lower(text: str) -> str:
+    norm = unicodedata.normalize("NFD", text)
+    return "".join(ch for ch in norm if unicodedata.category(ch) != "Mn").lower()
+
+
+def _sugerir_prestacion(profesion: str) -> str:
+    limpia = profesion.strip()
+    if not limpia:
+        return "ATENCIÓN CLÍNICA"
+    lower = _strip_accents_lower(limpia)
+    if "terap" in lower and "ocupacional" in lower:
+        return "TERAPIA OCUPACIONAL"
+    for clave, prestacion in _PRESTACION_MAP:
+        if clave in lower:
+            return prestacion
+    return limpia.upper()
+
+
+def _construir_glosa(profile_bundle: dict[str, Any], modalidad: str, fecha_iso: str) -> str:
+    prof = profile_bundle["profesional"]
+    glosas = profile_bundle["glosasBoleta"]
+    online = _strip_accents_lower(modalidad).find("online") >= 0 or "tele" in _strip_accents_lower(modalidad)
+    mod_upper = "ONLINE" if online else "PRESENCIAL"
+    plantilla = glosas["plantillaOnline"] if online else glosas["plantillaPresencial"]
+
+    custom_prest = str(glosas.get("prestacionPersonalizada") or "").strip()
+    prestacion = custom_prest.upper() if custom_prest else _sugerir_prestacion(prof.get("profesion", ""))
+    rut_base = (prof.get("rutSII") or prof.get("rutBanco") or "").replace(".", "").strip()
+    nombre_prof = str(prof.get("nombre") or "").strip().upper()
+
+    try:
+        norm_iso = fecha_iso[:-1] + "+00:00" if fecha_iso.endswith("Z") else fecha_iso
+        fecha_fmt = datetime.fromisoformat(norm_iso).strftime("%d/%m/%Y")
+    except ValueError:
+        fecha_fmt = datetime.now(timezone.utc).strftime("%d/%m/%Y")
+
+    res = str(plantilla)
+    if not rut_base:
+        res = res.replace("RUT {rut}", "")
+    res = (
+        res.replace("{prestacion}", prestacion)
+        .replace("{modalidad}", mod_upper)
+        .replace("{fecha}", fecha_fmt)
+        .replace("{profesional}", nombre_prof)
+        .replace("{rut}", rut_base)
+    )
+    norm_res = _strip_accents_lower(res)
+    if glosas.get("incluirModalidadAutomatica", True) and not any(
+        w in norm_res for w in ("presencial", "online", "tele", "virtual")
+    ):
+        res = f"{res} ({mod_upper})"
+    return " ".join(res.split())[:300] or "ATENCION PROFESIONAL"
+
+
+def _resolver_receptor_fiscal(patient: dict[str, Any]) -> dict[str, Any]:
+    es_menor = bool(patient.get("esMenorDeEdad"))
+    boleta_a_otro = bool(patient.get("boletaAOtro"))
+    if es_menor or boleta_a_otro:
+        nombre = (
+            str(patient.get("nombreBoleta") or "").strip()
+            or (str(patient.get("adultoResponsable") or "").strip() if es_menor else "")
+            or str(patient.get("nombre") or "").strip()
+        )
+        rut = str(patient.get("rutBoleta") or "").strip() or str(patient.get("rut") or "").strip()
+        correo = str(patient.get("correoBoleta") or "").strip() or str(patient.get("correo") or "").strip()
+        return {
+            "nombre": nombre,
+            "rut": rut,
+            "correo": correo,
+            "direccion": str(patient.get("direccion") or "").strip() or "Santiago",
+            "esApoderado": True,
+        }
+    return {
+        "nombre": str(patient.get("nombre") or "").strip(),
+        "rut": str(patient.get("rut") or "").strip(),
+        "correo": str(patient.get("correo") or "").strip(),
+        "direccion": str(patient.get("direccion") or "").strip() or "Santiago",
+        "esApoderado": False,
+    }
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    try:
+        return max(1, int(raw)) if raw else default
+    except ValueError:
+        return default
+
+
+def build_web_router(
+    *,
+    get_store: Callable[[], Any],
+    get_web_store: Callable[[], WebStore],
+    process_emission: Callable[..., Any],
+    run_annulment: Callable[..., Any],
+    admit_browser: Callable[[], Any],
+    check_sii_lockout: Callable[[str], None],
+    record_sii_result: Callable[[str, str], None],
+    enforce_bhe_rate_limit: Callable[[AuthenticatedPrincipal, str, str], Any],
+    enforce_api_rate_limit: Callable[[AuthenticatedPrincipal, str], Any],
+    emit_request_model: Any,
+    rate_limiter: SlidingWindowRateLimiter,
+    jwt_ttl_seconds: int = 43200,
+) -> APIRouter:
+    router = APIRouter(prefix="/api/v1/web", tags=["Web & Android"])
+
+    def _jwt_secret() -> str:
+        secret = os.getenv("JWT_SECRET_KEY", "").strip()
+        if not secret:
+            raise HTTPException(status_code=503, detail="JWT_SECRET_KEY no configurada en el servidor.")
+        return secret
+
+    def _serialize_session_payload(account: WebAccountRecord, store: Any, web_store: WebStore) -> dict[str, Any]:
+        profile_bundle = web_store.get_profile(account.user_id)
+        rut_sii = profile_bundle["profesional"].get("rutSII", "")
+        rut_fmt = formatear_rut_api(rut_sii) if rut_sii and es_rut_valido(rut_sii) else ""
+        token, expires_at = crear_jwt_sesion(
+            user_id=account.user_id,
+            device_id=account.device_scope_id,
+            rut_emisor=rut_fmt,
+            plan=account.plan,
+            plan_expires_at=account.plan_expires_at,
+            secret=_jwt_secret(),
+            ttl_seconds=jwt_ttl_seconds,
+        )
+        free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
+        quota = store.get_quota_status(
+            device_id=account.device_scope_id,
+            rut_emisor=rut_fmt,
+            plan=account.plan,
+            plan_expires_at=account.plan_expires_at,
+            free_limit=free_limit,
+        )
+        return {
+            "access_token": token,
+            "token_type": "bearer",
+            "expires_at": expires_at,
+            "account": {
+                "userId": account.user_id,
+                "email": account.email,
+                "fullName": account.full_name,
+                "plan": quota.plan,
+                "planProductId": account.plan_product_id,
+                "planSource": account.plan_source,
+                "planExpiresAt": account.plan_expires_at,
+            },
+            "quota": {
+                "plan": quota.plan,
+                "periodo": quota.periodo,
+                "limit": quota.limit,
+                "used": quota.used,
+                "remaining": quota.remaining,
+                "can_emit": quota.can_emit,
+            },
+            "profile": profile_bundle,
+        }
+
+    def _require_web_user(
+        request: Request,
+        response: Response,
+        authorization: Optional[str],
+    ) -> tuple[AuthenticatedPrincipal, WebAccountRecord]:
+        store = get_store()
+        web_store = get_web_store()
+        principal = autenticar_bhe(
+            store,
+            x_api_key=None,
+            authorization=authorization,
+            x_admin_key=None,
+            web_store=web_store,
+        )
+        if principal.auth_mode != "web_jwt":
+            raise HTTPException(status_code=401, detail="Se requiere iniciar sesión con una cuenta web Sincronía.")
+        account = web_store.get_account_by_id(principal.user_id)
+        if account is None:
+            raise HTTPException(status_code=401, detail="Cuenta no encontrada o sesión expirada.")
+        rate_res = enforce_api_rate_limit(principal, extraer_ip_cliente(request))
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+        return principal, account
+
+    # --- Auth Endpoints ---
+    @router.post("/auth/register")
+    async def web_register(req: RegisterRequest, request: Request, response: Response):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"web_auth:{client_ip}",
+            limit=_env_int("RATE_LIMIT_AUTH_PER_5MIN", 20),
+            window_seconds=300,
+            mensaje="Demasiados intentos de registro desde esta red.",
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        email_clean = validar_email_opcional(req.email, "email")
+        if not email_clean:
+            raise HTTPException(status_code=422, detail="Ingresa un correo electrónico válido.")
+        full_name = limpiar_y_validar_texto_linea(req.fullName, "fullName")
+
+        web_store = get_web_store()
+        account = web_store.register_email_account(email_clean, req.password, full_name=full_name)
+        if account is None:
+            raise HTTPException(status_code=409, detail="Ya existe una cuenta registrada con ese correo.")
+        return _serialize_session_payload(account, get_store(), web_store)
+
+    @router.post("/auth/login")
+    async def web_login(req: LoginRequest, request: Request, response: Response):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"web_auth:{client_ip}",
+            limit=_env_int("RATE_LIMIT_AUTH_PER_5MIN", 20),
+            window_seconds=300,
+            mensaje="Demasiados intentos de inicio de sesión desde esta red.",
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        email_clean = validar_email_opcional(req.email, "email")
+        if not email_clean:
+            raise HTTPException(status_code=422, detail="Ingresa un correo electrónico válido.")
+
+        web_store = get_web_store()
+        account = web_store.authenticate_email(email_clean, req.password)
+        if account is None:
+            raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos.")
+        return _serialize_session_payload(account, get_store(), web_store)
+
+    @router.post("/auth/google")
+    async def web_google_auth(req: GoogleAuthRequest, request: Request, response: Response):
+        client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+        if not client_id:
+            raise HTTPException(
+                status_code=503,
+                detail="Inicio de sesión con Google aún no configurado (falta GOOGLE_OAUTH_CLIENT_ID en Railway).",
+            )
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"web_auth:{client_ip}",
+            limit=_env_int("RATE_LIMIT_AUTH_PER_5MIN", 20),
+            window_seconds=300,
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": req.idToken})
+        if resp.status_code != 200:
+            raise HTTPException(status_code=401, detail="Token de Google inválido o expirado.")
+        info = resp.json()
+        if info.get("aud") != client_id or str(info.get("email_verified")).lower() != "true":
+            raise HTTPException(status_code=401, detail="El token de Google no corresponde a Sincronía o no está verificado.")
+        email = validar_email_opcional(str(info.get("email") or ""), "email")
+        sub = str(info.get("sub") or "").strip()
+        if not email or not sub:
+            raise HTTPException(status_code=401, detail="No se pudo obtener el correo verificado desde Google.")
+        account = get_web_store().upsert_google_account(
+            email=email,
+            google_sub=sub,
+            full_name=str(info.get("name") or "").strip(),
+        )
+        return _serialize_session_payload(account, get_store(), get_web_store())
+
+    @router.get("/auth/me")
+    async def web_me(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
+        _, account = _require_web_user(request, response, authorization)
+        return _serialize_session_payload(account, get_store(), get_web_store())
+
+    # --- Perfil ---
+    @router.get("/profile")
+    async def get_web_profile(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
+        _, account = _require_web_user(request, response, authorization)
+        return get_web_store().get_profile(account.user_id)
+
+    @router.put("/profile")
+    async def put_web_profile(
+        req: ProfileUpdateRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        if req.profesional:
+            if req.profesional.get("correo"):
+                validar_email_opcional(str(req.profesional["correo"]), "correo")
+            for rut_field in ("rutSII", "rutBanco"):
+                val = str(req.profesional.get(rut_field) or "").strip()
+                if val and not es_rut_valido(val):
+                    raise HTTPException(status_code=422, detail=f"El {rut_field} ingresado no es válido (Módulo 11).")
+        return get_web_store().update_profile(
+            account.user_id,
+            profesional=req.profesional,
+            glosas_boleta=req.glosasBoleta,
+            plantillas_mensajes=req.plantillasMensajes,
+        )
+
+    # --- Pacientes ---
+    @router.get("/patients")
+    async def list_web_patients(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
+        _, account = _require_web_user(request, response, authorization)
+        return {"items": get_web_store().list_patients(account.user_id)}
+
+    @router.post("/patients")
+    async def create_web_patient(
+        req: PatientPayload,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        if req.rut.strip() and not es_rut_valido(req.rut):
+            raise HTTPException(status_code=422, detail="El RUT del paciente no es válido (Módulo 11).")
+        if req.rutBoleta.strip() and not es_rut_valido(req.rutBoleta):
+            raise HTTPException(status_code=422, detail="El RUT del receptor/apoderado no es válido (Módulo 11).")
+        validar_email_opcional(req.correo, "correo")
+        validar_email_opcional(req.correoBoleta, "correoBoleta")
+        return get_web_store().upsert_patient(account.user_id, req.model_dump())
+
+    @router.put("/patients/{patient_id}")
+    async def update_web_patient(
+        patient_id: str,
+        req: PatientPayload,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        if req.rut.strip() and not es_rut_valido(req.rut):
+            raise HTTPException(status_code=422, detail="El RUT del paciente no es válido (Módulo 11).")
+        if req.rutBoleta.strip() and not es_rut_valido(req.rutBoleta):
+            raise HTTPException(status_code=422, detail="El RUT del receptor/apoderado no es válido (Módulo 11).")
+        validar_email_opcional(req.correo, "correo")
+        validar_email_opcional(req.correoBoleta, "correoBoleta")
+        return get_web_store().upsert_patient(account.user_id, req.model_dump(), patient_id=patient_id)
+
+    @router.delete("/patients/{patient_id}")
+    async def delete_web_patient(
+        patient_id: str,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        deleted = get_web_store().delete_patient(account.user_id, patient_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Paciente no encontrado.")
+        return {"ok": True}
+
+    # --- Agenda: Citas y Bloqueos ---
+    @router.get("/appointments")
+    async def list_web_appointments(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        return {
+            "items": web_store.list_appointments(account.user_id),
+            "blocks": web_store.list_blocks(account.user_id),
+        }
+
+    @router.post("/appointments")
+    async def create_web_appointment(
+        req: AppointmentPayload,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        if not req.ignoreConflict and req.estado != "Cancelada":
+            conflict = web_store.find_time_conflict(account.user_id, req.fecha, req.duracion)
+            if conflict:
+                raise HTTPException(status_code=409, detail=conflict)
+        return web_store.upsert_appointment(account.user_id, req.model_dump())
+
+    @router.put("/appointments/{appointment_id}")
+    async def update_web_appointment(
+        appointment_id: str,
+        req: AppointmentPayload,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        if not req.ignoreConflict and req.estado != "Cancelada":
+            conflict = web_store.find_time_conflict(
+                account.user_id, req.fecha, req.duracion, exclude_appointment_id=appointment_id
+            )
+            if conflict:
+                raise HTTPException(status_code=409, detail=conflict)
+        return web_store.upsert_appointment(account.user_id, req.model_dump(), appointment_id=appointment_id)
+
+    @router.delete("/appointments/{appointment_id}")
+    async def delete_web_appointment(
+        appointment_id: str,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        if not get_web_store().delete_appointment(account.user_id, appointment_id):
+            raise HTTPException(status_code=404, detail="Cita no encontrada.")
+        return {"ok": True}
+
+    @router.post("/blocks")
+    async def create_web_block(
+        req: BlockPayload,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        return get_web_store().upsert_block(account.user_id, req.model_dump())
+
+    @router.delete("/blocks/{block_id}")
+    async def delete_web_block(
+        block_id: str,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        if not get_web_store().delete_block(account.user_id, block_id):
+            raise HTTPException(status_code=404, detail="Bloqueo no encontrado.")
+        return {"ok": True}
+
+    # --- Pagos y Emisión / Anulación SII ---
+    @router.get("/payments")
+    async def list_web_payments(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
+        _, account = _require_web_user(request, response, authorization)
+        return {"items": get_web_store().list_payments(account.user_id)}
+
+    @router.post("/payments")
+    async def create_web_payment(
+        req: PaymentPayload,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        return get_web_store().upsert_payment(account.user_id, req.model_dump())
+
+    @router.put("/payments/{payment_id}")
+    async def update_web_payment(
+        payment_id: str,
+        req: PaymentPayload,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        existing = web_store.get_payment(account.user_id, payment_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Pago no encontrado.")
+        if existing["boletaEmitida"] and (existing.get("folioBoleta") or 0) > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Anula primero la boleta SII antes de modificar el monto o datos de este cobro.",
+            )
+        return web_store.upsert_payment(account.user_id, req.model_dump(), payment_id=payment_id)
+
+    @router.delete("/payments/{payment_id}")
+    async def delete_web_payment(
+        payment_id: str,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        if not get_web_store().delete_payment(account.user_id, payment_id):
+            raise HTTPException(status_code=404, detail="Pago no encontrado.")
+        return {"ok": True}
+
+    @router.get("/payments/{payment_id}/pdf")
+    async def download_payment_pdf(
+        payment_id: str,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        payment = get_web_store().get_payment(account.user_id, payment_id, include_pdf=True)
+        if payment is None or not payment.get("pdfBase64"):
+            raise HTTPException(status_code=404, detail="No hay PDF oficial SII guardado para este cobro.")
+        pdf_bytes = base64.b64decode(payment["pdfBase64"])
+        folio = payment.get("folioBoleta") or "SII"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="Boleta_SII_{folio}.pdf"'},
+        )
+
+    @router.post("/payments/{payment_id}/emitir-bhe")
+    async def web_emitir_bhe(
+        payment_id: str,
+        req: EmitWebBHERequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+        x_idempotency_key: Optional[str] = Header(default=None),
+    ):
+        principal, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        store = get_store()
+
+        payment = web_store.get_payment(account.user_id, payment_id)
+        if payment is None:
+            raise HTTPException(status_code=404, detail="Cobro no encontrado.")
+        if payment["boletaEmitida"]:
+            raise HTTPException(status_code=409, detail="Este cobro ya tiene una boleta emitida.")
+
+        cita = web_store.get_appointment(account.user_id, payment["citaID"]) if payment.get("citaID") else None
+        if cita is None or cita["estado"] != "Realizada":
+            raise HTTPException(
+                status_code=409,
+                detail="La sesión asociada debe estar marcada como Realizada antes de emitir su Boleta SII.",
+            )
+
+        patient = web_store.get_patient(account.user_id, payment["pacienteID"])
+        if patient is None:
+            raise HTTPException(status_code=404, detail="No se encontró la ficha del paciente.")
+
+        profile_bundle = web_store.get_profile(account.user_id)
+        prof = profile_bundle["profesional"]
+        rut_emisor = str(prof.get("rutSII") or "").strip()
+        if not es_rut_valido(rut_emisor):
+            raise HTTPException(status_code=422, detail="Configura un RUT Emisor SII válido en Mi Consulta antes de emitir.")
+
+        receptor = _resolver_receptor_fiscal(patient)
+        if not es_rut_valido(receptor["rut"]):
+            raise HTTPException(status_code=422, detail="El RUT del paciente o apoderado receptor no es válido.")
+
+        rut_emisor_fmt = formatear_rut_api(rut_emisor)
+        rate_res = enforce_bhe_rate_limit(principal, extraer_ip_cliente(request), rut_emisor_fmt)
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        glosa = _construir_glosa(profile_bundle, cita.get("modalidad", patient.get("modalidad", "Presencial")), cita["fecha"])
+        idem_ver = web_store.get_payment_idem_version(account.user_id, payment["id"])
+        idem_key = (x_idempotency_key or "").strip()[:128] or f"webpay-{payment['id']}-{idem_ver}"
+        emit_req = emit_request_model(
+            rut_emisor=rut_emisor_fmt,
+            clave_tributaria=req.claveTributaria,
+            rut_receptor=formatear_rut_api(receptor["rut"]),
+            nombre_receptor=receptor["nombre"],
+            direccion_receptor=receptor["direccion"],
+            correo_receptor=receptor["correo"],
+            monto=payment["monto"],
+            tipo_monto="bruto",
+            tipo_retencion="emisor",
+            glosa=glosa,
+            nombre_paciente=patient["nombre"],
+            nombre_profesional=prof.get("nombre") or "Profesional de la Salud",
+            profesion_profesional=prof.get("profesion") or "Profesional de la Salud",
+            correo_profesional=prof.get("correo") or account.email,
+            modo_borrador=req.modoBorrador,
+            enviar_correo=req.enviarCorreo,
+            idempotency_key=idem_key,
+        )
+        res = await process_emission(emit_req, idem_key, principal)
+        if res.ok and res.estado == "emitida" and not req.modoBorrador:
+            payment = web_store.upsert_payment(
+                account.user_id,
+                {
+                    **payment,
+                    "boletaEmitida": True,
+                    "folioBoleta": res.folio,
+                    "montoBruto": res.monto_bruto,
+                    "retencionSII": res.retencion_sii,
+                    "urlPdfBoleta": res.url_final or "",
+                    "pdfBase64": res.pdf_base64 or "",
+                },
+                payment_id=payment["id"],
+            )
+
+        quota = store.get_quota_status(
+            device_id=account.device_scope_id,
+            rut_emisor=rut_emisor_fmt,
+            plan=account.plan,
+            plan_expires_at=account.plan_expires_at,
+            free_limit=_env_int("FREE_MONTHLY_BHE_LIMIT", 3),
+        )
+        return {
+            "ok": res.ok,
+            "result": res.model_dump(),
+            "payment": payment,
+            "quota": {
+                "plan": quota.plan,
+                "periodo": quota.periodo,
+                "limit": quota.limit,
+                "used": quota.used,
+                "remaining": quota.remaining,
+                "can_emit": quota.can_emit,
+            },
+        }
+
+    @router.post("/payments/{payment_id}/anular-bhe")
+    async def web_anular_bhe(
+        payment_id: str,
+        req: AnnulWebBHERequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        principal, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        store = get_store()
+
+        payment = web_store.get_payment(account.user_id, payment_id)
+        if payment is None:
+            raise HTTPException(status_code=404, detail="Cobro no encontrado.")
+        if not payment["boletaEmitida"]:
+            raise HTTPException(status_code=409, detail="Este cobro no tiene una boleta emitida.")
+
+        if req.soloRegistroLocal:
+            updated = web_store.upsert_payment(
+                account.user_id,
+                {
+                    **payment,
+                    "boletaEmitida": False,
+                    "folioBoleta": None,
+                    "montoBruto": 0,
+                    "retencionSII": 0,
+                    "urlPdfBoleta": "",
+                    "pdfBase64": "",
+                },
+                payment_id=payment["id"],
+            )
+            return {"ok": True, "soloRegistroLocal": True, "mensaje": "Estado local restablecido.", "payment": updated}
+
+        if principal.plan != "pro":
+            raise HTTPException(
+                status_code=402,
+                detail="La anulación directa de boletas en el SII es exclusiva de Sincronía PRO.",
+            )
+
+        folio = payment.get("folioBoleta") or 0
+        if folio <= 0:
+            raise HTTPException(status_code=422, detail="Este cobro no tiene un folio SII válido para anular.")
+        if not req.claveTributaria.strip():
+            raise HTTPException(status_code=422, detail="Ingresa tu Clave Tributaria SII para anular en el portal.")
+
+        prof = web_store.get_profile(account.user_id)["profesional"]
+        rut_emisor = str(prof.get("rutSII") or "").strip()
+        if not es_rut_valido(rut_emisor):
+            raise HTTPException(status_code=422, detail="Configura tu RUT Emisor SII válido en Mi Consulta.")
+        rut_emisor_fmt = formatear_rut_api(rut_emisor)
+
+        rate_res = enforce_bhe_rate_limit(principal, extraer_ip_cliente(request), rut_emisor_fmt)
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+        check_sii_lockout(rut_emisor_fmt)
+
+        async with admit_browser():
+            resultado = await run_annulment(
+                rut_emisor=rut_emisor_fmt,
+                clave_tributaria=req.claveTributaria,
+                folio=folio,
+                motivo=req.motivo,
+                modo_borrador=False,
+                incluir_screenshot=False,
+            )
+        record_sii_result(rut_emisor_fmt, resultado.estado)
+        if not (resultado.ok or resultado.estado == "ya_anulada"):
+            raise HTTPException(status_code=400, detail=resultado.mensaje)
+
+        if resultado.ok and resultado.estado == "anulada":
+            store.revert_usage_on_annulment(rut_emisor=rut_emisor_fmt, folio=folio)
+
+        updated = web_store.upsert_payment(
+            account.user_id,
+            {
+                **payment,
+                "boletaEmitida": False,
+                "folioBoleta": None,
+                "montoBruto": 0,
+                "retencionSII": 0,
+                "urlPdfBoleta": "",
+                "pdfBase64": "",
+            },
+            payment_id=payment["id"],
+        )
+        return {
+            "ok": True,
+            "soloRegistroLocal": False,
+            "estado": resultado.estado,
+            "mensaje": resultado.mensaje,
+            "payment": updated,
+        }
+
+    # --- Portabilidad JSON (1:1 con iOS) ---
+    @router.get("/backup/export")
+    async def export_web_backup(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
+        _, account = _require_web_user(request, response, authorization)
+        return get_web_store().export_ios_backup(account.user_id)
+
+    @router.post("/backup/import")
+    async def import_web_backup(
+        payload: dict[str, Any],
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        if "pacientes" not in payload and "citas" not in payload and "pagos" not in payload:
+            raise HTTPException(status_code=422, detail="El archivo JSON no corresponde a un respaldo de Sincronía.")
+        return get_web_store().import_ios_backup(account.user_id, payload)
+
+    # --- Billing: Mercado Pago (Web/Windows) & Google Play (Android) ---
+    @router.get("/billing/plans")
+    async def list_billing_plans():
+        return {
+            "plans": list(PRO_PLANS.values()),
+            "mercadopagoConfigured": bool(os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()),
+            "googleOAuthConfigured": bool(os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()),
+            "googlePlayConfigured": bool(os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip()),
+        }
+
+    @router.post("/billing/mercadopago/checkout")
+    async def mercadopago_checkout(
+        req: MercadoPagoCheckoutRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        access_token = os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()
+        if not access_token:
+            raise HTTPException(
+                status_code=503,
+                detail="Mercado Pago aún no está configurado en Railway (falta MERCADOPAGO_ACCESS_TOKEN).",
+            )
+        plan = PRO_PLANS[req.planId]
+        public_url = os.getenv("APP_PUBLIC_URL", "https://sincronia-bhe-backend-production.up.railway.app").rstrip("/")
+        web_app_url = (os.getenv("WEB_APP_URL", "").strip() or f"{public_url}/app").rstrip("/")
+        body = {
+            "items": [
+                {
+                    "id": plan["product_id"],
+                    "title": plan["titulo"],
+                    "description": plan["descripcion"],
+                    "quantity": 1,
+                    "currency_id": "CLP",
+                    "unit_price": plan["precio_clp"],
+                }
+            ],
+            "payer": {"email": account.email},
+            "external_reference": f"{account.user_id}|{plan['id']}",
+            "notification_url": f"{public_url}/api/v1/web/billing/mercadopago/webhook",
+            "back_urls": {
+                "success": f"{web_app_url}/?billing=success",
+                "pending": f"{web_app_url}/?billing=pending",
+                "failure": f"{web_app_url}/?billing=failure",
+            },
+            "auto_return": "approved",
+        }
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            mp_resp = await client.post(
+                "https://api.mercadopago.com/checkout/preferences",
+                headers={"Authorization": f"Bearer {access_token}"},
+                json=body,
+            )
+        if mp_resp.status_code not in (200, 201):
+            raise HTTPException(status_code=502, detail="No se pudo generar el enlace de pago en Mercado Pago.")
+        data = mp_resp.json()
+        return {"checkoutUrl": data.get("init_point") or data.get("sandbox_init_point"), "preferenceId": data.get("id")}
+
+    @router.post("/billing/mercadopago/webhook")
+    async def mercadopago_webhook(
+        request: Request,
+        x_signature: Optional[str] = Header(default=None),
+        x_request_id: Optional[str] = Header(default=None),
+    ):
+        access_token = os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()
+        webhook_secret = os.getenv("MERCADOPAGO_WEBHOOK_SECRET", "").strip()
+        payload = await request.json()
+        data_id = str((payload.get("data") or {}).get("id") or request.query_params.get("data.id") or "")
+
+        if webhook_secret:
+            # Validación HMAC estándar de Mercado Pago (ts=...,v1=...)
+            if not x_signature or not data_id:
+                raise HTTPException(status_code=401, detail="Firma de webhook Mercado Pago ausente.")
+            kv = dict(part.split("=", 1) for part in x_signature.split(",") if "=" in part)
+            ts = kv.get("ts", "").strip()
+            v1 = kv.get("v1", "").strip().lower()
+            manifest = f"id:{data_id};request-id:{x_request_id or ''};ts:{ts};"
+            expected = hmac.new(webhook_secret.encode("utf-8"), manifest.encode("utf-8"), hashlib.sha256).hexdigest()
+            if not ts or not hmac.compare_digest(expected, v1):
+                raise HTTPException(status_code=401, detail="Firma webhook Mercado Pago inválida.")
+
+        if not access_token or not data_id:
+            return {"received": True, "processed": False}
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            pay_resp = await client.get(
+                f"https://api.mercadopago.com/v1/payments/{data_id}",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+        if pay_resp.status_code != 200:
+            return {"received": True, "processed": False}
+        payment_info = pay_resp.json()
+        if payment_info.get("status") != "approved":
+            return {"received": True, "status": payment_info.get("status")}
+
+        ext_ref = str(payment_info.get("external_reference") or "")
+        if "|" not in ext_ref:
+            return {"received": True, "processed": False}
+        user_id, plan_id = ext_ref.split("|", 1)
+        plan = PRO_PLANS.get(plan_id)
+        if not plan:
+            return {"received": True, "processed": False}
+
+        expires_at = time.time() + plan["dias"] * 86400
+        get_web_store().set_account_plan(
+            user_id=user_id,
+            plan="pro",
+            plan_product_id=plan["product_id"],
+            plan_source="mercadopago",
+            plan_expires_at=expires_at,
+            mp_preapproval_id=str(data_id),
+        )
+        return {"received": True, "processed": True, "userId": user_id, "plan": "pro"}
+
+    @router.post("/billing/google-play/verify")
+    async def verify_google_play_purchase(
+        req: GooglePlayVerifyRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _require_web_user(request, response, authorization)
+        if not os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip():
+            raise HTTPException(
+                status_code=503,
+                detail="Verificación Google Play Billing pendiente (falta GOOGLE_PLAY_SERVICE_ACCOUNT_JSON al publicar en Play Store).",
+            )
+        raise HTTPException(status_code=501, detail="Conector Google Play Developer API pendiente de activación con Play Console.")
+
+    return router
