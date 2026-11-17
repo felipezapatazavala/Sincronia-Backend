@@ -875,10 +875,12 @@ def build_web_router(
     # --- Billing: Mercado Pago (Web/Windows) & Google Play (Android) ---
     @router.get("/billing/plans")
     async def list_billing_plans():
+        google_client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
         return {
             "plans": list(PRO_PLANS.values()),
             "mercadopagoConfigured": bool(os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()),
-            "googleOAuthConfigured": bool(os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()),
+            "googleOAuthConfigured": bool(google_client_id),
+            "googleClientId": google_client_id,
             "googlePlayConfigured": bool(os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip()),
         }
 
