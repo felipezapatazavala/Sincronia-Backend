@@ -1,11 +1,24 @@
 import base64
+from datetime import datetime, timezone
 import html
 import os
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
 from rut_utils import formatear_rut_visual
+
+try:
+    _CHILE_TZ = ZoneInfo("America/Santiago")
+except ZoneInfoNotFoundError:
+    _CHILE_TZ = timezone.utc
+
+_NOMBRES_PLAN_APPLE = {
+    "com.felipe.consulta360.pro.anual": "Sincronía PRO Anual",
+    "com.felipe.consulta360.pro.semestral": "Sincronía PRO 6 Meses",
+    "com.felipe.consulta360.pro.mensual": "Sincronía PRO Mensual",
+}
 
 
 def formatear_clp(valor: int) -> str:
@@ -436,3 +449,159 @@ async def enviar_consulta_soporte(
     if ok:
         return True, "Consulta enviada a Soporte."
     return False, detail
+
+
+def _resolver_destinatario_monitor() -> str:
+    return (
+        _sanitizar_linea(os.getenv("MONITOR_ALERT_EMAIL", ""))
+        or _sanitizar_linea(os.getenv("SOPORTE_EMAIL", ""))
+        or _sanitizar_linea(os.getenv("RESEND_REPLY_TO", ""))
+    )
+
+
+def _formatear_ts_chile(ts: Optional[float]) -> str:
+    if not ts:
+        return "—"
+    return datetime.fromtimestamp(float(ts), tz=_CHILE_TZ).strftime("%d/%m/%Y %H:%M CLT")
+
+
+def _formatear_precio_apple(price_milliunits: Optional[int], currency: str) -> str:
+    if price_milliunits is None:
+        return "—"
+    cur = _sanitizar_linea(currency).upper() or "CLP"
+    if cur == "CLP":
+        return f"{formatear_clp(int(round(price_milliunits / 1000.0)))} CLP"
+    return f"{price_milliunits / 1000.0:.2f} {cur}"
+
+
+async def enviar_alerta_apple_notificacion(
+    notification_type: str,
+    subtype: str,
+    environment: str,
+    product_id: str,
+    status: str,
+    original_transaction_id: str,
+    notification_uuid: str,
+    expires_at: Optional[float] = None,
+    auto_renew_status: Optional[int] = None,
+    price_milliunits: Optional[int] = None,
+    currency: str = "",
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Envía una alerta inmediata por correo ante eventos App Store Server Notifications V2."""
+    dest = _resolver_destinatario_monitor()
+    if not dest:
+        return False, "Destino de alertas no configurado (MONITOR_ALERT_EMAIL / SOPORTE_EMAIL)."
+
+    tipo_clean = _sanitizar_linea(notification_type) or "EVENTO"
+    sub_clean = _sanitizar_linea(subtype)
+    env_clean = _sanitizar_linea(environment) or "Production"
+    prod_clean = _sanitizar_linea(product_id)
+    plan_nombre = _NOMBRES_PLAN_APPLE.get(prod_clean, prod_clean or "—")
+    evento_txt = f"{tipo_clean} ({sub_clean})" if sub_clean else tipo_clean
+    precio_txt = _formatear_precio_apple(price_milliunits, currency)
+    vence_txt = _formatear_ts_chile(expires_at)
+    auto_txt = "Activa" if auto_renew_status == 1 else ("Desactivada" if auto_renew_status == 0 else "—")
+
+    etiquetas = {
+        "SUBSCRIBED": "Nueva suscripción PRO",
+        "DID_RENEW": "Renovación PRO",
+        "REFUND": "Reembolso emitido",
+        "REVOKE": "Suscripción revocada",
+        "EXPIRED": "Suscripción expirada",
+        "DID_CHANGE_RENEWAL_STATUS": "Cambio en renovación automática",
+        "DID_FAIL_TO_RENEW": "Fallo al renovar",
+        "TEST": "Notificación de prueba Apple",
+    }
+    titulo_evento = etiquetas.get(tipo_clean, f"Evento Apple: {tipo_clean}")
+    asunto = _sanitizar_linea(f"[Sincronía App Store · {env_clean}] {titulo_evento} — {plan_nombre}")
+
+    cuerpo_texto = (
+        f"Evento en vivo de App Store Server Notifications V2\n\n"
+        f"• Evento: {evento_txt}\n"
+        f"• Ambiente: {env_clean}\n"
+        f"• Plan: {plan_nombre}\n"
+        f"• Estado en backend: {status}\n"
+        f"• Monto reportado: {precio_txt}\n"
+        f"• Vence / Próxima renovación: {vence_txt}\n"
+        f"• Renovación automática: {auto_txt}\n"
+        f"• Original Transaction ID: {original_transaction_id or '—'}\n"
+        f"• Notification UUID: {notification_uuid}\n"
+    )
+    esc = html.escape
+    header_bg = "#DC2626" if tipo_clean in {"REFUND", "REVOKE", "EXPIRED"} else "#0D7A75"
+    cuerpo_html = (
+        "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8FAFC;padding:20px;'>"
+        "<div style='max-width:600px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;overflow:hidden;'>"
+        f"<div style='background:{header_bg};padding:18px 24px;color:#FFFFFF;'>"
+        f"<div style='font-size:12px;text-transform:uppercase;letter-spacing:0.8px;opacity:0.9;'>App Store Server Notifications V2 · {esc(env_clean)}</div>"
+        f"<div style='font-size:19px;font-weight:700;margin-top:4px;'>{esc(titulo_evento)}</div>"
+        "</div>"
+        "<div style='padding:22px 24px;font-size:14px;line-height:1.6;'>"
+        "<table role='presentation' width='100%' cellspacing='0' cellpadding='0' style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:12px 16px;'>"
+        f"<tr><td style='padding:5px 0;color:#475569;'>Evento</td><td align='right' style='padding:5px 0;font-weight:600;'>{esc(evento_txt)}</td></tr>"
+        f"<tr><td style='padding:5px 0;color:#475569;'>Plan</td><td align='right' style='padding:5px 0;font-weight:600;'>{esc(plan_nombre)}</td></tr>"
+        f"<tr><td style='padding:5px 0;color:#475569;'>Estado backend</td><td align='right' style='padding:5px 0;font-weight:600;'>{esc(status)}</td></tr>"
+        f"<tr><td style='padding:5px 0;color:#475569;'>Monto</td><td align='right' style='padding:5px 0;'>{esc(precio_txt)}</td></tr>"
+        f"<tr><td style='padding:5px 0;color:#475569;'>Vence / Renueva</td><td align='right' style='padding:5px 0;'>{esc(vence_txt)}</td></tr>"
+        f"<tr><td style='padding:5px 0;color:#475569;'>Renovación automática</td><td align='right' style='padding:5px 0;'>{esc(auto_txt)}</td></tr>"
+        f"<tr><td style='padding:5px 0;color:#475569;'>Original Tx ID</td><td align='right' style='padding:5px 0;font-family:monospace;'>{esc(original_transaction_id or '—')}</td></tr>"
+        "</table>"
+        f"<p style='margin:14px 0 0;font-size:12px;color:#64748B;'>UUID: {esc(notification_uuid)}</p>"
+        "</div></div></body></html>"
+    )
+
+    return await _despachar_correo_simple(
+        destinatario=dest,
+        asunto=asunto,
+        cuerpo_texto=cuerpo_texto,
+        cuerpo_html=cuerpo_html,
+        sender_name="Sincronía Monitor",
+        client=client,
+    )
+
+
+async def enviar_alerta_nuevo_dispositivo(
+    user_id: str,
+    plan: str,
+    app_version: str,
+    rut_configurado: bool,
+    client_ip: str = "",
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Envía alerta opcional cuando un dispositivo nuevo abre Sincronía por primera vez."""
+    dest = _resolver_destinatario_monitor()
+    if not dest:
+        return False, "Destino de alertas no configurado (MONITOR_ALERT_EMAIL / SOPORTE_EMAIL)."
+
+    ver_clean = _sanitizar_linea(app_version) or "—"
+    ip_clean = _sanitizar_linea(client_ip) or "—"
+    asunto = _sanitizar_linea(f"[Sincronía] Nuevo dispositivo activo ({plan.upper()}) — v{ver_clean}")
+    cuerpo_texto = (
+        f"Nuevo dispositivo registrado en Sincronía\n\n"
+        f"• User ID: {user_id}\n"
+        f"• Plan inicial: {plan}\n"
+        f"• Versión App: {ver_clean}\n"
+        f"• RUT SII configurado: {'Sí' if rut_configurado else 'No aún'}\n"
+        f"• IP origen: {ip_clean}\n"
+    )
+    esc = html.escape
+    cuerpo_html = (
+        "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8FAFC;padding:20px;'>"
+        "<div style='max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:14px;padding:20px 24px;'>"
+        "<h3 style='margin:0 0 12px;color:#0D7A75;'>Nuevo dispositivo activo en Sincronía</h3>"
+        f"<p style='margin:4px 0;'><strong>ID:</strong> <code>{esc(user_id)}</code></p>"
+        f"<p style='margin:4px 0;'><strong>Plan:</strong> {esc(plan)}</p>"
+        f"<p style='margin:4px 0;'><strong>Versión:</strong> {esc(ver_clean)}</p>"
+        f"<p style='margin:4px 0;'><strong>RUT SII:</strong> {'Sí' if rut_configurado else 'No aún'}</p>"
+        f"<p style='margin:4px 0;'><strong>IP:</strong> {esc(ip_clean)}</p>"
+        "</div></body></html>"
+    )
+    return await _despachar_correo_simple(
+        destinatario=dest,
+        asunto=asunto,
+        cuerpo_texto=cuerpo_texto,
+        cuerpo_html=cuerpo_html,
+        sender_name="Sincronía Monitor",
+        client=client,
+    )

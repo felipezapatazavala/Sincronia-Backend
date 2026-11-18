@@ -18,11 +18,16 @@ from fastapi.testclient import TestClient
 from playwright.async_api import Route, async_playwright
 
 import main
-from email_service import enviar_boleta_por_correo, enviar_consulta_soporte, formatear_clp
+from email_service import (
+    enviar_alerta_apple_notificacion,
+    enviar_boleta_por_correo,
+    enviar_consulta_soporte,
+    formatear_clp,
+)
 from rut_utils import calcular_montos_bhe, es_rut_valido, formatear_rut_api, formatear_rut_visual
 from security import calcular_hmac_handshake
 from sii_automator import ResultadoAnulacionSII, ResultadoEmisionSII, ejecutar_anulacion_sii, ejecutar_emision_sii
-from storekit_verifier import StoreKitVerificationError, verificar_transaccion_storekit
+from storekit_verifier import StoreKitVerificationError, verificar_notificacion_apple_v2, verificar_transaccion_storekit
 
 SAMPLE_PDF = (
     b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
@@ -880,13 +885,18 @@ def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def _build_apple_style_chain_and_jws(
-    bundle_id: str = "com.felipe.consulta360",
-    product_id: str = "com.felipe.consulta360.pro.anual",
-    environment: str = "Production",
-    revocation_date=None,
-    expires_offset_sec: int = 86400,
-) -> tuple[bytes, str]:
+def _sign_apple_test_jws(leaf_key, x5c: list[str], payload: dict) -> str:
+    header = {"alg": "ES256", "x5c": x5c}
+    h_b64 = _b64url(json.dumps(header).encode("utf-8"))
+    p_b64 = _b64url(json.dumps(payload).encode("utf-8"))
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    der_sig = leaf_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return f"{h_b64}.{p_b64}.{_b64url(raw_sig)}"
+
+
+def _build_apple_test_pki():
     now = datetime.now(timezone.utc)
     root_key = ec.generate_private_key(ec.SECP384R1())
     inter_key = ec.generate_private_key(ec.SECP256R1())
@@ -934,7 +944,18 @@ def _build_apple_style_chain_and_jws(
         base64.b64encode(leaf_cert.public_bytes(serialization.Encoding.DER)).decode("ascii"),
         base64.b64encode(inter_cert.public_bytes(serialization.Encoding.DER)).decode("ascii"),
     ]
-    header = {"alg": "ES256", "x5c": x5c}
+    root_pem = root_cert.public_bytes(serialization.Encoding.PEM)
+    return root_pem, leaf_key, x5c, now
+
+
+def _build_apple_style_chain_and_jws(
+    bundle_id: str = "com.felipe.consulta360",
+    product_id: str = "com.felipe.consulta360.pro.anual",
+    environment: str = "Production",
+    revocation_date=None,
+    expires_offset_sec: int = 86400,
+) -> tuple[bytes, str]:
+    root_pem, leaf_key, x5c, now = _build_apple_test_pki()
     now_ms = int(now.timestamp() * 1000)
     payload = {
         "transactionId": "2000000123456789",
@@ -946,15 +967,74 @@ def _build_apple_style_chain_and_jws(
         "revocationDate": revocation_date,
         "environment": environment,
     }
-    h_b64 = _b64url(json.dumps(header).encode("utf-8"))
-    p_b64 = _b64url(json.dumps(payload).encode("utf-8"))
-    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
-    der_sig = leaf_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
-    r, s = decode_dss_signature(der_sig)
-    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
-    jws = f"{h_b64}.{p_b64}.{_b64url(raw_sig)}"
-    root_pem = root_cert.public_bytes(serialization.Encoding.PEM)
+    jws = _sign_apple_test_jws(leaf_key, x5c, payload)
     return root_pem, jws
+
+
+def _build_apple_v2_notification_jws(
+    notification_uuid: str = "notif-uuid-0001",
+    notification_type: str = "SUBSCRIBED",
+    subtype: str = "INITIAL_BUY",
+    bundle_id: str = "com.felipe.consulta360",
+    product_id: str = "com.felipe.consulta360.pro.anual",
+    environment: str = "Production",
+    original_transaction_id: str = "2000000123456000",
+    transaction_id: str = "2000000123456789",
+    expires_offset_sec: int = 86400,
+    revocation_date=None,
+    auto_renew_status: int | None = 1,
+    price_milliunits: int | None = 149990000,
+    currency: str = "CLP",
+    include_tx: bool = True,
+    pki=None,
+) -> tuple[bytes, str]:
+    if pki is None:
+        pki = _build_apple_test_pki()
+    root_pem, leaf_key, x5c, now = pki
+    now_ms = int(now.timestamp() * 1000)
+
+    data: dict = {
+        "bundleId": bundle_id,
+        "environment": environment,
+    }
+    if include_tx:
+        tx_payload: dict = {
+            "transactionId": transaction_id,
+            "originalTransactionId": original_transaction_id,
+            "bundleId": bundle_id,
+            "productId": product_id,
+            "signedDate": now_ms,
+            "purchaseDate": now_ms,
+            "expiresDate": now_ms + expires_offset_sec * 1000,
+            "environment": environment,
+        }
+        if revocation_date is not None:
+            tx_payload["revocationDate"] = revocation_date
+        if price_milliunits is not None:
+            tx_payload["price"] = price_milliunits
+            tx_payload["currency"] = currency
+        data["signedTransactionInfo"] = _sign_apple_test_jws(leaf_key, x5c, tx_payload)
+
+    if auto_renew_status is not None and include_tx:
+        renewal_payload = {
+            "originalTransactionId": original_transaction_id,
+            "autoRenewProductId": product_id,
+            "productId": product_id,
+            "autoRenewStatus": auto_renew_status,
+            "signedDate": now_ms,
+            "environment": environment,
+        }
+        data["signedRenewalInfo"] = _sign_apple_test_jws(leaf_key, x5c, renewal_payload)
+
+    outer_payload = {
+        "notificationType": notification_type,
+        "subtype": subtype,
+        "notificationUUID": notification_uuid,
+        "version": "2.0",
+        "signedDate": now_ms,
+        "data": data,
+    }
+    return root_pem, _sign_apple_test_jws(leaf_key, x5c, outer_payload)
 
 
 class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
@@ -1443,6 +1523,203 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             )
             self.assertEqual(r_rl.status_code, 429)
             self.assertIn("Retry-After", r_rl.headers)
+
+    def test_apple_v2_notifications_y_monitoreo_admin_en_vivo(self):
+        from cryptography import x509 as _x509
+
+        pki = _build_apple_test_pki()
+        root_pem, leaf_key, x5c, now = pki
+        now_ms = int(now.timestamp() * 1000)
+
+        # JWS de StoreKit 2 para vincular un usuario PRO en /api/v1/auth/session
+        jws_user_pro = _sign_apple_test_jws(
+            leaf_key,
+            x5c,
+            {
+                "transactionId": "2000000123456789",
+                "originalTransactionId": "2000000123456000",
+                "bundleId": "com.felipe.consulta360",
+                "productId": "com.felipe.consulta360.pro.anual",
+                "signedDate": now_ms,
+                "expiresDate": now_ms + 86400 * 1000,
+                "environment": "Production",
+            },
+        )
+        _, notif_test = _build_apple_v2_notification_jws(
+            notification_uuid="uuid-test-001",
+            notification_type="TEST",
+            subtype="",
+            include_tx=False,
+            auto_renew_status=None,
+            pki=pki,
+        )
+        _, notif_subscribed = _build_apple_v2_notification_jws(
+            notification_uuid="uuid-sub-001",
+            notification_type="SUBSCRIBED",
+            subtype="INITIAL_BUY",
+            price_milliunits=149990000,
+            currency="CLP",
+            pki=pki,
+        )
+        _, notif_refund = _build_apple_v2_notification_jws(
+            notification_uuid="uuid-refund-001",
+            notification_type="REFUND",
+            subtype="",
+            revocation_date=now_ms,
+            auto_renew_status=0,
+            pki=pki,
+        )
+        _, notif_wrong_bundle = _build_apple_v2_notification_jws(
+            notification_uuid="uuid-bad-bundle",
+            bundle_id="com.otro.app",
+            pki=pki,
+        )
+        _, forged_notif = _build_apple_v2_notification_jws(
+            notification_uuid="uuid-forged",
+        )
+
+        # Verificación directa
+        parsed = verificar_notificacion_apple_v2(notif_subscribed, trusted_root_pem=root_pem)
+        self.assertEqual(parsed.notification_type, "SUBSCRIBED")
+        self.assertEqual(parsed.product_id, "com.felipe.consulta360.pro.anual")
+        self.assertEqual(parsed.price_milliunits, 149990000)
+        self.assertEqual(parsed.currency, "CLP")
+        with self.assertRaises(StoreKitVerificationError):
+            verificar_notificacion_apple_v2(forged_notif, trusted_root_pem=root_pem)
+
+        mock_alerta = AsyncMock(return_value=(True, "Enviado"))
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    **self.env_base,
+                    "SOPORTE_EMAIL": "monitor@sincroniapp.cl",
+                    "APPLE_NOTIFICATIONS_EMAIL_ENABLED": "true",
+                },
+            ),
+            patch("storekit_verifier.DEFAULT_ROOT_CERT_PATH", new=None),
+            patch("storekit_verifier._load_trusted_roots", return_value=[_x509.load_pem_x509_certificate(root_pem)]),
+            patch("main.enviar_alerta_apple_notificacion", mock_alerta),
+        ):
+            # 1. Crear 1 usuario free y 1 usuario PRO
+            free_sess = self._obtener_jwt("device-free-live-01", "")
+            tok_free = free_sess["access_token"]
+            self._obtener_jwt(
+                "device-pro-live-01",
+                "11.111.111-1",
+                storekit_transactions=[jws_user_pro],
+            )
+
+            # 2. Seguridad del panel y API admin
+            r_no_auth = self.client.get("/api/v1/admin/metrics")
+            self.assertEqual(r_no_auth.status_code, 401)
+            r_user_jwt = self.client.get("/api/v1/admin/metrics", headers={"Authorization": f"Bearer {tok_free}"})
+            self.assertEqual(r_user_jwt.status_code, 401)
+
+            r_monitor = self.client.get("/admin/monitor")
+            self.assertEqual(r_monitor.status_code, 200)
+            self.assertIn("Monitor en Vivo", r_monitor.text)
+            self.assertEqual(r_monitor.headers.get("x-robots-tag"), "noindex, nofollow")
+            self.assertNotIn(self.env_base["ADMIN_API_KEY"], r_monitor.text)
+
+            # 3. Webhook Apple rechaza firmas falsas o bundleId ajeno
+            r_forged = self.client.post("/api/v1/apple/notifications", json={"signedPayload": forged_notif})
+            self.assertEqual(r_forged.status_code, 400)
+            r_bad_bundle = self.client.post("/api/v1/apple/notifications", json={"signedPayload": notif_wrong_bundle})
+            self.assertEqual(r_bad_bundle.status_code, 400)
+
+            # 4. Notificación TEST + SUBSCRIBED + duplicado idempotente
+            r_test = self.client.post("/api/v1/apple/notifications", json={"signedPayload": notif_test})
+            self.assertEqual(r_test.status_code, 200)
+            self.assertEqual(r_test.json()["notification_type"], "TEST")
+            self.assertFalse(r_test.json()["duplicate"])
+
+            r_sub = self.client.post("/api/v1/apple/notifications", json={"signedPayload": notif_subscribed})
+            self.assertEqual(r_sub.status_code, 200)
+            self.assertEqual(r_sub.json()["status"], "active")
+            self.assertFalse(r_sub.json()["duplicate"])
+
+            r_dup = self.client.post("/api/v1/apple/notifications", json={"signedPayload": notif_subscribed})
+            self.assertEqual(r_dup.status_code, 200)
+            self.assertTrue(r_dup.json()["duplicate"])
+            self.assertEqual(mock_alerta.await_count, 2)
+
+            # 5. Consultar métricas en vivo
+            r_metrics = self.client.get(
+                "/api/v1/admin/metrics",
+                headers={"X-Admin-Key": self.env_base["ADMIN_API_KEY"]},
+            )
+            self.assertEqual(r_metrics.status_code, 200)
+            m = r_metrics.json()
+            self.assertEqual(m["dispositivos"]["total"], 2)
+            self.assertEqual(m["dispositivos"]["nuevos_hoy"], 2)
+            self.assertEqual(m["dispositivos"]["con_rut_sii"], 1)
+            self.assertEqual(m["dispositivos"]["plan_pro_vinculados"], 1)
+            self.assertEqual(m["suscripciones_apple"]["activas_produccion"], 1)
+            self.assertEqual(
+                m["suscripciones_apple"]["por_producto_produccion"]["com.felipe.consulta360.pro.anual"],
+                1,
+            )
+            self.assertEqual(len(m["notificaciones_apple_recientes"]), 2)
+            # Privacidad: no exponer device_id ni RUT completo sin mascarar
+            serialized = json.dumps(m)
+            self.assertNotIn("device-pro-live-01", serialized)
+            self.assertNotIn("11111111-1", serialized)
+
+            # 6. REFUND degrada suscripción y actualiza el usuario vinculado a free
+            r_ref = self.client.post("/api/v1/apple/notifications", json={"signedPayload": notif_refund})
+            self.assertEqual(r_ref.status_code, 200)
+            self.assertEqual(r_ref.json()["status"], "revoked")
+
+            r_metrics_after = self.client.get(
+                "/api/v1/admin/metrics",
+                headers={"X-Admin-Key": self.env_base["ADMIN_API_KEY"]},
+            )
+            m2 = r_metrics_after.json()
+            self.assertEqual(m2["suscripciones_apple"]["activas_produccion"], 0)
+            self.assertEqual(m2["suscripciones_apple"]["revocadas_o_reembolsadas"], 1)
+            self.assertEqual(m2["dispositivos"]["plan_pro_vinculados"], 0)
+            self.assertEqual(mock_alerta.await_count, 3)
+
+
+class TestAppleAlertEmail(unittest.IsolatedAsyncioTestCase):
+    async def test_enviar_alerta_apple_notificacion_formatea_precio_y_escapa(self):
+        captured: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+
+        with patch.dict(
+            os.environ,
+            {
+                "GMAIL_APPS_SCRIPT_URL": "https://script.google.com/macros/s/demo/exec",
+                "GMAIL_APPS_SCRIPT_SECRET": "sec_123",
+                "SOPORTE_EMAIL": "felipe@ejemplo.cl",
+                "MONITOR_ALERT_EMAIL": "",
+            },
+        ):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                ok, _ = await enviar_alerta_apple_notificacion(
+                    notification_type="SUBSCRIBED",
+                    subtype="INITIAL_BUY",
+                    environment="Production",
+                    product_id="com.felipe.consulta360.pro.anual",
+                    status="active",
+                    original_transaction_id="2000000999",
+                    notification_uuid="uuid-1234",
+                    expires_at=time.time() + 86400,
+                    auto_renew_status=1,
+                    price_milliunits=149990000,
+                    currency="CLP",
+                    client=client,
+                )
+        self.assertTrue(ok)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["to"], "felipe@ejemplo.cl")
+        self.assertIn("Sincronía PRO Anual", captured[0]["subject"])
+        self.assertIn("$149.990 CLP", captured[0]["text"])
+        self.assertIn("Production", captured[0]["html"])
 
 
 if __name__ == "__main__":

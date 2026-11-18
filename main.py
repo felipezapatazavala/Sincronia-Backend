@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hmac
 import json
+import logging
 import mimetypes
 import os
 import time
@@ -11,11 +12,17 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from email_service import enviar_boleta_por_correo, enviar_consulta_soporte, enviar_correo_prueba
+from email_service import (
+    enviar_alerta_apple_notificacion,
+    enviar_alerta_nuevo_dispositivo,
+    enviar_boleta_por_correo,
+    enviar_consulta_soporte,
+    enviar_correo_prueba,
+)
 from rate_limiter import (
     SIIAuthLockoutTracker,
     SlidingWindowRateLimiter,
@@ -34,8 +41,20 @@ from security import (
     verificar_handshake_app,
 )
 from sii_automator import ejecutar_anulacion_sii, ejecutar_emision_sii
-from storekit_verifier import seleccionar_mejor_entitlement
+from storekit_verifier import (
+    StoreKitVerificationError,
+    seleccionar_mejor_entitlement,
+    verificar_notificacion_apple_v2,
+)
 from tenant_store import QuotaStatus, TenantStore, periodo_actual_chile
+
+logger = logging.getLogger("sincronia.backend")
+if not logger.handlers:
+    _log_handler = logging.StreamHandler()
+    _log_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    logger.addHandler(_log_handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
 
 load_dotenv()
 
@@ -353,6 +372,28 @@ class SoporteContactoRequest(BaseModel):
     motivo: str = Field(default="Soporte Técnico", min_length=2, max_length=80)
     mensaje: str = Field(min_length=10, max_length=3000)
     website: str = Field(default="", max_length=120)
+
+
+class AppleNotificationRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    signed_payload: str = Field(
+        min_length=16,
+        max_length=100_000,
+        validation_alias=AliasChoices("signedPayload", "signed_payload"),
+    )
+
+
+def _lanzar_tarea_segundo_plano(coro) -> None:
+    async def _safe_runner() -> None:
+        try:
+            await coro
+        except Exception as exc:  # pragma: no cover - defensa ante fallo de red en alertas
+            logger.warning("[BG_TASK] Error en tarea en segundo plano: %s", exc)
+
+    task = asyncio.create_task(_safe_runner())
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
 # --- Helpers de negocio y seguridad ---
@@ -763,7 +804,119 @@ async def health():
         "gmail_configured": bool(os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()),
         "resend_configured": bool(os.getenv("RESEND_API_KEY", "").strip()),
         "soporte_configured": bool(os.getenv("SOPORTE_EMAIL", "").strip() or os.getenv("RESEND_REPLY_TO", "").strip()),
+        "apple_notifications_endpoint": "/api/v1/apple/notifications",
+        "apple_notifications_email_enabled": os.getenv("APPLE_NOTIFICATIONS_EMAIL_ENABLED", "true").strip().lower() != "false",
         "tasa_retencion_vigente": _tasa_retencion_actual(),
+    }
+
+
+@app.api_route("/admin/monitor", methods=["GET", "HEAD"], include_in_schema=False)
+async def admin_monitor_page():
+    resp = _serve_web_file("monitor.html", "text/html; charset=utf-8", cache_seconds=0)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return resp
+
+
+@app.get("/api/v1/admin/metrics")
+async def obtener_metricas_en_vivo(
+    request: Request,
+    response: Response,
+    limit: int = Query(default=25, ge=1, le=100),
+    x_admin_key: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    """Retorna métricas en tiempo real de dispositivos, suscripciones Apple y emisiones BHE."""
+    autenticar_admin(x_admin_key=x_admin_key, x_api_key=x_api_key, authorization=authorization)
+    client_ip = extraer_ip_cliente(request)
+    rate_res = exigir_rate_limit(
+        _RATE_LIMITER,
+        bucket=f"admin_metrics:{client_ip}",
+        limit=_env_int("RATE_LIMIT_ADMIN_PER_MIN", 60),
+        window_seconds=60,
+    )
+    for k, v in headers_rate_limit(rate_res).items():
+        response.headers[k] = v
+
+    metrics = get_store().get_live_metrics(recent_limit=limit)
+    metrics["service"] = "sincronia-bhe-backend"
+    metrics["apple_notifications_email_enabled"] = (
+        os.getenv("APPLE_NOTIFICATIONS_EMAIL_ENABLED", "true").strip().lower() != "false"
+    )
+    metrics["monitor_email_configured"] = bool(
+        os.getenv("MONITOR_ALERT_EMAIL", "").strip()
+        or os.getenv("SOPORTE_EMAIL", "").strip()
+        or os.getenv("RESEND_REPLY_TO", "").strip()
+    )
+    return metrics
+
+
+@app.post("/api/v1/apple/notifications")
+async def recibir_notificacion_apple(
+    req: AppleNotificationRequest,
+    request: Request,
+    response: Response,
+):
+    """Webhook oficial App Store Server Notifications V2 con verificación criptográfica JWS."""
+    client_ip = extraer_ip_cliente(request)
+    rate_res = exigir_rate_limit(
+        _RATE_LIMITER,
+        bucket=f"apple_v2:{client_ip}",
+        limit=_env_int("RATE_LIMIT_APPLE_WEBHOOK_PER_MIN", 120),
+        window_seconds=60,
+    )
+    for k, v in headers_rate_limit(rate_res).items():
+        response.headers[k] = v
+
+    expected_bundle = os.getenv("APPLE_BUNDLE_ID", "com.felipe.consulta360").strip()
+    try:
+        notif = verificar_notificacion_apple_v2(
+            req.signed_payload,
+            expected_bundle_id=expected_bundle,
+        )
+    except StoreKitVerificationError as exc:
+        logger.warning("[APPLE_V2] Payload rechazado desde %s: %s", client_ip, exc)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    is_new_event, sub_status = get_store().record_apple_notification(notif)
+    logger.info(
+        "[APPLE_V2] uuid=%s type=%s subtype=%s env=%s product=%s status=%s duplicate=%s",
+        notif.notification_uuid,
+        notif.notification_type,
+        notif.subtype,
+        notif.environment,
+        notif.product_id,
+        sub_status,
+        not is_new_event,
+    )
+
+    email_enabled = os.getenv("APPLE_NOTIFICATIONS_EMAIL_ENABLED", "true").strip().lower() != "false"
+    if is_new_event and email_enabled:
+        _lanzar_tarea_segundo_plano(
+            enviar_alerta_apple_notificacion(
+                notification_type=notif.notification_type,
+                subtype=notif.subtype,
+                environment=notif.environment,
+                product_id=notif.product_id,
+                status=sub_status,
+                original_transaction_id=notif.original_transaction_id,
+                notification_uuid=notif.notification_uuid,
+                expires_at=notif.expires_at,
+                auto_renew_status=notif.auto_renew_status,
+                price_milliunits=notif.price_milliunits,
+                currency=notif.currency,
+            )
+        )
+
+    return {
+        "ok": True,
+        "notification_uuid": notif.notification_uuid,
+        "notification_type": notif.notification_type,
+        "subtype": notif.subtype,
+        "environment": notif.environment,
+        "status": sub_status,
+        "duplicate": not is_new_event,
     }
 
 
@@ -877,6 +1030,25 @@ async def crear_o_renovar_sesion(
         entitlement=entitlement,
         storekit_checked=True,
     )
+    logger.info(
+        "[SESSION] new_device=%s user=%s plan=%s env=%s rut=%s app=%s",
+        user.is_new_device,
+        user.user_id,
+        user.plan,
+        user.apple_environment or "-",
+        "yes" if bool(user.rut_emisor) else "no",
+        req.app_version or "-",
+    )
+    if user.is_new_device and os.getenv("NEW_DEVICE_EMAIL_ALERTS", "false").strip().lower() == "true":
+        _lanzar_tarea_segundo_plano(
+            enviar_alerta_nuevo_dispositivo(
+                user_id=user.user_id,
+                plan=user.plan,
+                app_version=req.app_version,
+                rut_configurado=bool(user.rut_emisor),
+                client_ip=client_ip,
+            )
+        )
 
     free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
     quota = store.get_quota_status(

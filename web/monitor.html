@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>Monitor en Vivo · Sincronía</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --teal: #14b8a6;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --indigo: #818cf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0; font-size: 22px; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .auth-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    input[type="password"] {
+      flex: 1 1 240px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0b1220;
+      color: var(--text);
+      font-size: 14px;
+    }
+    button {
+      padding: 10px 16px;
+      border-radius: 8px;
+      border: none;
+      background: var(--teal);
+      color: #042f2e;
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    button.secondary {
+      background: #334155;
+      color: var(--text);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .kpi-val { font-size: 28px; font-weight: 800; margin: 4px 0; }
+    .kpi-foot { color: var(--muted); font-size: 12px; }
+    .teal { color: var(--teal); }
+    .indigo { color: var(--indigo); }
+    .amber { color: var(--amber); }
+    .red { color: var(--red); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .table-wrap { overflow-x: auto; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: #334155;
+    }
+    .badge.pro { background: rgba(20, 184, 166, 0.2); color: #5eead4; }
+    .badge.free { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
+    .badge.rev { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .hidden { display: none; }
+    .err { color: #fca5a5; font-size: 13px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Sincronía · Monitor en Vivo</h1>
+        <div class="sub" id="status-line">Ingresa tu clave administrativa (ADMIN_API_KEY) para ver métricas en tiempo real.</div>
+      </div>
+      <div id="controls" class="hidden">
+        <button id="btn-refresh">Actualizar ahora</button>
+        <button id="btn-logout" class="secondary">Salir</button>
+      </div>
+    </header>
+
+    <div id="auth-card" class="card">
+      <div class="auth-row">
+        <input id="admin-key-input" type="password" placeholder="Pega aquí tu ADMIN_API_KEY" autocomplete="off" />
+        <button id="btn-login">Conectar</button>
+      </div>
+      <div id="auth-error" class="err hidden"></div>
+    </div>
+
+    <div id="dashboard" class="hidden">
+      <div class="grid">
+        <div class="card">
+          <div class="kpi-label">Dispositivos nuevos hoy</div>
+          <div class="kpi-val teal" id="kpi-new-today">0</div>
+          <div class="kpi-foot" id="kpi-devices-foot">Total: 0 · Activos 24h: 0</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Suscripciones PRO (Producción)</div>
+          <div class="kpi-val indigo" id="kpi-pro-prod">0</div>
+          <div class="kpi-foot" id="kpi-pro-foot">Sandbox: 0 · Revocadas: 0</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Dispositivos con RUT SII</div>
+          <div class="kpi-val amber" id="kpi-rut-count">0</div>
+          <div class="kpi-foot" id="kpi-rut-foot">PRO vinculados en app: 0</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Boletas BHE emitidas hoy</div>
+          <div class="kpi-val" id="kpi-bhe-today">0</div>
+          <div class="kpi-foot" id="kpi-bhe-foot">Mes: 0 · Histórico: 0</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 style="margin:0 0 10px;font-size:16px;">Notificaciones Apple en vivo (App Store V2)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Hora (Chile)</th>
+                <th>Evento</th>
+                <th>Ambiente</th>
+                <th>Plan</th>
+                <th>Monto</th>
+                <th>Expira</th>
+              </tr>
+            </thead>
+            <tbody id="apple-events-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 style="margin:0 0 10px;font-size:16px;">Últimos dispositivos conectados</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Plan</th>
+                <th>RUT SII</th>
+                <th>Creado (Chile)</th>
+                <th>Última sesión (Chile)</th>
+              </tr>
+            </thead>
+            <tbody id="devices-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "sincronia_monitor_admin_key";
+    const fmt = new Intl.DateTimeFormat("es-CL", {
+      timeZone: "America/Santiago",
+      dateStyle: "short",
+      timeStyle: "medium",
+    });
+
+    function fmtTs(ts) {
+      if (!ts) return "—";
+      return fmt.format(new Date(ts * 1000));
+    }
+
+    function fmtPrice(milli, currency) {
+      if (milli === null || milli === undefined) return "—";
+      const cur = (currency || "CLP").toUpperCase();
+      if (cur === "CLP") {
+        return "$" + Math.round(milli / 1000).toLocaleString("es-CL") + " CLP";
+      }
+      return (milli / 1000).toFixed(2) + " " + cur;
+    }
+
+    function cell(text, className) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (className) td.className = className;
+      return td;
+    }
+
+    function badgeCell(text, variant) {
+      const td = document.createElement("td");
+      const span = document.createElement("span");
+      span.className = "badge " + variant;
+      span.textContent = text;
+      td.appendChild(span);
+      return td;
+    }
+
+    function renderMetrics(data) {
+      const d = data.dispositivos || {};
+      const s = data.suscripciones_apple || {};
+      const b = data.boletas_bhe || {};
+
+      document.getElementById("kpi-new-today").textContent = String(d.nuevos_hoy ?? 0);
+      document.getElementById("kpi-devices-foot").textContent =
+        "Total: " + (d.total ?? 0) + " · Activos hoy: " + (d.activos_hoy ?? 0) + " · 24h: " + (d.activos_24h ?? 0);
+
+      document.getElementById("kpi-pro-prod").textContent = String(s.activas_produccion ?? 0);
+      document.getElementById("kpi-pro-foot").textContent =
+        "Sandbox: " + (s.activas_sandbox ?? 0) + " · Revocadas: " + (s.revocadas_o_reembolsadas ?? 0) + " · Expiradas: " + (s.expiradas ?? 0);
+
+      document.getElementById("kpi-rut-count").textContent = String(d.con_rut_sii ?? 0);
+      document.getElementById("kpi-rut-foot").textContent =
+        "PRO vinculados en sesión: " + (d.plan_pro_vinculados ?? 0);
+
+      document.getElementById("kpi-bhe-today").textContent = String(b.emitidas_hoy ?? 0);
+      document.getElementById("kpi-bhe-foot").textContent =
+        "Mes (" + (data.periodo_actual || "") + "): " + (b.emitidas_mes_actual ?? 0) + " · Histórico: " + (b.emitidas_total_historico ?? 0);
+
+      const eventsBody = document.getElementById("apple-events-body");
+      eventsBody.replaceChildren();
+      const events = data.notificaciones_apple_recientes || [];
+      if (events.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 6;
+        td.textContent = "Aún no llegan notificaciones de Apple. Configura /api/v1/apple/notifications en App Store Connect.";
+        td.style.color = "#94a3b8";
+        tr.appendChild(td);
+        eventsBody.appendChild(tr);
+      } else {
+        for (const ev of events) {
+          const tr = document.createElement("tr");
+          const evLabel = ev.subtype ? ev.notification_type + " (" + ev.subtype + ")" : ev.notification_type;
+          const variant = (ev.notification_type === "REFUND" || ev.notification_type === "REVOKE" || ev.notification_type === "EXPIRED") ? "rev" : "pro";
+          tr.appendChild(cell(fmtTs(ev.received_at)));
+          tr.appendChild(badgeCell(evLabel, variant));
+          tr.appendChild(cell(ev.environment || "—"));
+          tr.appendChild(cell(ev.product_id || "—"));
+          tr.appendChild(cell(fmtPrice(ev.price_milliunits, ev.currency)));
+          tr.appendChild(cell(fmtTs(ev.expires_at)));
+          eventsBody.appendChild(tr);
+        }
+      }
+
+      const devBody = document.getElementById("devices-body");
+      devBody.replaceChildren();
+      const devices = data.dispositivos_recientes || [];
+      if (devices.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 5;
+        td.textContent = "Sin dispositivos registrados aún.";
+        td.style.color = "#94a3b8";
+        tr.appendChild(td);
+        devBody.appendChild(tr);
+      } else {
+        for (const dev of devices) {
+          const tr = document.createElement("tr");
+          tr.appendChild(cell(dev.user_id || "—"));
+          tr.appendChild(badgeCell((dev.plan || "free").toUpperCase(), dev.plan === "pro" ? "pro" : "free"));
+          tr.appendChild(cell(dev.rut_configurado ? (dev.rut_mascarado || "Sí") : "No"));
+          tr.appendChild(cell(fmtTs(dev.created_at)));
+          tr.appendChild(cell(fmtTs(dev.updated_at)));
+          devBody.appendChild(tr);
+        }
+      }
+
+      document.getElementById("status-line").textContent =
+        "Actualizado: " + fmtTs(data.generated_at) + " (auto-refresco cada 30 s)";
+    }
+
+    async function loadMetrics() {
+      const key = sessionStorage.getItem(STORAGE_KEY) || "";
+      if (!key) return;
+      const errBox = document.getElementById("auth-error");
+      try {
+        const resp = await fetch("/api/v1/admin/metrics?limit=30", {
+          headers: { "X-Admin-Key": key },
+        });
+        if (resp.status === 401 || resp.status === 403) {
+          sessionStorage.removeItem(STORAGE_KEY);
+          document.getElementById("auth-card").classList.remove("hidden");
+          document.getElementById("dashboard").classList.add("hidden");
+          document.getElementById("controls").classList.add("hidden");
+          errBox.textContent = "ADMIN_API_KEY inválida.";
+          errBox.classList.remove("hidden");
+          return;
+        }
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status);
+        }
+        const data = await resp.json();
+        errBox.classList.add("hidden");
+        document.getElementById("auth-card").classList.add("hidden");
+        document.getElementById("dashboard").classList.remove("hidden");
+        document.getElementById("controls").classList.remove("hidden");
+        renderMetrics(data);
+      } catch (e) {
+        errBox.textContent = "Error al consultar métricas: " + String(e.message || e);
+        errBox.classList.remove("hidden");
+      }
+    }
+
+    document.getElementById("btn-login").addEventListener("click", () => {
+      const val = document.getElementById("admin-key-input").value.trim();
+      if (!val) return;
+      sessionStorage.setItem(STORAGE_KEY, val);
+      document.getElementById("admin-key-input").value = "";
+      loadMetrics();
+    });
+    document.getElementById("admin-key-input").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") document.getElementById("btn-login").click();
+    });
+    document.getElementById("btn-refresh").addEventListener("click", loadMetrics);
+    document.getElementById("btn-logout").addEventListener("click", () => {
+      sessionStorage.removeItem(STORAGE_KEY);
+      document.getElementById("dashboard").classList.add("hidden");
+      document.getElementById("controls").classList.add("hidden");
+      document.getElementById("auth-card").classList.remove("hidden");
+      document.getElementById("status-line").textContent = "Sesión cerrada.";
+    });
+
+    if (sessionStorage.getItem(STORAGE_KEY)) {
+      loadMetrics();
+    }
+    setInterval(() => {
+      if (sessionStorage.getItem(STORAGE_KEY)) loadMetrics();
+    }, 30000);
+  </script>
+</body>
+</html>

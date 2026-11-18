@@ -40,6 +40,27 @@ class VerifiedEntitlement:
     expires_at: Optional[float]
 
 
+@dataclass(frozen=True)
+class VerifiedAppleNotification:
+    notification_uuid: str
+    notification_type: str
+    subtype: str
+    environment: str
+    bundle_id: str
+    signed_at: Optional[float]
+    product_id: str
+    original_transaction_id: str
+    transaction_id: str
+    purchase_at: Optional[float]
+    expires_at: Optional[float]
+    revocation_date: Optional[float]
+    auto_renew_status: Optional[int]
+    auto_renew_product_id: str
+    expiration_intent: Optional[int]
+    price_milliunits: Optional[int]
+    currency: str
+
+
 def _b64url_decode(segment: str) -> bytes:
     if not segment:
         raise StoreKitVerificationError("Segmento JWS vacío.")
@@ -145,15 +166,13 @@ def _verify_es256_signature(
         raise StoreKitVerificationError("Firma criptográfica ES256 inválida.") from exc
 
 
-def verificar_transaccion_storekit(
-    jws_token: str,
-    expected_bundle_id: Optional[str] = None,
-    valid_product_ids: Iterable[str] = PRO_PRODUCT_IDS,
-    trusted_root_pem: Optional[bytes] = None,
-    allow_xcode_test: Optional[bool] = None,
-    now_ts: Optional[float] = None,
-) -> VerifiedEntitlement:
-    """Verifica criptográficamente un Transaction.jwsRepresentation de StoreKit 2."""
+def _ms_to_epoch(raw_ms: object) -> Optional[float]:
+    if isinstance(raw_ms, (int, float)) and raw_ms > 0:
+        return float(raw_ms) / 1000.0
+    return None
+
+
+def _decodificar_jws_sin_verificar(jws_token: str) -> tuple[dict, dict, str, str, str]:
     token = (jws_token or "").strip()
     parts = token.split(".")
     if len(parts) != 3:
@@ -168,9 +187,71 @@ def verificar_transaccion_storekit(
 
     if not isinstance(header, dict) or not isinstance(payload, dict):
         raise StoreKitVerificationError("Estructura JWS inesperada.")
+    return header, payload, header_b64, payload_b64, sig_b64
 
+
+def _verificar_firma_jws_apple(
+    header: dict,
+    payload: dict,
+    header_b64: str,
+    payload_b64: str,
+    sig_b64: str,
+    trusted_root_pem: Optional[bytes] = None,
+    now_ts: Optional[float] = None,
+) -> float:
     now = now_ts if now_ts is not None else time.time()
     now_dt = datetime.fromtimestamp(now, tz=timezone.utc)
+
+    if header.get("alg") != "ES256":
+        raise StoreKitVerificationError("Algoritmo JWS requerido: ES256.")
+
+    certs = _parse_x5c_chain(header.get("x5c") or [])
+    roots = _load_trusted_roots(trusted_root_pem)
+
+    signed_ts = _ms_to_epoch(payload.get("signedDate"))
+    effective_dt = now_dt
+    if signed_ts is not None:
+        if signed_ts > now + 300:
+            raise StoreKitVerificationError("Fecha signedDate del JWS está en el futuro.")
+        effective_dt = datetime.fromtimestamp(signed_ts, tz=timezone.utc)
+
+    _verify_cert_chain(certs, roots, effective_dt=effective_dt, now_dt=now_dt)
+    signature_bytes = _b64url_decode(sig_b64)
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    _verify_es256_signature(certs[0], signing_input, signature_bytes)
+    return now
+
+
+def _verificar_y_decodificar_jws_apple(
+    jws_token: str,
+    trusted_root_pem: Optional[bytes] = None,
+    now_ts: Optional[float] = None,
+) -> dict:
+    header, payload, header_b64, payload_b64, sig_b64 = _decodificar_jws_sin_verificar(jws_token)
+    _verificar_firma_jws_apple(
+        header=header,
+        payload=payload,
+        header_b64=header_b64,
+        payload_b64=payload_b64,
+        sig_b64=sig_b64,
+        trusted_root_pem=trusted_root_pem,
+        now_ts=now_ts,
+    )
+    return payload
+
+
+def verificar_transaccion_storekit(
+    jws_token: str,
+    expected_bundle_id: Optional[str] = None,
+    valid_product_ids: Iterable[str] = PRO_PRODUCT_IDS,
+    trusted_root_pem: Optional[bytes] = None,
+    allow_xcode_test: Optional[bool] = None,
+    now_ts: Optional[float] = None,
+) -> VerifiedEntitlement:
+    """Verifica criptográficamente un Transaction.jwsRepresentation de StoreKit 2."""
+    header, payload, header_b64, payload_b64, sig_b64 = _decodificar_jws_sin_verificar(jws_token)
+
+    now = now_ts if now_ts is not None else time.time()
     if allow_xcode_test is None:
         allow_xcode_test = os.getenv("ALLOW_XCODE_STOREKIT_TEST", "").strip().lower() == "true"
 
@@ -183,24 +264,15 @@ def verificar_transaccion_storekit(
     else:
         if environment not in {"Production", "Sandbox"}:
             raise StoreKitVerificationError("Ambiente StoreKit no reconocido en JWS.")
-        if header.get("alg") != "ES256":
-            raise StoreKitVerificationError("Algoritmo JWS requerido: ES256.")
-
-        certs = _parse_x5c_chain(header.get("x5c") or [])
-        roots = _load_trusted_roots(trusted_root_pem)
-
-        signed_ms = payload.get("signedDate")
-        effective_dt = now_dt
-        if isinstance(signed_ms, (int, float)) and signed_ms > 0:
-            signed_ts = float(signed_ms) / 1000.0
-            if signed_ts > now + 300:
-                raise StoreKitVerificationError("Fecha signedDate del JWS está en el futuro.")
-            effective_dt = datetime.fromtimestamp(signed_ts, tz=timezone.utc)
-
-        _verify_cert_chain(certs, roots, effective_dt=effective_dt, now_dt=now_dt)
-        signature_bytes = _b64url_decode(sig_b64)
-        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-        _verify_es256_signature(certs[0], signing_input, signature_bytes)
+        _verificar_firma_jws_apple(
+            header=header,
+            payload=payload,
+            header_b64=header_b64,
+            payload_b64=payload_b64,
+            sig_b64=sig_b64,
+            trusted_root_pem=trusted_root_pem,
+            now_ts=now,
+        )
 
     expected_bundle = (expected_bundle_id or os.getenv("APPLE_BUNDLE_ID", DEFAULT_BUNDLE_ID)).strip()
     bundle_id = str(payload.get("bundleId") or "").strip()
@@ -229,6 +301,92 @@ def verificar_transaccion_storekit(
         original_transaction_id=str(payload.get("originalTransactionId") or ""),
         transaction_id=str(payload.get("transactionId") or ""),
         expires_at=expires_at,
+    )
+
+
+def verificar_notificacion_apple_v2(
+    signed_payload: str,
+    expected_bundle_id: Optional[str] = None,
+    trusted_root_pem: Optional[bytes] = None,
+    now_ts: Optional[float] = None,
+) -> VerifiedAppleNotification:
+    """Verifica criptográficamente un webhook signedPayload de App Store Server Notifications V2."""
+    now = now_ts if now_ts is not None else time.time()
+    outer = _verificar_y_decodificar_jws_apple(
+        signed_payload,
+        trusted_root_pem=trusted_root_pem,
+        now_ts=now,
+    )
+
+    notification_uuid = str(outer.get("notificationUUID") or "").strip()
+    notification_type = str(outer.get("notificationType") or "").strip()
+    subtype = str(outer.get("subtype") or "").strip()
+    if not notification_uuid:
+        raise StoreKitVerificationError("Notificación Apple sin notificationUUID.")
+    if not notification_type:
+        raise StoreKitVerificationError("Notificación Apple sin notificationType.")
+
+    data = outer.get("data")
+    if not isinstance(data, dict):
+        raise StoreKitVerificationError("Notificación Apple sin objeto data válido.")
+
+    expected_bundle = (expected_bundle_id or os.getenv("APPLE_BUNDLE_ID", DEFAULT_BUNDLE_ID)).strip()
+    bundle_id = str(data.get("bundleId") or "").strip()
+    if bundle_id != expected_bundle:
+        raise StoreKitVerificationError("Bundle ID de notificación Apple no coincide con Sincronía.")
+
+    environment = str(data.get("environment") or "").strip()
+    if environment not in {"Production", "Sandbox"}:
+        raise StoreKitVerificationError("Ambiente StoreKit no reconocido en notificación Apple.")
+
+    tx_payload: dict = {}
+    signed_tx = data.get("signedTransactionInfo")
+    if isinstance(signed_tx, str) and signed_tx.strip():
+        tx_payload = _verificar_y_decodificar_jws_apple(
+            signed_tx,
+            trusted_root_pem=trusted_root_pem,
+            now_ts=now,
+        )
+        tx_bundle = str(tx_payload.get("bundleId") or "").strip()
+        if tx_bundle != expected_bundle:
+            raise StoreKitVerificationError("Bundle ID en signedTransactionInfo no coincide con Sincronía.")
+
+    renewal_payload: dict = {}
+    signed_renewal = data.get("signedRenewalInfo")
+    if isinstance(signed_renewal, str) and signed_renewal.strip():
+        renewal_payload = _verificar_y_decodificar_jws_apple(
+            signed_renewal,
+            trusted_root_pem=trusted_root_pem,
+            now_ts=now,
+        )
+
+    raw_auto_renew = renewal_payload.get("autoRenewStatus")
+    auto_renew_status = int(raw_auto_renew) if isinstance(raw_auto_renew, (int, float)) else None
+    raw_exp_intent = renewal_payload.get("expirationIntent")
+    expiration_intent = int(raw_exp_intent) if isinstance(raw_exp_intent, (int, float)) else None
+    raw_price = tx_payload.get("price")
+    price_milliunits = int(raw_price) if isinstance(raw_price, (int, float)) else None
+
+    return VerifiedAppleNotification(
+        notification_uuid=notification_uuid,
+        notification_type=notification_type,
+        subtype=subtype,
+        environment=str(tx_payload.get("environment") or environment).strip(),
+        bundle_id=bundle_id,
+        signed_at=_ms_to_epoch(outer.get("signedDate")),
+        product_id=str(tx_payload.get("productId") or "").strip(),
+        original_transaction_id=str(
+            tx_payload.get("originalTransactionId") or renewal_payload.get("originalTransactionId") or ""
+        ).strip(),
+        transaction_id=str(tx_payload.get("transactionId") or "").strip(),
+        purchase_at=_ms_to_epoch(tx_payload.get("purchaseDate")),
+        expires_at=_ms_to_epoch(tx_payload.get("expiresDate")),
+        revocation_date=_ms_to_epoch(tx_payload.get("revocationDate")),
+        auto_renew_status=auto_renew_status,
+        auto_renew_product_id=str(renewal_payload.get("autoRenewProductId") or "").strip(),
+        expiration_intent=expiration_intent,
+        price_milliunits=price_milliunits,
+        currency=str(tx_payload.get("currency") or "").strip(),
     )
 
 
