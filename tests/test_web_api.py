@@ -411,6 +411,14 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertFalse(ignored_wh.json()["processed"])
             self.assertEqual(ignored_wh.json()["ignoredType"], "merchant_order")
 
+            # Validación GET/HEAD y POST IPN sin body JSON deben responder 200 sin 500
+            self.assertEqual(self.client.get("/api/v1/web/billing/mercadopago/webhook").status_code, 200)
+            self.assertEqual(self.client.head("/api/v1/web/billing/mercadopago/webhook").status_code, 200)
+            with patch.dict(os.environ, {"MERCADOPAGO_WEBHOOK_SECRET": ""}, clear=False):
+                empty_post = self.client.post("/api/v1/web/billing/mercadopago/webhook?topic=payment&id=123456")
+                self.assertEqual(empty_post.status_code, 200)
+                self.assertFalse(empty_post.json()["processed"])
+
 
 if __name__ == "__main__":
     unittest.main()

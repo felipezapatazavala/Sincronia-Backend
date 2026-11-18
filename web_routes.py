@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import os
 import time
 import unicodedata
@@ -982,16 +983,28 @@ def build_web_router(
         )
         return {"checkoutUrl": checkout_url, "preferenceId": data.get("id")}
 
-    @router.post("/billing/mercadopago/webhook")
+    @router.api_route("/billing/mercadopago/webhook", methods=["GET", "HEAD", "POST"])
     async def mercadopago_webhook(
         request: Request,
         x_signature: Optional[str] = Header(default=None),
         x_request_id: Optional[str] = Header(default=None),
     ):
+        if request.method in ("GET", "HEAD"):
+            return {"received": True, "ok": True}
+
         access_token = os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()
         webhook_secret = os.getenv("MERCADOPAGO_WEBHOOK_SECRET", "").strip()
-        payload = await request.json()
-        query_id = request.query_params.get("data.id") or ""
+        raw_body = await request.body()
+        payload: dict[str, Any] = {}
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except (ValueError, UnicodeDecodeError):
+                payload = {}
+
+        query_id = request.query_params.get("data.id") or request.query_params.get("id") or ""
         data_id = str((payload.get("data") or {}).get("id") or query_id or "").strip()
 
         if webhook_secret:
