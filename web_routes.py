@@ -157,6 +157,10 @@ class MercadoPagoCheckoutRequest(BaseModel):
     planId: Literal["mensual", "semestral", "anual"]
 
 
+class MercadoPagoConfirmRequest(BaseModel):
+    paymentId: str = Field(min_length=1, max_length=64)
+
+
 class GooglePlayVerifyRequest(BaseModel):
     productId: str = Field(min_length=3, max_length=128)
     purchaseToken: str = Field(min_length=10, max_length=2048)
@@ -884,6 +888,45 @@ def build_web_router(
             "googlePlayConfigured": bool(os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip()),
         }
 
+    async def _activate_mercadopago_payment(
+        payment_id: str,
+        access_token: str,
+        expected_user_id: Optional[str] = None,
+    ) -> tuple[bool, str, Optional[str]]:
+        """Verifica server-to-server un pago de Mercado Pago y activa el plan PRO correspondiente."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            pay_resp = await client.get(
+                f"https://api.mercadopago.com/v1/payments/{payment_id}",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+        if pay_resp.status_code != 200:
+            return False, "payment_lookup_failed", None
+        payment_info = pay_resp.json()
+        status_val = str(payment_info.get("status") or "").lower()
+        if status_val != "approved":
+            return False, f"status:{status_val or 'unknown'}", None
+
+        ext_ref = str(payment_info.get("external_reference") or "")
+        if "|" not in ext_ref:
+            return False, "invalid_external_reference", None
+        user_id, plan_id = ext_ref.split("|", 1)
+        if expected_user_id and user_id != expected_user_id:
+            return False, "not_owner", user_id
+        plan = PRO_PLANS.get(plan_id)
+        if not plan:
+            return False, "invalid_plan", user_id
+
+        expires_at = time.time() + plan["dias"] * 86400
+        get_web_store().set_account_plan(
+            user_id=user_id,
+            plan="pro",
+            plan_product_id=plan["product_id"],
+            plan_source="mercadopago",
+            plan_expires_at=expires_at,
+            mp_preapproval_id=str(payment_id),
+        )
+        return True, "approved", user_id
+
     @router.post("/billing/mercadopago/checkout")
     async def mercadopago_checkout(
         req: MercadoPagoCheckoutRequest,
@@ -899,7 +942,7 @@ def build_web_router(
                 detail="Mercado Pago aún no está configurado en Railway (falta MERCADOPAGO_ACCESS_TOKEN).",
             )
         plan = PRO_PLANS[req.planId]
-        public_url = os.getenv("APP_PUBLIC_URL", "https://sincronia-bhe-backend-production.up.railway.app").rstrip("/")
+        public_url = os.getenv("APP_PUBLIC_URL", "https://sincronia-web-backend-production.up.railway.app").rstrip("/")
         web_app_url = (os.getenv("WEB_APP_URL", "").strip() or f"{public_url}/app").rstrip("/")
         body = {
             "items": [
@@ -931,7 +974,13 @@ def build_web_router(
         if mp_resp.status_code not in (200, 201):
             raise HTTPException(status_code=502, detail="No se pudo generar el enlace de pago en Mercado Pago.")
         data = mp_resp.json()
-        return {"checkoutUrl": data.get("init_point") or data.get("sandbox_init_point"), "preferenceId": data.get("id")}
+        es_sandbox = access_token.startswith("TEST-")
+        checkout_url = (
+            (data.get("sandbox_init_point") or data.get("init_point"))
+            if es_sandbox
+            else (data.get("init_point") or data.get("sandbox_init_point"))
+        )
+        return {"checkoutUrl": checkout_url, "preferenceId": data.get("id")}
 
     @router.post("/billing/mercadopago/webhook")
     async def mercadopago_webhook(
@@ -942,52 +991,68 @@ def build_web_router(
         access_token = os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()
         webhook_secret = os.getenv("MERCADOPAGO_WEBHOOK_SECRET", "").strip()
         payload = await request.json()
-        data_id = str((payload.get("data") or {}).get("id") or request.query_params.get("data.id") or "")
+        query_id = request.query_params.get("data.id") or ""
+        data_id = str((payload.get("data") or {}).get("id") or query_id or "").strip()
 
         if webhook_secret:
             # Validación HMAC estándar de Mercado Pago (ts=...,v1=...)
             if not x_signature or not data_id:
                 raise HTTPException(status_code=401, detail="Firma de webhook Mercado Pago ausente.")
-            kv = dict(part.split("=", 1) for part in x_signature.split(",") if "=" in part)
+            kv = dict(part.strip().split("=", 1) for part in x_signature.split(",") if "=" in part)
             ts = kv.get("ts", "").strip()
             v1 = kv.get("v1", "").strip().lower()
-            manifest = f"id:{data_id};request-id:{x_request_id or ''};ts:{ts};"
+            id_for_manifest = (query_id or data_id).lower()
+            manifest = f"id:{id_for_manifest};request-id:{x_request_id or ''};ts:{ts};"
             expected = hmac.new(webhook_secret.encode("utf-8"), manifest.encode("utf-8"), hashlib.sha256).hexdigest()
             if not ts or not hmac.compare_digest(expected, v1):
                 raise HTTPException(status_code=401, detail="Firma webhook Mercado Pago inválida.")
 
+        event_type = str(payload.get("type") or request.query_params.get("topic") or "").strip().lower()
+        if event_type and event_type != "payment":
+            return {"received": True, "processed": False, "ignoredType": event_type}
+
         if not access_token or not data_id:
             return {"received": True, "processed": False}
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            pay_resp = await client.get(
-                f"https://api.mercadopago.com/v1/payments/{data_id}",
-                headers={"Authorization": f"Bearer {access_token}"},
-            )
-        if pay_resp.status_code != 200:
-            return {"received": True, "processed": False}
-        payment_info = pay_resp.json()
-        if payment_info.get("status") != "approved":
-            return {"received": True, "status": payment_info.get("status")}
-
-        ext_ref = str(payment_info.get("external_reference") or "")
-        if "|" not in ext_ref:
-            return {"received": True, "processed": False}
-        user_id, plan_id = ext_ref.split("|", 1)
-        plan = PRO_PLANS.get(plan_id)
-        if not plan:
-            return {"received": True, "processed": False}
-
-        expires_at = time.time() + plan["dias"] * 86400
-        get_web_store().set_account_plan(
-            user_id=user_id,
-            plan="pro",
-            plan_product_id=plan["product_id"],
-            plan_source="mercadopago",
-            plan_expires_at=expires_at,
-            mp_preapproval_id=str(data_id),
-        )
+        ok, detail, user_id = await _activate_mercadopago_payment(data_id, access_token)
+        if not ok:
+            status_text = detail.split(":", 1)[1] if detail.startswith("status:") else None
+            resp: dict[str, Any] = {"received": True, "processed": False}
+            if status_text:
+                resp["status"] = status_text
+            return resp
         return {"received": True, "processed": True, "userId": user_id, "plan": "pro"}
+
+    @router.post("/billing/mercadopago/confirm")
+    async def mercadopago_confirm(
+        req: MercadoPagoConfirmRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        access_token = os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()
+        if not access_token:
+            raise HTTPException(
+                status_code=503,
+                detail="Mercado Pago aún no está configurado en Railway.",
+            )
+        payment_id = req.paymentId.strip()
+        if not payment_id.isalnum() and not all(c.isalnum() or c in "-_" for c in payment_id):
+            raise HTTPException(status_code=422, detail="Identificador de pago inválido.")
+
+        ok, detail, _ = await _activate_mercadopago_payment(
+            payment_id,
+            access_token,
+            expected_user_id=account.user_id,
+        )
+        if detail == "not_owner":
+            raise HTTPException(status_code=403, detail="Este pago pertenece a otra cuenta.")
+        if not ok:
+            raise HTTPException(status_code=409, detail="El pago aún no figura aprobado en Mercado Pago.")
+
+        refreshed = get_web_store().get_account_by_id(account.user_id) or account
+        return {"ok": True, "activated": True, **_serialize_session_payload(refreshed, get_store(), get_web_store())}
 
     @router.post("/billing/google-play/verify")
     async def verify_google_play_purchase(

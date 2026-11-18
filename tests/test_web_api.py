@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import os
 import time
 import unittest
@@ -342,6 +344,72 @@ class TestWebAndAndroidApi(unittest.TestCase):
         # Landing iOS sigue intacta en /
         landing = self.client.get("/")
         self.assertEqual(landing.status_code, 200)
+
+    def test_mercadopago_confirm_hmac_y_sandbox_aislados(self):
+        env_mp = {
+            **self.env,
+            "MERCADOPAGO_ACCESS_TOKEN": "TEST-mp-sandbox-token-123",
+            "MERCADOPAGO_WEBHOOK_SECRET": "mp_secret_super_seguro_123",
+        }
+        with patch.dict(os.environ, env_mp, clear=False):
+            u1 = self._register("u1mp@consulta.cl", "Usuario Uno").json()
+            u2 = self._register("u2mp@consulta.cl", "Usuario Dos").json()
+            uid1 = u1["account"]["userId"]
+            h1 = {"Authorization": f"Bearer {u1['access_token']}"}
+            h2 = {"Authorization": f"Bearer {u2['access_token']}"}
+
+            class FakeCheckoutResp:
+                status_code = 201
+
+                def json(self_inner):
+                    return {
+                        "id": "pref_test_1",
+                        "init_point": "https://www.mercadopago.cl/checkout/prod",
+                        "sandbox_init_point": "https://sandbox.mercadopago.cl/checkout/test",
+                    }
+
+            with patch("web_routes.httpx.AsyncClient.post", AsyncMock(return_value=FakeCheckoutResp())):
+                co = self.client.post("/api/v1/web/billing/mercadopago/checkout", headers=h1, json={"planId": "semestral"})
+                self.assertEqual(co.status_code, 200, co.text)
+                self.assertEqual(co.json()["checkoutUrl"], "https://sandbox.mercadopago.cl/checkout/test")
+
+            class FakePaymentResp:
+                status_code = 200
+
+                def json(self_inner):
+                    return {"status": "approved", "external_reference": f"{uid1}|semestral"}
+
+            # Usuario 2 no puede confirmar un pago que pertenece a Usuario 1
+            with patch("web_routes.httpx.AsyncClient.get", AsyncMock(return_value=FakePaymentResp())):
+                forbid = self.client.post("/api/v1/web/billing/mercadopago/confirm", headers=h2, json={"paymentId": "pay_abc123"})
+                self.assertEqual(forbid.status_code, 403)
+
+                # Usuario 1 sí activa su PRO al volver del redirect
+                ok = self.client.post("/api/v1/web/billing/mercadopago/confirm", headers=h1, json={"paymentId": "pay_abc123"})
+                self.assertEqual(ok.status_code, 200, ok.text)
+                self.assertTrue(ok.json()["activated"])
+                self.assertEqual(ok.json()["account"]["plan"], "pro")
+
+            # Webhook con firma inválida -> 401; firma válida + merchant_order -> ignoredType
+            bad_wh = self.client.post(
+                "/api/v1/web/billing/mercadopago/webhook",
+                headers={"x-signature": "ts=1700000,v1=deadbeef", "x-request-id": "req-1"},
+                json={"type": "payment", "data": {"id": "pay_abc123"}},
+            )
+            self.assertEqual(bad_wh.status_code, 401)
+
+            ts = "1700000"
+            req_id = "req-1"
+            manifest = f"id:mo_99;request-id:{req_id};ts:{ts};"
+            sig = hmac.new(b"mp_secret_super_seguro_123", manifest.encode("utf-8"), hashlib.sha256).hexdigest()
+            ignored_wh = self.client.post(
+                "/api/v1/web/billing/mercadopago/webhook?data.id=mo_99",
+                headers={"x-signature": f"ts={ts},v1={sig}", "x-request-id": req_id},
+                json={"type": "merchant_order", "data": {"id": "mo_99"}},
+            )
+            self.assertEqual(ignored_wh.status_code, 200)
+            self.assertFalse(ignored_wh.json()["processed"])
+            self.assertEqual(ignored_wh.json()["ignoredType"], "merchant_order")
 
 
 if __name__ == "__main__":
