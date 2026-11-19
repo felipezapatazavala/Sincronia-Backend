@@ -13,7 +13,7 @@ from typing import Literal, Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from email_service import enviar_boleta_por_correo, enviar_consulta_soporte, enviar_correo_prueba
@@ -805,6 +805,65 @@ async def web_privacidad():
 @app.api_route("/terminos/", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_terminos():
     return _serve_web_file("terminos/index.html", "text/html; charset=utf-8", cache_seconds=300)
+
+
+_ELIMINAR_CUENTA_HTML = """<!doctype html>
+<html lang="es-CL">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Eliminar cuenta y datos — Sincronía Consulta</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #112A36; background: #F5F8FA; margin: 0; padding: 32px 16px; line-height: 1.6; }
+    .card { max-width: 720px; margin: 0 auto; background: #FFFFFF; border: 1px solid #DDE6EC; border-radius: 16px; padding: 28px; box-shadow: 0 6px 24px rgba(17, 42, 54, 0.06); }
+    h1 { font-size: 1.5rem; margin-top: 0; color: #0F4C5C; }
+    h2 { font-size: 1.1rem; margin-top: 24px; color: #0F4C5C; }
+    ol, ul { padding-left: 20px; }
+    code { background: #EEF4F7; padding: 2px 6px; border-radius: 6px; font-size: 0.92em; }
+    .note { background: #F0F7FA; border-left: 4px solid #0F4C5C; padding: 12px 16px; border-radius: 8px; margin-top: 20px; }
+    a { color: #0F4C5C; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Eliminación de cuenta y datos — Sincronía Consulta</h1>
+    <p><strong>Sincronía Consulta</strong> (desarrollada por Felipe Eduardo Zapata Zavala) te permite eliminar tu cuenta y todos tus datos almacenados en la nube en cualquier momento, de forma inmediata y permanente.</p>
+
+    <h2>Opción 1: Eliminación directa desde la app (inmediata)</h2>
+    <ol>
+      <li>Abre <strong>Sincronía Consulta</strong> en Android, Web/Windows o iOS e inicia sesión con tu cuenta.</li>
+      <li>Ingresa a la pestaña <strong>Mi Consulta</strong>.</li>
+      <li>Desplázate hasta la sección <strong>Eliminar cuenta y datos</strong>, presiona <strong>Eliminar mi cuenta y datos</strong> y confirma la acción.</li>
+    </ol>
+
+    <h2>Opción 2: Solicitud sin acceso a la app</h2>
+    <p>Si ya desinstalaste la app o no puedes iniciar sesión, escribe desde el correo electrónico asociado a tu cuenta a <a href="mailto:sincroniaboletas@gmail.com?subject=Solicitud%20de%20eliminaci%C3%B3n%20de%20cuenta%20Sincron%C3%ADa">sincroniaboletas@gmail.com</a> indicando el asunto <code>Solicitud de eliminación de cuenta Sincronía</code>. Procesaremos la eliminación definitiva en un plazo máximo de 7 días hábiles.</p>
+
+    <h2>¿Qué datos se eliminan y cuáles se conservan?</h2>
+    <ul>
+      <li><strong>Se eliminan de forma inmediata e irreversible:</strong> credenciales de acceso (correo y vínculos de inicio con Google), perfil profesional (RUT emisor, glosas, plantillas y datos bancarios), ficha clínica de pacientes, citas agendadas, bloqueos de agenda y registros de pagos/cuota asociados en nuestros servidores.</li>
+      <li><strong>Suscripciones activas:</strong> eliminar tu cuenta borra los datos de Sincronía, pero debes cancelar renovaciones futuras directamente en <strong>Google Play Store → Pagos y suscripciones</strong> (o Mercado Pago / App Store según donde hayas contratado).</li>
+      <li><strong>Credenciales SII:</strong> Sincronía nunca almacena tu clave tributaria del SII en bases de datos permanentes; solo se utiliza en memoria transitoria al emitir boletas cuando tú lo solicitas.</li>
+    </ul>
+
+    <div class="note">
+      ¿Tienes dudas sobre privacidad? Revisa nuestra <a href="/privacidad">Política de Privacidad</a> o los <a href="/terminos">Términos y Condiciones</a>.
+    </div>
+  </main>
+</body>
+</html>
+"""
+
+
+@app.api_route("/eliminar-cuenta", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/eliminar-cuenta/", methods=["GET", "HEAD"], include_in_schema=False)
+async def web_eliminar_cuenta():
+    return HTMLResponse(
+        content=_ELIMINAR_CUENTA_HTML,
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "public, max-age=300"},
+    )
 
 
 @app.api_route("/styles.css", methods=["GET", "HEAD"], include_in_schema=False)

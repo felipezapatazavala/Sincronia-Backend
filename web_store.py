@@ -510,6 +510,23 @@ class WebStore:
             updated = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
             return self._row_to_account(updated, now) if updated else None
 
+    def delete_account(self, user_id: str) -> bool:
+        """Elimina permanentemente la cuenta web y todos sus datos clínicos asociados."""
+        with self._tx() as conn:
+            row = self._fetchone(conn, "SELECT user_id FROM web_accounts WHERE user_id = ?", (user_id,))
+            if not row:
+                return False
+            for table in (
+                "web_payments",
+                "web_agenda_blocks",
+                "web_appointments",
+                "web_patients",
+                "web_profiles",
+                "web_accounts",
+            ):
+                self._exec(conn, f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+            return True
+
     # --- Perfil, Glosas y Plantillas ---
     def _ensure_profile_row(
         self,

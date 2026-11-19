@@ -12,6 +12,7 @@ import httpx
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from google_play_billing import GooglePlayBillingError, verify_and_acknowledge_subscription
 from rate_limiter import SlidingWindowRateLimiter, exigir_rate_limit, extraer_ip_cliente, headers_rate_limit
 from rut_utils import es_rut_valido, formatear_rut_api
 from security import (
@@ -436,6 +437,18 @@ def build_web_router(
     async def web_me(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
         _, account = _require_web_user(request, response, authorization)
         return _serialize_session_payload(account, get_store(), get_web_store())
+
+    @router.delete("/account")
+    async def web_delete_account(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        deleted = get_web_store().delete_account(account.user_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="La cuenta ya fue eliminada o no existe.")
+        return {"ok": True, "deletedUserId": account.user_id}
 
     # --- Perfil ---
     @router.get("/profile")
@@ -1074,12 +1087,39 @@ def build_web_router(
         response: Response,
         authorization: Optional[str] = Header(default=None),
     ):
-        _require_web_user(request, response, authorization)
-        if not os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip():
+        _, account = _require_web_user(request, response, authorization)
+        service_account_raw = os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip()
+        if not service_account_raw:
             raise HTTPException(
                 status_code=503,
                 detail="Verificación Google Play Billing pendiente (falta GOOGLE_PLAY_SERVICE_ACCOUNT_JSON al publicar en Play Store).",
             )
-        raise HTTPException(status_code=501, detail="Conector Google Play Developer API pendiente de activación con Play Console.")
+
+        plan_match = next((p for p in PRO_PLANS.values() if p["product_id"] == req.productId.strip()), None)
+        if not plan_match:
+            raise HTTPException(status_code=422, detail="El productId enviado no corresponde a un plan PRO válido.")
+
+        package_name = os.getenv("ANDROID_PACKAGE_NAME", "cl.sincronia.app").strip() or "cl.sincronia.app"
+        try:
+            verified = await verify_and_acknowledge_subscription(
+                product_id=plan_match["product_id"],
+                purchase_token=req.purchaseToken.strip(),
+                package_name=package_name,
+                service_account_raw=service_account_raw,
+                default_days=int(plan_match["dias"]),
+            )
+        except GooglePlayBillingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        updated = get_web_store().set_account_plan(
+            user_id=account.user_id,
+            plan="pro",
+            plan_product_id=verified.product_id,
+            plan_source="google_play",
+            plan_expires_at=verified.expiry_epoch,
+            play_purchase_token=verified.purchase_token,
+        )
+        refreshed = updated or get_web_store().get_account_by_id(account.user_id) or account
+        return {"ok": True, "activated": True, "acknowledged": verified.acknowledged, **_serialize_session_payload(refreshed, get_store(), get_web_store())}
 
     return router

@@ -419,6 +419,188 @@ class TestWebAndAndroidApi(unittest.TestCase):
                 self.assertEqual(empty_post.status_code, 200)
                 self.assertFalse(empty_post.json()["processed"])
 
+    def test_account_deletion_and_play_deletion_page(self):
+        # Página pública exigida por Google Play Console (Data Safety -> eliminación de cuenta)
+        page_get = self.client.get("/eliminar-cuenta")
+        self.assertEqual(page_get.status_code, 200)
+        self.assertIn("Eliminar mi cuenta y datos", page_get.text)
+        self.assertIn("sincroniaboletas@gmail.com", page_get.text)
+
+        page_head = self.client.head("/eliminar-cuenta/")
+        self.assertEqual(page_head.status_code, 200)
+
+        with patch.dict(os.environ, self.env, clear=False):
+            reg = self._register("borrar@consulta.cl", "Dra. Eliminación")
+            self.assertEqual(reg.status_code, 200, reg.text)
+            token = reg.json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+
+            pat = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Paciente Temporal", "rut": "16.420.315-8", "valorSesion": 35000},
+            )
+            self.assertEqual(pat.status_code, 200, pat.text)
+
+            del_res = self.client.delete("/api/v1/web/account", headers=headers)
+            self.assertEqual(del_res.status_code, 200, del_res.text)
+            del_body = del_res.json()
+            self.assertTrue(del_body["ok"])
+            self.assertEqual(del_body["deletedUserId"], reg.json()["account"]["userId"])
+
+            # La sesión antigua deja de ser válida porque la cuenta fue borrada
+            me_after = self.client.get("/api/v1/web/auth/me", headers=headers)
+            self.assertEqual(me_after.status_code, 401)
+
+            # No debe quedar login válido y puede volver a registrarse desde cero sin residuos
+            login_after = self.client.post(
+                "/api/v1/web/auth/login",
+                json={"email": "borrar@consulta.cl", "password": "ClaveSegura123!"},
+            )
+            self.assertEqual(login_after.status_code, 401)
+
+            re_reg = self._register("borrar@consulta.cl", "Dra. Nueva")
+            self.assertEqual(re_reg.status_code, 200, re_reg.text)
+            new_headers = {"Authorization": f"Bearer {re_reg.json()['access_token']}"}
+            pats_after = self.client.get("/api/v1/web/patients", headers=new_headers)
+            self.assertEqual(pats_after.status_code, 200)
+            self.assertEqual(pats_after.json()["items"], [])
+
+    def test_google_play_verify_subscription_and_errors(self):
+        import json
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        import google_play_billing
+
+        google_play_billing.reset_token_cache()
+        try:
+            with patch.dict(os.environ, self.env, clear=False):
+                reg = self._register("play@consulta.cl", "Dr. Android Play")
+                self.assertEqual(reg.status_code, 200, reg.text)
+                headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+                # Sin credencial de cuenta de servicio configurada -> 503
+                with patch.dict(os.environ, {"GOOGLE_PLAY_SERVICE_ACCOUNT_JSON": ""}, clear=False):
+                    r_503 = self.client.post(
+                        "/api/v1/web/billing/google-play/verify",
+                        headers=headers,
+                        json={"productId": "com.felipe.consulta360.pro.mensual", "purchaseToken": "tok-missing-sa-1"},
+                    )
+                    self.assertEqual(r_503.status_code, 503)
+
+                private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+                pem = private_key.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption(),
+                ).decode("utf-8")
+                sa_json = json.dumps({
+                    "client_email": "play-billing@sincronia-test.iam.gserviceaccount.com",
+                    "private_key": pem,
+                    "private_key_id": "test-kid-1",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                })
+
+                with patch.dict(
+                    os.environ,
+                    {
+                        "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON": sa_json,
+                        "ANDROID_PACKAGE_NAME": "cl.sincronia.app",
+                    },
+                    clear=False,
+                ):
+                    r_422 = self.client.post(
+                        "/api/v1/web/billing/google-play/verify",
+                        headers=headers,
+                        json={"productId": "producto.invalido", "purchaseToken": "tok-invalid"},
+                    )
+                    self.assertEqual(r_422.status_code, 422)
+
+                    called_posts: list[str] = []
+                    called_gets: list[str] = []
+
+                    class FakeResp:
+                        def __init__(self, status_code: int, payload: dict):
+                            self.status_code = status_code
+                            self._payload = payload
+
+                        def json(self):
+                            return self._payload
+
+                    async def fake_post(client_self, url, **kwargs):
+                        called_posts.append(url)
+                        if "oauth2.googleapis.com/token" in url:
+                            assertion = kwargs.get("data", {}).get("assertion", "")
+                            self.assertEqual(len(assertion.split(".")), 3)
+                            return FakeResp(200, {"access_token": "ya29.test_play_token", "expires_in": 3600})
+                        if ":acknowledge" in url:
+                            return FakeResp(204, {})
+                        return FakeResp(404, {})
+
+                    async def fake_get(client_self, url, **kwargs):
+                        called_gets.append(url)
+                        if "tok-expired" in url:
+                            return FakeResp(
+                                200,
+                                {
+                                    "subscriptionState": "SUBSCRIPTION_STATE_EXPIRED",
+                                    "acknowledgementState": "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED",
+                                    "lineItems": [{"productId": "com.felipe.consulta360.pro.mensual", "expiryTime": "2020-01-01T00:00:00Z"}],
+                                },
+                            )
+                        return FakeResp(
+                            200,
+                            {
+                                "subscriptionState": "SUBSCRIPTION_STATE_ACTIVE",
+                                "acknowledgementState": "ACKNOWLEDGEMENT_STATE_PENDING",
+                                "latestOrderId": "GPA.1234-5678-9012-34567",
+                                "lineItems": [{"productId": "com.felipe.consulta360.pro.mensual", "expiryTime": "2099-01-01T00:00:00Z"}],
+                            },
+                        )
+
+                    with (
+                        patch("google_play_billing.httpx.AsyncClient.post", fake_post),
+                        patch("google_play_billing.httpx.AsyncClient.get", fake_get),
+                    ):
+                        r_expired = self.client.post(
+                            "/api/v1/web/billing/google-play/verify",
+                            headers=headers,
+                            json={"productId": "com.felipe.consulta360.pro.mensual", "purchaseToken": "tok-expired"},
+                        )
+                        self.assertEqual(r_expired.status_code, 409)
+
+                        r_ok = self.client.post(
+                            "/api/v1/web/billing/google-play/verify",
+                            headers=headers,
+                            json={"productId": "com.felipe.consulta360.pro.mensual", "purchaseToken": "tok-active-1"},
+                        )
+                        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                        ok_body = r_ok.json()
+                        self.assertTrue(ok_body["ok"])
+                        self.assertTrue(ok_body["activated"])
+                        self.assertTrue(ok_body["acknowledged"])
+                        self.assertEqual(ok_body["account"]["plan"], "pro")
+                        self.assertEqual(ok_body["account"]["planSource"], "google_play")
+                        self.assertEqual(ok_body["account"]["planProductId"], "com.felipe.consulta360.pro.mensual")
+                        self.assertIsNone(ok_body["quota"]["limit"])
+
+                    self.assertTrue(any("oauth2.googleapis.com/token" in u for u in called_posts))
+                    self.assertTrue(
+                        any(
+                            "applications/cl.sincronia.app/purchases/subscriptions/com.felipe.consulta360.pro.mensual/tokens/tok-active-1:acknowledge"
+                            in u
+                            for u in called_posts
+                        )
+                    )
+                    self.assertTrue(
+                        any(
+                            "applications/cl.sincronia.app/purchases/subscriptionsv2/tokens/tok-active-1" in u
+                            for u in called_gets
+                        )
+                    )
+        finally:
+            google_play_billing.reset_token_cache()
+
 
 if __name__ == "__main__":
     unittest.main()
