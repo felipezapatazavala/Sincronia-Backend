@@ -1824,6 +1824,42 @@ class TestAppleAlertEmail(unittest.IsolatedAsyncioTestCase):
         self.assertIn("COLEGIO2026", captured[0]["html"])
         self.assertIn("Production", captured[0]["html"])
 
+    async def test_gmail_html_falla_y_usa_fallback_resend(self):
+        urls_called: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            urls_called.append(str(request.url))
+            if "script.google.com" in str(request.url):
+                return httpx.Response(200, text="<html><body>Necesitas acceso</body></html>")
+            return httpx.Response(200, json={"id": "resend_fallback_1"})
+
+        with patch.dict(
+            os.environ,
+            {
+                "GMAIL_APPS_SCRIPT_URL": "https://script.google.com/macros/s/demo/exec",
+                "GMAIL_APPS_SCRIPT_SECRET": "sec_123",
+                "RESEND_API_KEY": "re_test_fallback",
+                "RESEND_FROM_EMAIL": "Sincronía <onboarding@resend.dev>",
+                "SOPORTE_EMAIL": "felipe@ejemplo.cl",
+            },
+        ):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                ok, detail = await enviar_alerta_apple_notificacion(
+                    notification_type="TEST",
+                    subtype="",
+                    environment="Production",
+                    product_id="",
+                    status="test",
+                    original_transaction_id="",
+                    notification_uuid="uuid-fb-1",
+                    client=client,
+                )
+        self.assertTrue(ok)
+        self.assertIn("fallback", detail.lower())
+        self.assertEqual(len(urls_called), 2)
+        self.assertIn("script.google.com", urls_called[0])
+        self.assertIn("resend.com", urls_called[1])
+
 
 if __name__ == "__main__":
     unittest.main()

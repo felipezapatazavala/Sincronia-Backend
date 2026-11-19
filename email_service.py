@@ -171,9 +171,13 @@ async def _post_gmail_apps_script(
         data = resp.json()
     except ValueError:
         text_lower = resp.text.lower()
-        if "<!doctype html" in text_lower or "accounts.google.com" in text_lower:
-            return False, "Gmail Apps Script devolvió una página de login; verifica que el despliegue esté en 'Cualquier persona'."
-        return True, "Correo enviado desde Gmail."
+        preview = _sanitizar_linea(resp.text)[:160]
+        if "<!doctype" in text_lower or "<html" in text_lower or "accounts.google.com" in text_lower:
+            return False, (
+                f"Gmail Apps Script devolvió HTML en lugar de JSON ({resp.status_code}); "
+                f"verifica que la URL termine en /exec y el acceso esté en 'Cualquier persona'. Respuesta: {preview}"
+            )
+        return False, f"Gmail Apps Script devolvió respuesta no-JSON ({resp.status_code}): {preview}"
 
     if isinstance(data, dict) and data.get("ok") is False:
         return False, f"Error Gmail Apps Script: {data.get('error', 'Rechazado')}"
@@ -349,7 +353,8 @@ async def _despachar_correo_simple(
     metadata_extra: Optional[dict] = None,
     client: Optional[httpx.AsyncClient] = None,
 ) -> tuple[bool, str]:
-    """Despacha un correo sin adjuntos vía Gmail Apps Script o Resend."""
+    """Despacha un correo sin adjuntos vía Gmail Apps Script, con respaldo automático a Resend."""
+    gmail_error = ""
     gmail_webhook = os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()
     if gmail_webhook:
         gmail_payload: dict = {
@@ -366,11 +371,14 @@ async def _despachar_correo_simple(
         }
         if metadata_extra:
             gmail_payload.update(metadata_extra)
-        return await _post_gmail_apps_script(gmail_payload, webhook_url=gmail_webhook, client=client)
+        ok_gmail, msg_gmail = await _post_gmail_apps_script(gmail_payload, webhook_url=gmail_webhook, client=client)
+        if ok_gmail:
+            return True, msg_gmail
+        gmail_error = msg_gmail
 
     api_key = os.getenv("RESEND_API_KEY", "").strip()
     if not api_key:
-        return False, "No hay servicio de correo configurado (GMAIL_APPS_SCRIPT_URL ni RESEND_API_KEY)."
+        return False, gmail_error or "No hay servicio de correo configurado (GMAIL_APPS_SCRIPT_URL ni RESEND_API_KEY)."
 
     remitente = _sanitizar_linea(os.getenv("RESEND_FROM_EMAIL", "Sincronía APP <onboarding@resend.dev>"))
     payload: dict = {
@@ -382,7 +390,14 @@ async def _despachar_correo_simple(
     }
     if reply_to:
         payload["reply_to"] = reply_to
-    return await _post_resend(payload, api_key=api_key, client=client)
+    ok_resend, msg_resend = await _post_resend(payload, api_key=api_key, client=client)
+    if ok_resend:
+        if gmail_error:
+            return True, f"Enviado vía Resend (fallback tras fallo Gmail: {gmail_error})"
+        return True, msg_resend
+    if gmail_error:
+        return False, f"{gmail_error} | Fallback Resend: {msg_resend}"
+    return False, msg_resend
 
 
 async def enviar_consulta_soporte(

@@ -384,12 +384,18 @@ class AppleNotificationRequest(BaseModel):
     )
 
 
-def _lanzar_tarea_segundo_plano(coro) -> None:
+def _lanzar_tarea_segundo_plano(coro, etiqueta: str = "bg_task") -> None:
     async def _safe_runner() -> None:
         try:
-            await coro
+            res = await coro
+            if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], bool):
+                ok, detail = res
+                if ok:
+                    logger.info("[ALERTA_EMAIL] %s -> OK: %s", etiqueta, detail)
+                else:
+                    logger.warning("[ALERTA_EMAIL] %s -> FALLO: %s", etiqueta, detail)
         except Exception as exc:  # pragma: no cover - defensa ante fallo de red en alertas
-            logger.warning("[BG_TASK] Error en tarea en segundo plano: %s", exc)
+            logger.warning("[BG_TASK] %s -> Excepción: %s", etiqueta, exc)
 
     task = asyncio.create_task(_safe_runner())
     _BACKGROUND_TASKS.add(task)
@@ -910,7 +916,8 @@ async def recibir_notificacion_apple(
                 currency=notif.currency,
                 offer_type=notif.offer_type,
                 offer_identifier=notif.offer_identifier,
-            )
+            ),
+            etiqueta=f"apple_v2:{notif.notification_type}:{notif.notification_uuid}",
         )
 
     return {
@@ -1053,7 +1060,8 @@ async def crear_o_renovar_sesion(
                 app_version=req.app_version,
                 rut_configurado=bool(user.rut_emisor),
                 client_ip=client_ip,
-            )
+            ),
+            etiqueta=f"new_device:{user.user_id}",
         )
 
     free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
