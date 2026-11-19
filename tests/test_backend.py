@@ -1646,6 +1646,7 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             r_monitor = self.client.get("/admin/monitor")
             self.assertEqual(r_monitor.status_code, 200)
             self.assertIn("Monitor en Vivo", r_monitor.text)
+            self.assertIn("Probar correo", r_monitor.text)
             self.assertEqual(r_monitor.headers.get("x-robots-tag"), "noindex, nofollow")
             self.assertNotIn(self.env_base["ADMIN_API_KEY"], r_monitor.text)
 

@@ -50,7 +50,8 @@
       gap: 10px;
       align-items: center;
     }
-    input[type="password"] {
+    input[type="password"],
+    input[type="email"] {
       flex: 1 1 240px;
       padding: 10px 12px;
       border-radius: 8px;
@@ -111,6 +112,7 @@
     .badge.rev { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
     .hidden { display: none; }
     .err { color: #fca5a5; font-size: 13px; margin-top: 8px; }
+    .ok { color: #5eead4; font-size: 13px; margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -195,11 +197,22 @@
           </table>
         </div>
       </div>
+
+      <div class="card">
+        <h2 style="margin:0 0 6px;font-size:16px;">Probar Correo de Alertas y Boletas</h2>
+        <div class="sub" style="margin-bottom:10px;">Envía un correo de prueba vía Gmail Apps Script (y respaldo Resend) para diagnosticar el envío en vivo.</div>
+        <div class="auth-row">
+          <input id="test-email-input" type="email" placeholder="tu_correo@gmail.com" autocomplete="email" />
+          <button id="btn-test-email">Probar correo</button>
+        </div>
+        <div id="email-test-result" class="hidden"></div>
+      </div>
     </div>
   </div>
 
   <script>
     const STORAGE_KEY = "sincronia_monitor_admin_key";
+    const TEST_EMAIL_STORAGE_KEY = "sincronia_monitor_test_email";
     const fmt = new Intl.DateTimeFormat("es-CL", {
       timeZone: "America/Santiago",
       dateStyle: "short",
@@ -361,6 +374,59 @@
       document.getElementById("controls").classList.add("hidden");
       document.getElementById("auth-card").classList.remove("hidden");
       document.getElementById("status-line").textContent = "Sesión cerrada.";
+    });
+
+    const emailInput = document.getElementById("test-email-input");
+    const savedTestEmail = localStorage.getItem(TEST_EMAIL_STORAGE_KEY) || "";
+    if (savedTestEmail) emailInput.value = savedTestEmail;
+
+    document.getElementById("btn-test-email").addEventListener("click", async () => {
+      const key = sessionStorage.getItem(STORAGE_KEY) || "";
+      const dest = emailInput.value.trim();
+      const out = document.getElementById("email-test-result");
+      const btn = document.getElementById("btn-test-email");
+      if (!key) {
+        out.className = "err";
+        out.textContent = "Conéctate primero con tu ADMIN_API_KEY.";
+        return;
+      }
+      if (!dest) {
+        out.className = "err";
+        out.textContent = "Ingresa un correo destinatario.";
+        return;
+      }
+      localStorage.setItem(TEST_EMAIL_STORAGE_KEY, dest);
+      btn.disabled = true;
+      btn.textContent = "Enviando...";
+      out.className = "sub";
+      out.textContent = "Enviando correo de prueba...";
+      try {
+        const resp = await fetch("/api/v1/email/test", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Admin-Key": key,
+          },
+          body: JSON.stringify({ destinatario: dest }),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          out.className = "err";
+          out.textContent = "Error (" + resp.status + "): " + (body.detail || "No se pudo probar el envío.");
+          return;
+        }
+        out.className = body.ok ? "ok" : "err";
+        out.textContent = (body.ok ? "OK: " : "Fallo: ") + (body.detalle || "Sin detalle.");
+      } catch (e) {
+        out.className = "err";
+        out.textContent = "Error de red: " + String(e.message || e);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Probar correo";
+      }
+    });
+    emailInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") document.getElementById("btn-test-email").click();
     });
 
     if (sessionStorage.getItem(STORAGE_KEY)) {
