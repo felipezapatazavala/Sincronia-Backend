@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from storekit_verifier import VerifiedAppleNotification, VerifiedEntitlement
+from storekit_verifier import VerifiedAppleNotification, VerifiedEntitlement, describir_origen_oferta_apple
 
 try:
     CHILE_TZ = ZoneInfo("America/Santiago")
@@ -164,6 +164,9 @@ class TenantStore:
                 auto_renew_status INTEGER,
                 price_milliunits INTEGER,
                 currency TEXT NOT NULL DEFAULT '',
+                offer_type INTEGER,
+                offer_identifier TEXT NOT NULL DEFAULT '',
+                transaction_reason TEXT NOT NULL DEFAULT '',
                 signed_at REAL,
                 received_at REAL NOT NULL
             );
@@ -181,11 +184,35 @@ class TenantStore:
                 last_transaction_id TEXT NOT NULL DEFAULT '',
                 price_milliunits INTEGER,
                 currency TEXT NOT NULL DEFAULT '',
+                offer_type INTEGER,
+                offer_identifier TEXT NOT NULL DEFAULT '',
                 first_seen_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
             """
         )
+        self._asegurar_columnas(
+            "apple_notifications",
+            {
+                "offer_type": "INTEGER",
+                "offer_identifier": "TEXT NOT NULL DEFAULT ''",
+                "transaction_reason": "TEXT NOT NULL DEFAULT ''",
+            },
+        )
+        self._asegurar_columnas(
+            "apple_subscriptions",
+            {
+                "offer_type": "INTEGER",
+                "offer_identifier": "TEXT NOT NULL DEFAULT ''",
+            },
+        )
+
+    def _asegurar_columnas(self, table: str, expected_cols: dict[str, str]) -> None:
+        rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        existing = {row["name"] for row in rows}
+        for col_name, col_def in expected_cols.items():
+            if col_name not in existing:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
     def close(self) -> None:
         with self._lock:
@@ -734,8 +761,9 @@ class TenantStore:
                         notification_uuid, notification_type, subtype, environment,
                         bundle_id, product_id, original_transaction_id, transaction_id,
                         expires_at, revocation_date, auto_renew_status,
-                        price_milliunits, currency, signed_at, received_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        price_milliunits, currency, offer_type, offer_identifier,
+                        transaction_reason, signed_at, received_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         notif.notification_uuid,
@@ -751,6 +779,9 @@ class TenantStore:
                         notif.auto_renew_status,
                         notif.price_milliunits,
                         notif.currency,
+                        notif.offer_type,
+                        notif.offer_identifier,
+                        notif.transaction_reason,
                         notif.signed_at,
                         now,
                     ),
@@ -793,6 +824,14 @@ class TenantStore:
                         else (existing_sub["price_milliunits"] if existing_sub else None)
                     )
                     resolved_currency = notif.currency or (existing_sub["currency"] if existing_sub else "")
+                    resolved_offer_type = (
+                        notif.offer_type
+                        if notif.offer_type is not None
+                        else (existing_sub["offer_type"] if existing_sub else None)
+                    )
+                    resolved_offer_id = notif.offer_identifier or (
+                        existing_sub["offer_identifier"] if existing_sub else ""
+                    )
                     first_seen = existing_sub["first_seen_at"] if existing_sub else now
 
                     self._conn.execute(
@@ -801,8 +840,9 @@ class TenantStore:
                             original_transaction_id, product_id, environment, status,
                             auto_renew_status, expires_at, revoked_at,
                             last_notification_type, last_subtype, last_transaction_id,
-                            price_milliunits, currency, first_seen_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            price_milliunits, currency, offer_type, offer_identifier,
+                            first_seen_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(original_transaction_id) DO UPDATE SET
                             product_id = excluded.product_id,
                             environment = excluded.environment,
@@ -815,6 +855,8 @@ class TenantStore:
                             last_transaction_id = excluded.last_transaction_id,
                             price_milliunits = excluded.price_milliunits,
                             currency = excluded.currency,
+                            offer_type = excluded.offer_type,
+                            offer_identifier = excluded.offer_identifier,
                             updated_at = excluded.updated_at
                         """,
                         (
@@ -830,6 +872,8 @@ class TenantStore:
                             resolved_tx,
                             resolved_price,
                             resolved_currency,
+                            resolved_offer_type,
+                            resolved_offer_id,
                             first_seen,
                             now,
                         ),
@@ -940,7 +984,8 @@ class TenantStore:
                 SELECT original_transaction_id, product_id, environment, status,
                        auto_renew_status, expires_at, revoked_at,
                        last_notification_type, last_subtype, last_transaction_id,
-                       price_milliunits, currency, first_seen_at, updated_at
+                       price_milliunits, currency, offer_type, offer_identifier,
+                       first_seen_at, updated_at
                 FROM apple_subscriptions
                 ORDER BY updated_at DESC
                 """
@@ -983,6 +1028,14 @@ class TenantStore:
                             "last_subtype": s["last_subtype"],
                             "price_milliunits": s["price_milliunits"],
                             "currency": s["currency"] or "",
+                            "offer_type": s["offer_type"],
+                            "offer_identifier": s["offer_identifier"] or "",
+                            "offer_label": describir_origen_oferta_apple(
+                                s["offer_type"],
+                                s["offer_identifier"] or "",
+                                s["price_milliunits"],
+                                s["last_notification_type"] or "",
+                            ),
                             "first_seen_at": s["first_seen_at"],
                             "updated_at": s["updated_at"],
                         }
@@ -993,7 +1046,8 @@ class TenantStore:
                 SELECT notification_uuid, notification_type, subtype, environment,
                        product_id, original_transaction_id, transaction_id,
                        expires_at, revocation_date, auto_renew_status,
-                       price_milliunits, currency, signed_at, received_at
+                       price_milliunits, currency, offer_type, offer_identifier,
+                       transaction_reason, signed_at, received_at
                 FROM apple_notifications
                 ORDER BY received_at DESC
                 LIMIT ?
@@ -1014,6 +1068,15 @@ class TenantStore:
                     "auto_renew_status": n["auto_renew_status"],
                     "price_milliunits": n["price_milliunits"],
                     "currency": n["currency"] or "",
+                    "offer_type": n["offer_type"],
+                    "offer_identifier": n["offer_identifier"] or "",
+                    "offer_label": describir_origen_oferta_apple(
+                        n["offer_type"],
+                        n["offer_identifier"] or "",
+                        n["price_milliunits"],
+                        n["notification_type"] or "",
+                    ),
+                    "transaction_reason": n["transaction_reason"] or "",
                     "signed_at": n["signed_at"],
                     "received_at": n["received_at"],
                 }

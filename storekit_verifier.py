@@ -59,6 +59,38 @@ class VerifiedAppleNotification:
     expiration_intent: Optional[int]
     price_milliunits: Optional[int]
     currency: str
+    offer_type: Optional[int] = None
+    offer_identifier: str = ""
+    transaction_reason: str = ""
+
+
+_APPLE_OFFER_TYPE_LABELS = {
+    1: "Oferta introductoria",
+    2: "Oferta promocional",
+    3: "Código de oferta / promo",
+    4: "Oferta win-back",
+    5: "Oferta de retención",
+}
+
+
+def describir_origen_oferta_apple(
+    offer_type: Optional[int],
+    offer_identifier: str = "",
+    price_milliunits: Optional[int] = None,
+    notification_type: str = "",
+) -> str:
+    """Describe en español legible si una suscripción Apple proviene de pago directo o de un código/oferta."""
+    if notification_type == "TEST":
+        return "Prueba Apple"
+    if offer_type is not None:
+        base = _APPLE_OFFER_TYPE_LABELS.get(int(offer_type), f"Oferta tipo {offer_type}")
+        ident = (offer_identifier or "").strip()
+        return f"{base} ({ident})" if ident else base
+    if price_milliunits == 0:
+        return "Sin cobro ($0)"
+    if price_milliunits is not None and price_milliunits > 0:
+        return "Pago directo"
+    return "Estándar (sin oferta)"
 
 
 def _b64url_decode(segment: str) -> bytes:
@@ -366,6 +398,8 @@ def verificar_notificacion_apple_v2(
     expiration_intent = int(raw_exp_intent) if isinstance(raw_exp_intent, (int, float)) else None
     raw_price = tx_payload.get("price")
     price_milliunits = int(raw_price) if isinstance(raw_price, (int, float)) else None
+    raw_offer_type = tx_payload.get("offerType")
+    offer_type = int(raw_offer_type) if isinstance(raw_offer_type, (int, float)) else None
 
     return VerifiedAppleNotification(
         notification_uuid=notification_uuid,
@@ -387,6 +421,9 @@ def verificar_notificacion_apple_v2(
         expiration_intent=expiration_intent,
         price_milliunits=price_milliunits,
         currency=str(tx_payload.get("currency") or "").strip(),
+        offer_type=offer_type,
+        offer_identifier=str(tx_payload.get("offerIdentifier") or "").strip(),
+        transaction_reason=str(tx_payload.get("transactionReason") or "").strip(),
     )
 
 

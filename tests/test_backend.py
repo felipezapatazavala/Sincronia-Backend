@@ -985,6 +985,9 @@ def _build_apple_v2_notification_jws(
     auto_renew_status: int | None = 1,
     price_milliunits: int | None = 149990000,
     currency: str = "CLP",
+    offer_type: int | None = None,
+    offer_identifier: str = "",
+    transaction_reason: str = "PURCHASE",
     include_tx: bool = True,
     pki=None,
 ) -> tuple[bytes, str]:
@@ -1013,6 +1016,12 @@ def _build_apple_v2_notification_jws(
         if price_milliunits is not None:
             tx_payload["price"] = price_milliunits
             tx_payload["currency"] = currency
+        if offer_type is not None:
+            tx_payload["offerType"] = offer_type
+        if offer_identifier:
+            tx_payload["offerIdentifier"] = offer_identifier
+        if transaction_reason:
+            tx_payload["transactionReason"] = transaction_reason
         data["signedTransactionInfo"] = _sign_apple_test_jws(leaf_key, x5c, tx_payload)
 
     if auto_renew_status is not None and include_tx:
@@ -1561,6 +1570,19 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             currency="CLP",
             pki=pki,
         )
+        _, notif_offer_code = _build_apple_v2_notification_jws(
+            notification_uuid="uuid-offer-001",
+            notification_type="SUBSCRIBED",
+            subtype="INITIAL_BUY",
+            original_transaction_id="2000000999888777",
+            transaction_id="2000000999888778",
+            product_id="com.felipe.consulta360.pro.mensual",
+            price_milliunits=0,
+            currency="CLP",
+            offer_type=3,
+            offer_identifier="COLEGIO2026",
+            pki=pki,
+        )
         _, notif_refund = _build_apple_v2_notification_jws(
             notification_uuid="uuid-refund-001",
             notification_type="REFUND",
@@ -1584,6 +1606,11 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
         self.assertEqual(parsed.product_id, "com.felipe.consulta360.pro.anual")
         self.assertEqual(parsed.price_milliunits, 149990000)
         self.assertEqual(parsed.currency, "CLP")
+        self.assertIsNone(parsed.offer_type)
+        parsed_offer = verificar_notificacion_apple_v2(notif_offer_code, trusted_root_pem=root_pem)
+        self.assertEqual(parsed_offer.offer_type, 3)
+        self.assertEqual(parsed_offer.offer_identifier, "COLEGIO2026")
+        self.assertEqual(parsed_offer.price_milliunits, 0)
         with self.assertRaises(StoreKitVerificationError):
             verificar_notificacion_apple_v2(forged_notif, trusted_root_pem=root_pem)
 
@@ -1642,7 +1669,12 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             r_dup = self.client.post("/api/v1/apple/notifications", json={"signedPayload": notif_subscribed})
             self.assertEqual(r_dup.status_code, 200)
             self.assertTrue(r_dup.json()["duplicate"])
-            self.assertEqual(mock_alerta.await_count, 2)
+
+            r_offer = self.client.post("/api/v1/apple/notifications", json={"signedPayload": notif_offer_code})
+            self.assertEqual(r_offer.status_code, 200)
+            self.assertEqual(r_offer.json()["offer_type"], 3)
+            self.assertEqual(r_offer.json()["offer_identifier"], "COLEGIO2026")
+            self.assertEqual(mock_alerta.await_count, 3)
 
             # 5. Consultar métricas en vivo
             r_metrics = self.client.get(
@@ -1655,12 +1687,19 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             self.assertEqual(m["dispositivos"]["nuevos_hoy"], 2)
             self.assertEqual(m["dispositivos"]["con_rut_sii"], 1)
             self.assertEqual(m["dispositivos"]["plan_pro_vinculados"], 1)
-            self.assertEqual(m["suscripciones_apple"]["activas_produccion"], 1)
+            self.assertEqual(m["suscripciones_apple"]["activas_produccion"], 2)
             self.assertEqual(
                 m["suscripciones_apple"]["por_producto_produccion"]["com.felipe.consulta360.pro.anual"],
                 1,
             )
-            self.assertEqual(len(m["notificaciones_apple_recientes"]), 2)
+            self.assertEqual(
+                m["suscripciones_apple"]["por_producto_produccion"]["com.felipe.consulta360.pro.mensual"],
+                1,
+            )
+            self.assertEqual(len(m["notificaciones_apple_recientes"]), 3)
+            labels = {n["notification_uuid"]: n["offer_label"] for n in m["notificaciones_apple_recientes"]}
+            self.assertEqual(labels["uuid-sub-001"], "Pago directo")
+            self.assertEqual(labels["uuid-offer-001"], "Código de oferta / promo (COLEGIO2026)")
             # Privacidad: no exponer device_id ni RUT completo sin mascarar
             serialized = json.dumps(m)
             self.assertNotIn("device-pro-live-01", serialized)
@@ -1676,13 +1715,73 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
                 headers={"X-Admin-Key": self.env_base["ADMIN_API_KEY"]},
             )
             m2 = r_metrics_after.json()
-            self.assertEqual(m2["suscripciones_apple"]["activas_produccion"], 0)
+            self.assertEqual(m2["suscripciones_apple"]["activas_produccion"], 1)
             self.assertEqual(m2["suscripciones_apple"]["revocadas_o_reembolsadas"], 1)
             self.assertEqual(m2["dispositivos"]["plan_pro_vinculados"], 0)
-            self.assertEqual(mock_alerta.await_count, 3)
+            self.assertEqual(mock_alerta.await_count, 4)
 
 
 class TestAppleAlertEmail(unittest.IsolatedAsyncioTestCase):
+    def test_migracion_columnas_apple_sobre_bd_existente(self):
+        import sqlite3
+        import tempfile
+        from tenant_store import TenantStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = os.path.join(tmpdir, "legacy.db")
+            conn = sqlite3.connect(db_file)
+            conn.executescript(
+                """
+                CREATE TABLE apple_notifications (
+                    notification_uuid TEXT PRIMARY KEY,
+                    notification_type TEXT NOT NULL,
+                    subtype TEXT NOT NULL DEFAULT '',
+                    environment TEXT NOT NULL DEFAULT '',
+                    bundle_id TEXT NOT NULL DEFAULT '',
+                    product_id TEXT NOT NULL DEFAULT '',
+                    original_transaction_id TEXT NOT NULL DEFAULT '',
+                    transaction_id TEXT NOT NULL DEFAULT '',
+                    expires_at REAL,
+                    revocation_date REAL,
+                    auto_renew_status INTEGER,
+                    price_milliunits INTEGER,
+                    currency TEXT NOT NULL DEFAULT '',
+                    signed_at REAL,
+                    received_at REAL NOT NULL
+                );
+                CREATE TABLE apple_subscriptions (
+                    original_transaction_id TEXT PRIMARY KEY,
+                    product_id TEXT NOT NULL DEFAULT '',
+                    environment TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'unknown',
+                    auto_renew_status INTEGER,
+                    expires_at REAL,
+                    revoked_at REAL,
+                    last_notification_type TEXT NOT NULL DEFAULT '',
+                    last_subtype TEXT NOT NULL DEFAULT '',
+                    last_transaction_id TEXT NOT NULL DEFAULT '',
+                    price_milliunits INTEGER,
+                    currency TEXT NOT NULL DEFAULT '',
+                    first_seen_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            conn.close()
+
+            store = TenantStore(db_path=db_file)
+            try:
+                metrics = store.get_live_metrics()
+                self.assertEqual(metrics["suscripciones_apple"]["total_registradas"], 0)
+                cols_notif = {
+                    r["name"] for r in store._conn.execute("PRAGMA table_info(apple_notifications)").fetchall()
+                }
+                self.assertIn("offer_type", cols_notif)
+                self.assertIn("offer_identifier", cols_notif)
+                self.assertIn("transaction_reason", cols_notif)
+            finally:
+                store.close()
+
     async def test_enviar_alerta_apple_notificacion_formatea_precio_y_escapa(self):
         captured: list[dict] = []
 
@@ -1710,15 +1809,19 @@ class TestAppleAlertEmail(unittest.IsolatedAsyncioTestCase):
                     notification_uuid="uuid-1234",
                     expires_at=time.time() + 86400,
                     auto_renew_status=1,
-                    price_milliunits=149990000,
+                    price_milliunits=0,
                     currency="CLP",
+                    offer_type=3,
+                    offer_identifier="COLEGIO2026",
                     client=client,
                 )
         self.assertTrue(ok)
         self.assertEqual(len(captured), 1)
         self.assertEqual(captured[0]["to"], "felipe@ejemplo.cl")
         self.assertIn("Sincronía PRO Anual", captured[0]["subject"])
-        self.assertIn("$149.990 CLP", captured[0]["text"])
+        self.assertIn("Código de oferta / promo (COLEGIO2026)", captured[0]["subject"])
+        self.assertIn("$0 CLP", captured[0]["text"])
+        self.assertIn("COLEGIO2026", captured[0]["html"])
         self.assertIn("Production", captured[0]["html"])
 
 

@@ -881,12 +881,14 @@ async def recibir_notificacion_apple(
 
     is_new_event, sub_status = get_store().record_apple_notification(notif)
     logger.info(
-        "[APPLE_V2] uuid=%s type=%s subtype=%s env=%s product=%s status=%s duplicate=%s",
+        "[APPLE_V2] uuid=%s type=%s subtype=%s env=%s product=%s offer_type=%s offer_id=%s status=%s duplicate=%s",
         notif.notification_uuid,
         notif.notification_type,
         notif.subtype,
         notif.environment,
         notif.product_id,
+        notif.offer_type if notif.offer_type is not None else "-",
+        notif.offer_identifier or "-",
         sub_status,
         not is_new_event,
     )
@@ -906,6 +908,8 @@ async def recibir_notificacion_apple(
                 auto_renew_status=notif.auto_renew_status,
                 price_milliunits=notif.price_milliunits,
                 currency=notif.currency,
+                offer_type=notif.offer_type,
+                offer_identifier=notif.offer_identifier,
             )
         )
 
@@ -915,6 +919,8 @@ async def recibir_notificacion_apple(
         "notification_type": notif.notification_type,
         "subtype": notif.subtype,
         "environment": notif.environment,
+        "offer_type": notif.offer_type,
+        "offer_identifier": notif.offer_identifier,
         "status": sub_status,
         "duplicate": not is_new_event,
     }

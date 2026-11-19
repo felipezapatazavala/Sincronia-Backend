@@ -166,6 +166,7 @@
               <tr>
                 <th>Hora (Chile)</th>
                 <th>Evento</th>
+                <th>Origen / Oferta</th>
                 <th>Ambiente</th>
                 <th>Plan</th>
                 <th>Monto</th>
@@ -262,7 +263,7 @@
       if (events.length === 0) {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
-        td.colSpan = 6;
+        td.colSpan = 7;
         td.textContent = "Aún no llegan notificaciones de Apple. Configura /api/v1/apple/notifications en App Store Connect.";
         td.style.color = "#94a3b8";
         tr.appendChild(td);
@@ -272,8 +273,10 @@
           const tr = document.createElement("tr");
           const evLabel = ev.subtype ? ev.notification_type + " (" + ev.subtype + ")" : ev.notification_type;
           const variant = (ev.notification_type === "REFUND" || ev.notification_type === "REVOKE" || ev.notification_type === "EXPIRED") ? "rev" : "pro";
+          const offerVariant = (ev.offer_type !== null && ev.offer_type !== undefined) ? "free" : "pro";
           tr.appendChild(cell(fmtTs(ev.received_at)));
           tr.appendChild(badgeCell(evLabel, variant));
+          tr.appendChild(badgeCell(ev.offer_label || "—", offerVariant));
           tr.appendChild(cell(ev.environment || "—"));
           tr.appendChild(cell(ev.product_id || "—"));
           tr.appendChild(cell(fmtPrice(ev.price_milliunits, ev.currency)));

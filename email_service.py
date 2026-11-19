@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 
 from rut_utils import formatear_rut_visual
+from storekit_verifier import describir_origen_oferta_apple
 
 try:
     _CHILE_TZ = ZoneInfo("America/Santiago")
@@ -486,6 +487,8 @@ async def enviar_alerta_apple_notificacion(
     auto_renew_status: Optional[int] = None,
     price_milliunits: Optional[int] = None,
     currency: str = "",
+    offer_type: Optional[int] = None,
+    offer_identifier: str = "",
     client: Optional[httpx.AsyncClient] = None,
 ) -> tuple[bool, str]:
     """Envía una alerta inmediata por correo ante eventos App Store Server Notifications V2."""
@@ -500,12 +503,21 @@ async def enviar_alerta_apple_notificacion(
     plan_nombre = _NOMBRES_PLAN_APPLE.get(prod_clean, prod_clean or "—")
     evento_txt = f"{tipo_clean} ({sub_clean})" if sub_clean else tipo_clean
     precio_txt = _formatear_precio_apple(price_milliunits, currency)
+    origen_txt = _sanitizar_linea(
+        describir_origen_oferta_apple(
+            offer_type=offer_type,
+            offer_identifier=offer_identifier,
+            price_milliunits=price_milliunits,
+            notification_type=tipo_clean,
+        )
+    )
     vence_txt = _formatear_ts_chile(expires_at)
     auto_txt = "Activa" if auto_renew_status == 1 else ("Desactivada" if auto_renew_status == 0 else "—")
 
     etiquetas = {
         "SUBSCRIBED": "Nueva suscripción PRO",
         "DID_RENEW": "Renovación PRO",
+        "OFFER_REDEEMED": "Código de oferta canjeado",
         "REFUND": "Reembolso emitido",
         "REVOKE": "Suscripción revocada",
         "EXPIRED": "Suscripción expirada",
@@ -514,11 +526,12 @@ async def enviar_alerta_apple_notificacion(
         "TEST": "Notificación de prueba Apple",
     }
     titulo_evento = etiquetas.get(tipo_clean, f"Evento Apple: {tipo_clean}")
-    asunto = _sanitizar_linea(f"[Sincronía App Store · {env_clean}] {titulo_evento} — {plan_nombre}")
+    asunto = _sanitizar_linea(f"[Sincronía App Store · {env_clean}] {titulo_evento} ({origen_txt}) — {plan_nombre}")
 
     cuerpo_texto = (
         f"Evento en vivo de App Store Server Notifications V2\n\n"
         f"• Evento: {evento_txt}\n"
+        f"• Origen / Oferta: {origen_txt}\n"
         f"• Ambiente: {env_clean}\n"
         f"• Plan: {plan_nombre}\n"
         f"• Estado en backend: {status}\n"
@@ -540,6 +553,7 @@ async def enviar_alerta_apple_notificacion(
         "<div style='padding:22px 24px;font-size:14px;line-height:1.6;'>"
         "<table role='presentation' width='100%' cellspacing='0' cellpadding='0' style='background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:12px 16px;'>"
         f"<tr><td style='padding:5px 0;color:#475569;'>Evento</td><td align='right' style='padding:5px 0;font-weight:600;'>{esc(evento_txt)}</td></tr>"
+        f"<tr><td style='padding:5px 0;color:#475569;'>Origen / Oferta</td><td align='right' style='padding:5px 0;font-weight:600;'>{esc(origen_txt)}</td></tr>"
         f"<tr><td style='padding:5px 0;color:#475569;'>Plan</td><td align='right' style='padding:5px 0;font-weight:600;'>{esc(plan_nombre)}</td></tr>"
         f"<tr><td style='padding:5px 0;color:#475569;'>Estado backend</td><td align='right' style='padding:5px 0;font-weight:600;'>{esc(status)}</td></tr>"
         f"<tr><td style='padding:5px 0;color:#475569;'>Monto</td><td align='right' style='padding:5px 0;'>{esc(precio_txt)}</td></tr>"
