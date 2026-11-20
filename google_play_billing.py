@@ -1,6 +1,7 @@
 import base64
 import binascii
 import json
+import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,6 +22,33 @@ VALID_PLAY_SUBSCRIPTION_STATES = frozenset({
 })
 
 _TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+logger = logging.getLogger("uvicorn.error")
+
+
+def _extract_google_error_detail(resp: Any) -> str:
+    """Extrae de forma segura el motivo HTTP devuelto por Google API sin exponer credenciales."""
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "").strip()
+                reasons = [
+                    str(item.get("reason") or "").strip()
+                    for item in (err.get("errors") or [])
+                    if isinstance(item, dict) and item.get("reason")
+                ]
+                if reasons and msg:
+                    return f"{msg} [{','.join(reasons)}]"
+                if msg:
+                    return msg
+            desc = str(payload.get("error_description") or payload.get("error") or "").strip()
+            if desc:
+                return desc
+    except Exception:
+        pass
+    text = getattr(resp, "text", "")
+    return str(text or "")[:240].strip()
 
 
 class GooglePlayBillingError(RuntimeError):
@@ -159,8 +187,23 @@ async def verify_and_acknowledge_subscription(
             raise GooglePlayBillingError(404, "No se encontró el token de compra en Google Play.")
         if resp.status_code in (401, 403):
             _TOKEN_CACHE.pop(str(sa_info["client_email"]), None)
+            detail_msg = _extract_google_error_detail(resp)
+            logger.warning(
+                "Google Play AndroidPublisher rejected request (status=%s, package=%s, client=%s): %s",
+                resp.status_code,
+                package_name,
+                sa_info.get("client_email", ""),
+                detail_msg,
+            )
             raise GooglePlayBillingError(502, "Google Play Console rechazó permisos de verificación AndroidPublisher.")
         if resp.status_code != 200:
+            detail_msg = _extract_google_error_detail(resp)
+            logger.warning(
+                "Google Play AndroidPublisher HTTP %s (package=%s): %s",
+                resp.status_code,
+                package_name,
+                detail_msg,
+            )
             raise GooglePlayBillingError(502, f"Google Play respondió HTTP {resp.status_code} al validar compra.")
 
         payload = resp.json()
