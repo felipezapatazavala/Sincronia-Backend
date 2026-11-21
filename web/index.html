@@ -5,14 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Sincronía | Gestión Clínica, Cobros y Boletas SII</title>
     <meta name="description" content="La app para psicólogos y profesionales de la salud en Chile. Agenda clínica, control de cobros, analítica semanal y emisión o anulación de Boletas de Honorarios Electrónicas en el SII.">
-    <link rel="canonical" href="https://sincronia-bhe-backend-production.up.railway.app/">
+    <link rel="canonical" href="https://sincronia-web-backend-production.up.railway.app/">
     <link rel="icon" type="image/png" href="/assets/favicon.png">
     <link rel="apple-touch-icon" href="/assets/sincronia-icon.png">
     <meta property="og:title" content="Sincronía | Gestión Clínica, Cobros y Boletas SII">
-    <meta property="og:description" content="Agenda clínica, control de cobros y emisión/anulación directa de Boletas de Honorarios Electrónicas (SII) para iPhone e iPad en Chile.">
+    <meta property="og:description" content="Agenda clínica, control de cobros y emisión/anulación directa de Boletas de Honorarios Electrónicas (SII) en Web, Windows, Mac, Android y iPhone en Chile.">
     <meta property="og:type" content="website">
-    <meta property="og:url" content="https://sincronia-bhe-backend-production.up.railway.app/">
-    <meta property="og:image" content="https://sincronia-bhe-backend-production.up.railway.app/assets/sincronia-icon.png">
+    <meta property="og:url" content="https://sincronia-web-backend-production.up.railway.app/">
+    <meta property="og:image" content="https://sincronia-web-backend-production.up.railway.app/assets/sincronia-icon.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -32,7 +32,8 @@
                     <a href="/#planes">Planes</a>
                     <a href="/privacidad">Privacidad</a>
                     <a href="/terminos">Términos</a>
-                    <a href="/#soporte" class="btn-header">Soporte</a>
+                    <a href="/#soporte">Soporte</a>
+                    <a href="/app/" class="btn-header">Abrir App Web</a>
                 </div>
             </nav>
         </div>
@@ -43,15 +44,15 @@
             <div class="hero-icons">
                 <img src="/assets/sincronia-icon.png" alt="Sincronía App">
             </div>
-            <div class="badge">Diseñada para Profesionales de la Salud en Chile</div>
+            <div class="badge">Web · Windows · Mac · Android · iPhone</div>
             <h1>Tu consulta privada y finanzas<br><span>en perfecta sincronía</span></h1>
-            <p>La herramienta para iPhone e iPad que reúne agenda clínica, control de cobros y emisión o anulación directa de Boletas de Honorarios Electrónicas (SII) con envío automático de PDF.</p>
+            <p>La plataforma para profesionales de la salud en Chile que reúne agenda clínica, control de cobros y emisión o anulación directa de Boletas de Honorarios Electrónicas (SII) con envío automático de PDF.</p>
             <div class="cta-group">
-                <a href="#planes" class="btn-primary">
-                    <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.37c.62-.75 1.04-1.8 0.93-2.85-.9.04-2 .6-2.65 1.35-.58.67-1.09 1.74-.95 2.77.99.08 2.05-.52 2.67-1.27z"/></svg>
-                    Planes para iPhone e iPad
+                <a href="/app/" class="btn-primary">
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
+                    Abrir Sincronía Web / PWA
                 </a>
-                <a href="#funciones" class="btn-secondary">Conocer Funciones</a>
+                <a href="#planes" class="btn-secondary">Ver Planes y Funciones</a>
             </div>
         </div>
     </section>
@@ -90,8 +91,8 @@
 
                 <div class="card">
                     <div class="card-icon">🔒</div>
-                    <h3>Privacidad Clínica en tu Dispositivo</h3>
-                    <p>Tus pacientes, fichas y citas se guardan localmente (SwiftData) y en tu iCloud privado (CloudKit). Tu Clave SII permanece cifrada en Keychain.</p>
+                    <h3>Privacidad y Nube Multiplataforma</h3>
+                    <p>Accede desde Chrome, Edge, Windows, Mac o Android manteniendo respaldo portátil .json compatible 1:1 con iPhone/iOS. Tu Clave SII nunca se guarda en servidores y viaja cifrada HTTPS/TLS solo al emitir o anular.</p>
                 </div>
 
                 <div class="card">
@@ -120,7 +121,7 @@
                         <li>Agenda clínica, pacientes y apoderados</li>
                         <li>Control de cobros y glosas configurables</li>
                         <li>Hasta 3 boletas SII emitidas al mes</li>
-                        <li>Respaldo local y CloudKit privado</li>
+                        <li>Respaldo portátil .json y nube sincronizada</li>
                     </ul>
                 </div>
 
@@ -168,7 +169,7 @@
             </div>
 
             <p class="pricing-footnote">
-                Las suscripciones se gestionan de forma segura a través del App Store (Apple ID). Revisa nuestros <a href="/terminos">Términos del Servicio</a> y <a href="/privacidad">Política de Privacidad</a>.
+                Las suscripciones se gestionan de forma segura en Web vía Mercado Pago Chile, Google Play (Android) o App Store (iOS). Revisa nuestros <a href="/terminos">Términos del Servicio</a> y <a href="/privacidad">Política de Privacidad</a>.
             </p>
         </div>
     </section>
@@ -205,7 +206,7 @@
                         <select id="soporte-motivo" name="motivo" required>
                             <option value="Soporte Técnico">Soporte Técnico / Uso de la app</option>
                             <option value="Boletas SII">Boletas de Honorarios Electrónicas (SII)</option>
-                            <option value="Suscripción PRO">Suscripción Sincronía PRO / Facturación Apple</option>
+                            <option value="Suscripción PRO">Suscripción Sincronía PRO / Facturación</option>
                             <option value="Privacidad y Datos">Privacidad y Derechos sobre Datos</option>
                             <option value="Otro">Otro tema</option>
                         </select>
@@ -231,14 +232,15 @@
         <div class="container">
             <div class="section-header">
                 <h2>Privacidad y Marco Legal</h2>
-                <p>Transparencia total para profesionales de la salud en Chile y cumplimiento estricto de Apple App Store.</p>
+                <p>Transparencia total para profesionales de la salud en Chile en Web, Android y iOS.</p>
             </div>
             <div class="legal-card" style="max-width: 820px; margin: 0 auto;">
-                <p>En <strong>Sincronía</strong> protegemos el secreto profesional: tus pacientes, citas, cobros y notas permanecen en tu dispositivo (SwiftData) y en tu cuenta privada de <strong>Apple iCloud (CloudKit)</strong>. Tu Clave Tributaria del SII se guarda cifrada exclusivamente en el <strong>Keychain local</strong> y solo viaja en tránsito cifrado (HTTPS/TLS) cuando solicitas emitir o anular una boleta.</p>
-                <p style="margin-bottom: 0;">Consulta los documentos íntegros y vigentes para App Store y usuarios:</p>
+                <p>En <strong>Sincronía</strong> protegemos el secreto profesional: tus pacientes, citas y pagos se almacenan de forma aislada con tráfico cifrado (HTTPS/TLS) y respaldo portátil compatible 1:1 con iOS. Tu Clave Tributaria del SII nunca se guarda en texto plano en servidor y solo viaja cifrada cuando solicitas emitir o anular una boleta.</p>
+                <p style="margin-bottom: 0;">Consulta los documentos íntegros y vigentes:</p>
                 <ul style="margin-top: 12px; margin-bottom: 0;">
                     <li><a href="/privacidad">Política de Privacidad completa</a></li>
                     <li><a href="/terminos">Términos del Servicio y Suscripciones PRO</a></li>
+                    <li><a href="/eliminar-cuenta">Eliminación de cuenta y datos</a></li>
                 </ul>
             </div>
         </div>
@@ -248,8 +250,10 @@
         <div class="container">
             <div class="footer-links">
                 <a href="/">Inicio</a>
+                <a href="/app/">Abrir App Web</a>
                 <a href="/privacidad">Política de Privacidad</a>
                 <a href="/terminos">Términos del Servicio</a>
+                <a href="/eliminar-cuenta">Eliminar cuenta</a>
                 <a href="/soporte#soporte">Soporte</a>
             </div>
             <p><strong>Sincronía</strong> &copy; 2026 Felipe Zapata. Todos los derechos reservados.</p>
