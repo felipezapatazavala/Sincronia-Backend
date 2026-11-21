@@ -17,12 +17,13 @@ from rate_limiter import SlidingWindowRateLimiter, exigir_rate_limit, extraer_ip
 from rut_utils import es_rut_valido, formatear_rut_api
 from security import (
     AuthenticatedPrincipal,
+    autenticar_admin,
     autenticar_bhe,
     crear_jwt_sesion,
     limpiar_y_validar_texto_linea,
     validar_email_opcional,
 )
-from web_store import WebAccountRecord, WebStore
+from web_store import PromoCodeError, WebAccountRecord, WebStore
 
 PRO_PLANS = {
     "mensual": {
@@ -166,6 +167,19 @@ class MercadoPagoConfirmRequest(BaseModel):
 class GooglePlayVerifyRequest(BaseModel):
     productId: str = Field(min_length=3, max_length=128)
     purchaseToken: str = Field(min_length=10, max_length=2048)
+
+
+class PromoRedeemRequest(BaseModel):
+    code: str = Field(min_length=3, max_length=40)
+
+
+class AdminPromoUpsertRequest(BaseModel):
+    code: str = Field(min_length=3, max_length=32)
+    days: int = Field(default=30, ge=1, le=366)
+    maxUses: Optional[int] = Field(default=None, ge=1, le=100000)
+    expiresInDays: Optional[int] = Field(default=None, ge=1, le=3650)
+    active: bool = True
+    note: str = Field(default="", max_length=200)
 
 
 def _strip_accents_lower(text: str) -> str:
@@ -1139,5 +1153,93 @@ def build_web_router(
         )
         refreshed = updated or get_web_store().get_account_by_id(account.user_id) or account
         return {"ok": True, "activated": True, "acknowledged": verified.acknowledged, **_serialize_session_payload(refreshed, get_store(), get_web_store())}
+
+    @router.post("/billing/promo/redeem")
+    async def redeem_web_promo_code(
+        req: PromoRedeemRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"web_promo:{account.user_id}:{client_ip}",
+            limit=_env_int("RATE_LIMIT_PROMO_PER_5MIN", 10),
+            window_seconds=300,
+            mensaje="Demasiados intentos de canje. Espera unos minutos antes de reintentar.",
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        web_store = get_web_store()
+        seed_raw = os.getenv("PROMO_CODES_SEED", "").strip()
+        if seed_raw:
+            web_store.sync_seed_promo_codes(seed_raw)
+
+        try:
+            updated, promo_meta = web_store.redeem_promo_code(user_id=account.user_id, code=req.code)
+        except PromoCodeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        return {
+            "ok": True,
+            "activated": True,
+            "promo": promo_meta,
+            **_serialize_session_payload(updated, get_store(), web_store),
+        }
+
+    @router.get("/admin/promos")
+    async def list_admin_promos(
+        x_admin_key: Optional[str] = Header(default=None),
+        x_api_key: Optional[str] = Header(default=None),
+        authorization: Optional[str] = Header(default=None),
+    ):
+        autenticar_admin(x_admin_key=x_admin_key, x_api_key=x_api_key, authorization=authorization)
+        web_store = get_web_store()
+        seed_raw = os.getenv("PROMO_CODES_SEED", "").strip()
+        if seed_raw:
+            web_store.sync_seed_promo_codes(seed_raw)
+        return {"items": web_store.list_promo_codes()}
+
+    @router.post("/admin/promos")
+    async def upsert_admin_promo(
+        req: AdminPromoUpsertRequest,
+        x_admin_key: Optional[str] = Header(default=None),
+        x_api_key: Optional[str] = Header(default=None),
+        authorization: Optional[str] = Header(default=None),
+    ):
+        autenticar_admin(x_admin_key=x_admin_key, x_api_key=x_api_key, authorization=authorization)
+        expires_at = (time.time() + req.expiresInDays * 86400) if req.expiresInDays else None
+        try:
+            item = get_web_store().upsert_promo_code(
+                code=req.code,
+                days=req.days,
+                max_uses=req.maxUses,
+                expires_at=expires_at,
+                active=req.active,
+                note=req.note,
+                seed_only=False,
+            )
+        except PromoCodeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {"ok": True, "item": item}
+
+    @router.delete("/admin/promos/{code}")
+    async def deactivate_admin_promo(
+        code: str,
+        x_admin_key: Optional[str] = Header(default=None),
+        x_api_key: Optional[str] = Header(default=None),
+        authorization: Optional[str] = Header(default=None),
+    ):
+        autenticar_admin(x_admin_key=x_admin_key, x_api_key=x_api_key, authorization=authorization)
+        try:
+            changed = get_web_store().set_promo_code_active(code, active=False)
+        except PromoCodeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        if not changed:
+            raise HTTPException(status_code=404, detail="Código promocional no encontrado.")
+        return {"ok": True, "deactivated": code.strip().upper()}
 
     return router

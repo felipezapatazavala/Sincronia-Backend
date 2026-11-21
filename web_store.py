@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -105,6 +106,22 @@ class WebAccountRecord:
         if self.plan_expires_at is not None and self.plan_expires_at <= now:
             return False
         return True
+
+
+class PromoCodeError(ValueError):
+    """Error controlado al validar o canjear un código promocional web."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+def normalize_promo_code(raw_code: str) -> str:
+    cleaned = re.sub(r"\s+", "", (raw_code or "")).upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{3,32}", cleaned):
+        raise PromoCodeError(422, "El código promocional debe tener entre 3 y 32 caracteres alfanuméricos.")
+    return cleaned
 
 
 def hash_password(password: str) -> str:
@@ -350,6 +367,28 @@ class WebStore:
                 PRIMARY KEY (user_id, id)
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS web_promo_codes (
+                code TEXT PRIMARY KEY,
+                days INTEGER NOT NULL DEFAULT 30,
+                max_uses INTEGER,
+                uses_count INTEGER NOT NULL DEFAULT 0,
+                expires_at DOUBLE PRECISION,
+                active INTEGER NOT NULL DEFAULT 1,
+                note TEXT NOT NULL DEFAULT '',
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_promo_redemptions (
+                code TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                redeemed_at DOUBLE PRECISION NOT NULL,
+                granted_until DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (code, user_id)
+            )
+            """,
         ]
         with self._tx() as conn:
             for stmt in statements:
@@ -358,6 +397,8 @@ class WebStore:
     def reset_for_tests(self) -> None:
         with self._tx() as conn:
             for table in (
+                "web_promo_redemptions",
+                "web_promo_codes",
                 "web_payments",
                 "web_agenda_blocks",
                 "web_appointments",
@@ -517,6 +558,7 @@ class WebStore:
             if not row:
                 return False
             for table in (
+                "web_promo_redemptions",
                 "web_payments",
                 "web_agenda_blocks",
                 "web_appointments",
@@ -1079,3 +1121,187 @@ class WebStore:
                 + (" También se completaron campos vacíos de tu perfil profesional." if config_actualizada else "")
             ),
         }
+
+    # --- Códigos promocionales Web ---
+    def _serialize_promo(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "code": str(row["code"]),
+            "days": int(row["days"]),
+            "maxUses": int(row["max_uses"]) if row.get("max_uses") is not None else None,
+            "usesCount": int(row["uses_count"]),
+            "expiresAt": float(row["expires_at"]) if row.get("expires_at") is not None else None,
+            "active": bool(row["active"]),
+            "note": str(row.get("note") or ""),
+            "createdAt": float(row["created_at"]),
+            "updatedAt": float(row["updated_at"]),
+        }
+
+    def upsert_promo_code(
+        self,
+        *,
+        code: str,
+        days: int = 30,
+        max_uses: Optional[int] = None,
+        expires_at: Optional[float] = None,
+        active: bool = True,
+        note: str = "",
+        seed_only: bool = False,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        clean_code = normalize_promo_code(code)
+        if days < 1 or days > 366:
+            raise PromoCodeError(422, "La duración del código debe estar entre 1 y 366 días.")
+        if max_uses is not None and max_uses < 1:
+            raise PromoCodeError(422, "El límite máximo de canjes debe ser al menos 1.")
+        now = now_ts if now_ts is not None else time.time()
+        clean_note = (note or "").strip()[:200]
+
+        with self._tx() as conn:
+            existing = self._fetchone(conn, "SELECT * FROM web_promo_codes WHERE code = ?", (clean_code,))
+            if existing is not None:
+                if seed_only:
+                    return self._serialize_promo(existing)
+                self._exec(
+                    conn,
+                    """
+                    UPDATE web_promo_codes
+                    SET days = ?, max_uses = ?, expires_at = ?, active = ?, note = ?, updated_at = ?
+                    WHERE code = ?
+                    """,
+                    (days, max_uses, expires_at, 1 if active else 0, clean_note, now, clean_code),
+                )
+            else:
+                self._exec(
+                    conn,
+                    """
+                    INSERT INTO web_promo_codes (
+                        code, days, max_uses, uses_count, expires_at, active, note, created_at, updated_at
+                    ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)
+                    """,
+                    (clean_code, days, max_uses, expires_at, 1 if active else 0, clean_note, now, now),
+                )
+            row = self._fetchone(conn, "SELECT * FROM web_promo_codes WHERE code = ?", (clean_code,))
+            assert row is not None
+            return self._serialize_promo(row)
+
+    def list_promo_codes(self) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = self._fetchall(conn, "SELECT * FROM web_promo_codes ORDER BY created_at DESC")
+            return [self._serialize_promo(r) for r in rows]
+
+    def set_promo_code_active(self, code: str, active: bool, now_ts: Optional[float] = None) -> bool:
+        clean_code = normalize_promo_code(code)
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            cur = self._exec(
+                conn,
+                "UPDATE web_promo_codes SET active = ?, updated_at = ? WHERE code = ?",
+                (1 if active else 0, now, clean_code),
+            )
+            return getattr(cur, "rowcount", 0) > 0
+
+    def sync_seed_promo_codes(self, raw_seed: str, now_ts: Optional[float] = None) -> int:
+        """Crea de forma idempotente códigos definidos en PROMO_CODES_SEED (formato CODIGO[:DIAS[:MAX_USOS[:VIGENCIA_DIAS]]])."""
+        text = (raw_seed or "").strip()
+        if not text:
+            return 0
+        now = now_ts if now_ts is not None else time.time()
+        synced = 0
+        for raw_token in re.split(r"[,;\n]+", text):
+            entry = raw_token.strip()
+            if not entry:
+                continue
+            parts = [p.strip() for p in entry.split(":")]
+            try:
+                clean_code = normalize_promo_code(parts[0])
+                days = int(parts[1]) if len(parts) >= 2 and parts[1] else 30
+                max_uses = int(parts[2]) if len(parts) >= 3 and parts[2] else None
+                expires_days = int(parts[3]) if len(parts) >= 4 and parts[3] else None
+                expires_at = (now + expires_days * 86400) if expires_days else None
+                self.upsert_promo_code(
+                    code=clean_code,
+                    days=days,
+                    max_uses=max_uses,
+                    expires_at=expires_at,
+                    active=True,
+                    note="seed",
+                    seed_only=True,
+                    now_ts=now,
+                )
+                synced += 1
+            except (ValueError, PromoCodeError):
+                continue
+        return synced
+
+    def redeem_promo_code(
+        self,
+        *,
+        user_id: str,
+        code: str,
+        now_ts: Optional[float] = None,
+    ) -> tuple[WebAccountRecord, dict[str, Any]]:
+        clean_code = normalize_promo_code(code)
+        now = now_ts if now_ts is not None else time.time()
+
+        with self._tx() as conn:
+            acc_row = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+            if not acc_row:
+                raise PromoCodeError(404, "Cuenta no encontrada.")
+            account = self._row_to_account(acc_row, now)
+            if account.is_pro_active(now):
+                raise PromoCodeError(409, "Tu cuenta ya tiene Sincronía PRO activo.")
+
+            promo = self._fetchone(conn, "SELECT * FROM web_promo_codes WHERE code = ?", (clean_code,))
+            if not promo:
+                raise PromoCodeError(404, "Código promocional no encontrado. Verifica que esté bien escrito.")
+            if int(promo["active"]) != 1:
+                raise PromoCodeError(410, "Este código promocional ya no se encuentra activo.")
+            if promo.get("expires_at") is not None and float(promo["expires_at"]) <= now:
+                raise PromoCodeError(410, "Este código promocional ha expirado.")
+
+            already = self._fetchone(
+                conn,
+                "SELECT code FROM web_promo_redemptions WHERE code = ? AND user_id = ?",
+                (clean_code, user_id),
+            )
+            if already is not None:
+                raise PromoCodeError(409, "Ya canjeaste este código promocional en tu cuenta.")
+
+            cur = self._exec(
+                conn,
+                """
+                UPDATE web_promo_codes
+                SET uses_count = uses_count + 1, updated_at = ?
+                WHERE code = ? AND active = 1 AND (max_uses IS NULL OR uses_count < max_uses)
+                """,
+                (now, clean_code),
+            )
+            if getattr(cur, "rowcount", 0) <= 0:
+                raise PromoCodeError(409, "Este código promocional alcanzó su límite máximo de canjes.")
+
+            days = int(promo["days"])
+            granted_until = now + days * 86400
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_promo_redemptions (code, user_id, redeemed_at, granted_until)
+                VALUES (?, ?, ?, ?)
+                """,
+                (clean_code, user_id, now, granted_until),
+            )
+            self._exec(
+                conn,
+                """
+                UPDATE web_accounts
+                SET plan = 'pro', plan_product_id = ?, plan_source = 'promo', plan_expires_at = ?, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (f"promo:{clean_code}", granted_until, now, user_id),
+            )
+            updated_row = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+            assert updated_row is not None
+            return self._row_to_account(updated_row, now), {
+                "code": clean_code,
+                "days": days,
+                "expiresAt": granted_until,
+            }

@@ -615,6 +615,69 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertEqual(reg_normal.json()["account"]["plan"], "free")
             self.assertEqual(reg_normal.json()["quota"]["limit"], 3)
 
+    def test_promo_codes_seed_redeem_limits_and_admin(self):
+        env_promo = {**self.env, "PROMO_CODES_SEED": "SINCRONIA1MES:30:2"}
+        with patch.dict(os.environ, env_promo, clear=False):
+            t1 = self._register("promo1@consulta.cl", "Psic. Uno").json()["access_token"]
+            t2 = self._register("promo2@consulta.cl", "Psic. Dos").json()["access_token"]
+            t3 = self._register("promo3@consulta.cl", "Psic. Tres").json()["access_token"]
+            h1 = {"Authorization": f"Bearer {t1}"}
+            h2 = {"Authorization": f"Bearer {t2}"}
+            h3 = {"Authorization": f"Bearer {t3}"}
+
+            # Código inválido / formato inválido / inexistente
+            r_short = self.client.post("/api/v1/web/billing/promo/redeem", headers=h1, json={"code": "ab!"})
+            self.assertEqual(r_short.status_code, 422)
+
+            r_missing = self.client.post("/api/v1/web/billing/promo/redeem", headers=h1, json={"code": "NOEXISTE"})
+            self.assertEqual(r_missing.status_code, 404)
+
+            # Canje 1 OK (case-insensitive y con espacios)
+            ok1 = self.client.post("/api/v1/web/billing/promo/redeem", headers=h1, json={"code": " sincronia1mes "})
+            self.assertEqual(ok1.status_code, 200, ok1.text)
+            b1 = ok1.json()
+            self.assertTrue(b1["activated"])
+            self.assertEqual(b1["promo"]["code"], "SINCRONIA1MES")
+            self.assertEqual(b1["promo"]["days"], 30)
+            self.assertEqual(b1["account"]["plan"], "pro")
+            self.assertEqual(b1["account"]["planSource"], "promo")
+            self.assertEqual(b1["account"]["planProductId"], "promo:SINCRONIA1MES")
+            self.assertIsNone(b1["quota"]["limit"])
+
+            # Misma cuenta ya PRO no puede volver a canjear otro cupón
+            dup1 = self.client.post("/api/v1/web/billing/promo/redeem", headers=h1, json={"code": "SINCRONIA1MES"})
+            self.assertEqual(dup1.status_code, 409)
+
+            # Canje 2 OK, canje 3 debe bloquear por max_uses=2
+            ok2 = self.client.post("/api/v1/web/billing/promo/redeem", headers=h2, json={"code": "SINCRONIA1MES"})
+            self.assertEqual(ok2.status_code, 200, ok2.text)
+
+            over3 = self.client.post("/api/v1/web/billing/promo/redeem", headers=h3, json={"code": "SINCRONIA1MES"})
+            self.assertEqual(over3.status_code, 409)
+
+            # Admin protegido con X-Admin-Key
+            no_admin = self.client.get("/api/v1/web/admin/promos")
+            self.assertEqual(no_admin.status_code, 401)
+
+            admin_headers = {"X-Admin-Key": self.env["ADMIN_API_KEY"]}
+            lst = self.client.get("/api/v1/web/admin/promos", headers=admin_headers)
+            self.assertEqual(lst.status_code, 200)
+            self.assertEqual(lst.json()["items"][0]["usesCount"], 2)
+
+            created = self.client.post(
+                "/api/v1/web/admin/promos",
+                headers=admin_headers,
+                json={"code": "IGVIP", "days": 30, "maxUses": 5, "expiresInDays": 15, "note": "Instagram bio"},
+            )
+            self.assertEqual(created.status_code, 200, created.text)
+            self.assertEqual(created.json()["item"]["code"], "IGVIP")
+
+            deact = self.client.delete("/api/v1/web/admin/promos/IGVIP", headers=admin_headers)
+            self.assertEqual(deact.status_code, 200)
+
+            redeem_disabled = self.client.post("/api/v1/web/billing/promo/redeem", headers=h3, json={"code": "IGVIP"})
+            self.assertEqual(redeem_disabled.status_code, 410)
+
 
 if __name__ == "__main__":
     unittest.main()
