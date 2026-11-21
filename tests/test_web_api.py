@@ -601,6 +601,20 @@ class TestWebAndAndroidApi(unittest.TestCase):
         finally:
             google_play_billing.reset_token_cache()
 
+    def test_review_pro_emails_demo_access(self):
+        with patch.dict(os.environ, {**self.env, "REVIEW_PRO_EMAILS": "review.googleplay@sincronia.cl"}, clear=False):
+            reg_demo = self._register("review.googleplay@sincronia.cl", "Demo Review")
+            self.assertEqual(reg_demo.status_code, 200, reg_demo.text)
+            demo_body = reg_demo.json()
+            self.assertEqual(demo_body["account"]["plan"], "pro")
+            self.assertEqual(demo_body["account"]["planSource"], "review_demo")
+            self.assertIsNone(demo_body["quota"]["limit"])
+
+            reg_normal = self._register("normal@consulta.cl", "Usuario Normal")
+            self.assertEqual(reg_normal.status_code, 200, reg_normal.text)
+            self.assertEqual(reg_normal.json()["account"]["plan"], "free")
+            self.assertEqual(reg_normal.json()["quota"]["limit"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

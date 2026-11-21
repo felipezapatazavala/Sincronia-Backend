@@ -280,7 +280,25 @@ def build_web_router(
             raise HTTPException(status_code=503, detail="JWT_SECRET_KEY no configurada en el servidor.")
         return secret
 
+    def _ensure_review_pro(account: WebAccountRecord, web_store: WebStore) -> WebAccountRecord:
+        raw_emails = os.getenv("REVIEW_PRO_EMAILS", "").strip()
+        if not raw_emails:
+            return account
+        allowed = {item.strip().lower() for item in raw_emails.split(",") if item.strip()}
+        if account.email.strip().lower() in allowed and account.plan != "pro":
+            updated = web_store.set_account_plan(
+                user_id=account.user_id,
+                plan="pro",
+                plan_product_id="com.felipe.consulta360.pro.anual",
+                plan_source="review_demo",
+                plan_expires_at=None,
+            )
+            if updated is not None:
+                return updated
+        return account
+
     def _serialize_session_payload(account: WebAccountRecord, store: Any, web_store: WebStore) -> dict[str, Any]:
+        account = _ensure_review_pro(account, web_store)
         profile_bundle = web_store.get_profile(account.user_id)
         rut_sii = profile_bundle["profesional"].get("rutSII", "")
         rut_fmt = formatear_rut_api(rut_sii) if rut_sii and es_rut_valido(rut_sii) else ""
