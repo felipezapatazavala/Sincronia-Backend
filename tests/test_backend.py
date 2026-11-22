@@ -1337,6 +1337,11 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
         soporte_html = self.client.get("/soporte").text
         self.assertIn('id="soporte-form"', soporte_html)
 
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn("https://apps.apple.com/app/id6833744970", home.text)
+        self.assertIn('name="apple-itunes-app" content="app-id=6833744970"', home.text)
+
         css = self.client.get("/styles.css")
         self.assertEqual(css.status_code, 200)
         self.assertIn("text/css", css.headers.get("content-type", ""))
