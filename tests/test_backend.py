@@ -1582,9 +1582,14 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
         css = self.client.get("/styles.css")
         self.assertEqual(css.status_code, 200)
         self.assertIn("text/css", css.headers.get("content-type", ""))
+        self.assertIn(".hero-platforms", css.text)
 
         home_html = self.client.get("/").text
         self.assertIn("https://apps.apple.com/app/id6833744970", home_html)
+        self.assertIn("https://sincronia-web-backend-production.up.railway.app/app/", home_html)
+        self.assertIn('class="hero-platforms"', home_html)
+        self.assertIn("Descarga en App Store", home_html)
+        self.assertIn("Usa Sincronía Web", home_html)
         self.assertIn('name="apple-itunes-app" content="app-id=6833744970"', home_html)
         self.assertIn("citas periódicas", home_html)
         self.assertIn("glosas personalizables", home_html)
