@@ -1297,6 +1297,10 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             self.assertEqual(r_status.status_code, 200)
             self.assertEqual(r_status.json()["quota"]["used"], 2)
             self.assertEqual(r_status.json()["quota"]["remaining"], 1)
+            self.assertEqual(r_status.json()["quota"]["annul_limit"], 3)
+            self.assertEqual(r_status.json()["quota"]["annul_used"], 1)
+            self.assertEqual(r_status.json()["quota"]["annul_remaining"], 2)
+            self.assertTrue(r_status.json()["quota"]["can_annul"])
 
             # Usuario regular NO puede llamar a /api/v1/email/test
             r_mail_forbidden = self.client.post(
@@ -1324,6 +1328,155 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             job_id_a = r_job_a.json()["job_id"]
             r_job_b = self.client.get(f"/api/v1/bhe/jobs/{job_id_a}", headers={"Authorization": f"Bearer {tok_b}"})
             self.assertEqual(r_job_b.status_code, 403)
+
+    def test_cuota_gratuita_anulacion_tres_veces_y_luego_pro(self):
+        root_pem, valid_jws = _build_apple_style_chain_and_jws()
+        folio_counter = {"n": 300}
+
+        async def _emitir_ok(**kwargs):
+            folio_counter["n"] += 1
+            return ResultadoEmisionSII(
+                ok=True,
+                estado="emitida",
+                mensaje=f"Emitida N° {folio_counter['n']}",
+                folio=folio_counter["n"],
+                pdf_bytes=SAMPLE_PDF,
+                pdf_es_oficial_sii=True,
+            )
+
+        anular_calls = {"n": 0}
+
+        async def _anular_dinamico(**kwargs):
+            anular_calls["n"] += 1
+            folio = kwargs["folio"]
+            if folio == 999:
+                return ResultadoAnulacionSII(
+                    ok=False,
+                    estado="ya_anulada",
+                    mensaje="Ya estaba anulada",
+                    folio=folio,
+                    motivo=kwargs["motivo"],
+                )
+            return ResultadoAnulacionSII(
+                ok=True,
+                estado="anulada",
+                mensaje=f"Anulada {folio}",
+                folio=folio,
+                motivo=kwargs["motivo"],
+            )
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    **self.env_base,
+                    "RATE_LIMIT_BHE_PER_MIN": "30",
+                    "RATE_LIMIT_RUT_PER_MIN": "30",
+                    "FREE_MONTHLY_BHE_LIMIT": "3",
+                    "FREE_MONTHLY_ANNUL_LIMIT": "3",
+                },
+            ),
+            patch("main.ejecutar_emision_sii", AsyncMock(side_effect=_emitir_ok)),
+            patch("main.ejecutar_anulacion_sii", AsyncMock(side_effect=_anular_dinamico)),
+            patch("storekit_verifier.DEFAULT_ROOT_CERT_PATH", new=None),
+            patch("storekit_verifier._load_trusted_roots") as mock_roots,
+        ):
+            from cryptography import x509 as _x509
+
+            mock_roots.return_value = [_x509.load_pem_x509_certificate(root_pem)]
+
+            tok_free = self._obtener_jwt("device-free-anu-01", "11.111.111-1")["access_token"]
+
+            # Emite 3 boletas gratuitas (folios 301, 302, 303)
+            for idx in range(3):
+                r_em = self.client.post(
+                    "/api/v1/bhe/emitir",
+                    headers={"Authorization": f"Bearer {tok_free}"},
+                    json={
+                        "rutEmisor": "11111111-1",
+                        "clave": "abc",
+                        "rutReceptor": "12345678-5",
+                        "monto": 20000,
+                        "glosa": "Sesion clinica",
+                        "modoBorrador": False,
+                        "enviarCorreo": False,
+                        "idempotencyKey": f"anu-emit-{idx}",
+                    },
+                )
+                self.assertEqual(r_em.status_code, 200, r_em.text)
+
+            # Intento fallido ("ya_anulada") NO debe consumir cupo de anulación gratuita
+            r_ya = self.client.post(
+                "/api/v1/bhe/anular",
+                headers={"Authorization": f"Bearer {tok_free}"},
+                json={"rutEmisor": "11111111-1", "clave": "abc", "folio": 999, "modoBorrador": False},
+            )
+            self.assertEqual(r_ya.status_code, 200)
+            self.assertEqual(r_ya.json()["estado"], "ya_anulada")
+
+            st_after_fail = self.client.get("/api/v1/account/status", headers={"Authorization": f"Bearer {tok_free}"}).json()
+            self.assertEqual(st_after_fail["quota"]["annul_used"], 0)
+            self.assertEqual(st_after_fail["quota"]["annul_remaining"], 3)
+            self.assertTrue(st_after_fail["quota"]["can_annul"])
+
+            # 3 anulaciones reales exitosas permitidas en plan gratuito
+            for folio in (301, 302, 303):
+                r_a = self.client.post(
+                    "/api/v1/bhe/anular",
+                    headers={"Authorization": f"Bearer {tok_free}"},
+                    json={"rutEmisor": "11111111-1", "clave": "abc", "folio": folio, "modoBorrador": False},
+                )
+                self.assertEqual(r_a.status_code, 200, r_a.text)
+                self.assertTrue(r_a.json()["ok"])
+
+            st_exhausted = self.client.get("/api/v1/account/status", headers={"Authorization": f"Bearer {tok_free}"}).json()
+            self.assertEqual(st_exhausted["quota"]["annul_used"], 3)
+            self.assertEqual(st_exhausted["quota"]["annul_remaining"], 0)
+            self.assertFalse(st_exhausted["quota"]["can_annul"])
+
+            # 4ta anulación en plan gratuito debe bloquearse con HTTP 402 sin invocar SII
+            calls_before_402 = anular_calls["n"]
+            r_4th = self.client.post(
+                "/api/v1/bhe/anular",
+                headers={"Authorization": f"Bearer {tok_free}"},
+                json={"rutEmisor": "11111111-1", "clave": "abc", "folio": 304, "modoBorrador": False},
+            )
+            self.assertEqual(r_4th.status_code, 402)
+            self.assertEqual(anular_calls["n"], calls_before_402)
+
+            # Otro dispositivo con el mismo RUT gratuito tampoco puede evadir el tope de anulaciones
+            tok_other = self._obtener_jwt("device-free-anu-02", "11.111.111-1")["access_token"]
+            r_bypass = self.client.post(
+                "/api/v1/bhe/anular",
+                headers={"Authorization": f"Bearer {tok_other}"},
+                json={"rutEmisor": "11111111-1", "clave": "abc", "folio": 305, "modoBorrador": False},
+            )
+            self.assertEqual(r_bypass.status_code, 402)
+
+            # Al suscribirse a Sincronía PRO, puede anular sin tope
+            r_pro_session = self.client.post(
+                "/api/v1/auth/session",
+                headers=self._auth_headers_handshake("device-free-anu-01", "nonce-pro-upgrade-anu-1"),
+                json={
+                    "deviceId": "device-free-anu-01",
+                    "rutEmisor": "11.111.111-1",
+                    "bundleId": "com.felipe.consulta360",
+                    "storekitTransactions": [valid_jws],
+                },
+            )
+            self.assertEqual(r_pro_session.status_code, 200)
+            self.assertEqual(r_pro_session.json()["plan"], "pro")
+            self.assertIsNone(r_pro_session.json()["quota"]["annul_limit"])
+            self.assertTrue(r_pro_session.json()["quota"]["can_annul"])
+
+            tok_pro = r_pro_session.json()["access_token"]
+            r_pro_annul = self.client.post(
+                "/api/v1/bhe/anular",
+                headers={"Authorization": f"Bearer {tok_pro}"},
+                json={"rutEmisor": "11111111-1", "clave": "abc", "folio": 306, "modoBorrador": False},
+            )
+            self.assertEqual(r_pro_annul.status_code, 200, r_pro_annul.text)
+            self.assertTrue(r_pro_annul.json()["ok"])
 
     def test_rate_limiting_lockout_sii_y_crlf(self):
         env_strict = {
@@ -1429,6 +1582,15 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
         css = self.client.get("/styles.css")
         self.assertEqual(css.status_code, 200)
         self.assertIn("text/css", css.headers.get("content-type", ""))
+
+        home_html = self.client.get("/").text
+        self.assertIn("https://apps.apple.com/app/id6833744970", home_html)
+        self.assertIn('name="apple-itunes-app" content="app-id=6833744970"', home_html)
+        self.assertIn("citas periódicas", home_html)
+        self.assertIn("glosas personalizables", home_html)
+        self.assertIn("Hasta 3 boletas SII gratis al mes (con anulación SII y PDF)", home_html)
+        terminos_html = self.client.get("/terminos").text
+        self.assertIn("con anulación directa incluida", terminos_html)
 
         icon = self.client.get("/assets/sincronia-icon.png")
         self.assertEqual(icon.status_code, 200)
@@ -1721,6 +1883,26 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             self.assertEqual(m2["dispositivos"]["plan_pro_vinculados"], 0)
             self.assertEqual(mock_alerta.await_count, 4)
 
+            # 7. Con APPLE_NOTIFICATIONS_EMAIL_ENABLED desactivado (o por defecto), registra evento sin enviar correo
+            _, notif_silenciada = _build_apple_v2_notification_jws(
+                notification_uuid="uuid-silent-001",
+                notification_type="DID_RENEW",
+                subtype="",
+                original_transaction_id="2000000888",
+                product_id="com.felipe.consulta360.pro.mensual",
+                price_milliunits=14990000,
+                currency="CLP",
+                pki=pki,
+            )
+            with patch.dict(os.environ, {"APPLE_NOTIFICATIONS_EMAIL_ENABLED": "false"}):
+                self.assertFalse(self.client.get("/health").json()["apple_notifications_email_enabled"])
+                r_sil = self.client.post("/api/v1/apple/notifications", json={"signedPayload": notif_silenciada})
+                self.assertEqual(r_sil.status_code, 200)
+                self.assertFalse(r_sil.json()["duplicate"])
+                self.assertEqual(mock_alerta.await_count, 4)
+            os.environ.pop("APPLE_NOTIFICATIONS_EMAIL_ENABLED", None)
+            self.assertFalse(self.client.get("/health").json()["apple_notifications_email_enabled"])
+
 
 class TestAppleAlertEmail(unittest.IsolatedAsyncioTestCase):
     def test_migracion_columnas_apple_sobre_bd_existente(self):
@@ -1733,6 +1915,12 @@ class TestAppleAlertEmail(unittest.IsolatedAsyncioTestCase):
             conn = sqlite3.connect(db_file)
             conn.executescript(
                 """
+                CREATE TABLE monthly_usage (
+                    scope_key TEXT NOT NULL,
+                    periodo TEXT NOT NULL,
+                    emitidas INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (scope_key, periodo)
+                );
                 CREATE TABLE apple_notifications (
                     notification_uuid TEXT PRIMARY KEY,
                     notification_type TEXT NOT NULL,
@@ -1774,6 +1962,10 @@ class TestAppleAlertEmail(unittest.IsolatedAsyncioTestCase):
             try:
                 metrics = store.get_live_metrics()
                 self.assertEqual(metrics["suscripciones_apple"]["total_registradas"], 0)
+                cols_usage = {
+                    r["name"] for r in store._conn.execute("PRAGMA table_info(monthly_usage)").fetchall()
+                }
+                self.assertIn("anuladas", cols_usage)
                 cols_notif = {
                     r["name"] for r in store._conn.execute("PRAGMA table_info(apple_notifications)").fetchall()
                 }

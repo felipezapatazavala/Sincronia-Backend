@@ -70,6 +70,10 @@ class QuotaStatus:
     used: int
     remaining: Optional[int]
     can_emit: bool
+    annul_limit: Optional[int] = None
+    annul_used: int = 0
+    annul_remaining: Optional[int] = None
+    can_annul: bool = True
 
 
 class TenantStore:
@@ -108,6 +112,7 @@ class TenantStore:
                 scope_key TEXT NOT NULL,
                 periodo TEXT NOT NULL,
                 emitidas INTEGER NOT NULL DEFAULT 0,
+                anuladas INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (scope_key, periodo)
             );
 
@@ -190,6 +195,12 @@ class TenantStore:
                 updated_at REAL NOT NULL
             );
             """
+        )
+        self._asegurar_columnas(
+            "monthly_usage",
+            {
+                "anuladas": "INTEGER NOT NULL DEFAULT 0",
+            },
         )
         self._asegurar_columnas(
             "apple_notifications",
@@ -338,32 +349,111 @@ class TenantStore:
             row = self._conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
             return self._row_to_user(row, now) if row else None
 
-    def _get_scope_usage(self, scope_key: str, periodo: str) -> int:
+    _USAGE_COLUMNS = frozenset({"emitidas", "anuladas"})
+
+    def _get_scope_usage(self, scope_key: str, periodo: str, column: str = "emitidas") -> int:
+        if column not in self._USAGE_COLUMNS:
+            raise ValueError(f"Columna de uso inválida: {column}")
         row = self._conn.execute(
-            "SELECT emitidas FROM monthly_usage WHERE scope_key = ? AND periodo = ?",
+            f"SELECT {column} AS val FROM monthly_usage WHERE scope_key = ? AND periodo = ?",
             (scope_key, periodo),
         ).fetchone()
-        return int(row["emitidas"]) if row else 0
+        return int(row["val"]) if row else 0
 
-    def _increment_scope_usage(self, scope_key: str, periodo: str, delta: int) -> None:
+    def _increment_scope_usage(self, scope_key: str, periodo: str, delta: int, column: str = "emitidas") -> None:
+        if column not in self._USAGE_COLUMNS:
+            raise ValueError(f"Columna de uso inválida: {column}")
         self._conn.execute(
-            """
-            INSERT INTO monthly_usage (scope_key, periodo, emitidas) VALUES (?, ?, MAX(0, ?))
+            f"""
+            INSERT INTO monthly_usage (scope_key, periodo, {column}) VALUES (?, ?, MAX(0, ?))
             ON CONFLICT(scope_key, periodo)
-            DO UPDATE SET emitidas = MAX(0, monthly_usage.emitidas + excluded.emitidas)
+            DO UPDATE SET {column} = MAX(0, monthly_usage.{column} + excluded.{column})
             """,
             (scope_key, periodo, delta),
         )
 
-    def _decrement_scope_usage(self, scope_key: str, periodo: str) -> None:
+    def _decrement_scope_usage(self, scope_key: str, periodo: str, column: str = "emitidas") -> None:
+        if column not in self._USAGE_COLUMNS:
+            raise ValueError(f"Columna de uso inválida: {column}")
         self._conn.execute(
-            """
+            f"""
             UPDATE monthly_usage
-            SET emitidas = MAX(0, emitidas - 1)
+            SET {column} = MAX(0, {column} - 1)
             WHERE scope_key = ? AND periodo = ?
             """,
             (scope_key, periodo),
         )
+
+    @staticmethod
+    def _build_quota_status(
+        live_plan: str,
+        periodo: str,
+        free_limit: int,
+        used: int,
+        free_annul_limit: int,
+        annul_used: int,
+    ) -> QuotaStatus:
+        if live_plan == "pro":
+            return QuotaStatus(
+                plan="pro",
+                periodo=periodo,
+                limit=None,
+                used=used,
+                remaining=None,
+                can_emit=True,
+                annul_limit=None,
+                annul_used=annul_used,
+                annul_remaining=None,
+                can_annul=True,
+            )
+        remaining = max(0, free_limit - used)
+        annul_remaining = max(0, free_annul_limit - annul_used)
+        return QuotaStatus(
+            plan="free",
+            periodo=periodo,
+            limit=free_limit,
+            used=used,
+            remaining=remaining,
+            can_emit=used < free_limit,
+            annul_limit=free_annul_limit,
+            annul_used=annul_used,
+            annul_remaining=annul_remaining,
+            can_annul=annul_used < free_annul_limit,
+        )
+
+    def _get_combined_usage(self, dev: str, rut: str, periodo: str, column: str) -> int:
+        dev_used = self._get_scope_usage(f"dev:{dev}", periodo, column) if dev else 0
+        rut_used = self._get_scope_usage(f"rut:{rut}", periodo, column) if rut else 0
+        return max(dev_used, rut_used)
+
+    def _ensure_device_rut_in_tx(
+        self,
+        dev: str,
+        rut: str,
+        periodo: str,
+        max_ruts_per_device: int,
+        now: float,
+    ) -> bool:
+        if not dev or not rut:
+            return True
+        already = self._conn.execute(
+            "SELECT 1 FROM device_ruts WHERE device_id = ? AND rut_emisor = ? AND periodo = ?",
+            (dev, rut, periodo),
+        ).fetchone()
+        if already:
+            return True
+        count_row = self._conn.execute(
+            "SELECT COUNT(*) AS cnt FROM device_ruts WHERE device_id = ? AND periodo = ?",
+            (dev, periodo),
+        ).fetchone()
+        cnt = int(count_row["cnt"]) if count_row else 0
+        if cnt >= max_ruts_per_device:
+            return False
+        self._conn.execute(
+            "INSERT INTO device_ruts (device_id, rut_emisor, periodo, first_seen) VALUES (?, ?, ?, ?)",
+            (dev, rut, periodo, now),
+        )
+        return True
 
     def get_quota_status(
         self,
@@ -372,31 +462,21 @@ class TenantStore:
         plan: str,
         plan_expires_at: Optional[float] = None,
         free_limit: int = 3,
+        free_annul_limit: Optional[int] = None,
         now_ts: Optional[float] = None,
     ) -> QuotaStatus:
         now = now_ts if now_ts is not None else time.time()
         periodo = periodo_actual_chile(now)
         live_plan = self._effective_plan(plan, plan_expires_at, now)
-        dev_key = f"dev:{device_id.strip().lower()}" if device_id else ""
-        rut_key = f"rut:{rut_emisor.strip()}" if rut_emisor.strip() else ""
+        annul_cap = free_limit if free_annul_limit is None else free_annul_limit
+        dev = device_id.strip().lower()
+        rut = rut_emisor.strip()
 
         with self._lock:
-            dev_used = self._get_scope_usage(dev_key, periodo) if dev_key else 0
-            rut_used = self._get_scope_usage(rut_key, periodo) if rut_key else 0
-            used = max(dev_used, rut_used)
+            used = self._get_combined_usage(dev, rut, periodo, "emitidas")
+            annul_used = self._get_combined_usage(dev, rut, periodo, "anuladas")
 
-        if live_plan == "pro":
-            return QuotaStatus(plan="pro", periodo=periodo, limit=None, used=used, remaining=None, can_emit=True)
-
-        remaining = max(0, free_limit - used)
-        return QuotaStatus(
-            plan="free",
-            periodo=periodo,
-            limit=free_limit,
-            used=used,
-            remaining=remaining,
-            can_emit=used < free_limit,
-        )
+        return self._build_quota_status(live_plan, periodo, free_limit, used, annul_cap, annul_used)
 
     def check_or_register_device_rut(
         self,
@@ -415,29 +495,65 @@ class TenantStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                already = self._conn.execute(
-                    "SELECT 1 FROM device_ruts WHERE device_id = ? AND rut_emisor = ? AND periodo = ?",
-                    (dev, rut, periodo),
-                ).fetchone()
-                if already:
-                    self._conn.execute("COMMIT")
-                    return True
-
-                count_row = self._conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM device_ruts WHERE device_id = ? AND periodo = ?",
-                    (dev, periodo),
-                ).fetchone()
-                cnt = int(count_row["cnt"]) if count_row else 0
-                if cnt >= max_ruts_per_device:
-                    self._conn.execute("COMMIT")
-                    return False
-
-                self._conn.execute(
-                    "INSERT INTO device_ruts (device_id, rut_emisor, periodo, first_seen) VALUES (?, ?, ?, ?)",
-                    (dev, rut, periodo, now),
-                )
+                ok = self._ensure_device_rut_in_tx(dev, rut, periodo, max_ruts_per_device, now)
                 self._conn.execute("COMMIT")
-                return True
+                return ok
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def _reserve_monthly_slot(
+        self,
+        column: str,
+        exceeded_reason: str,
+        device_id: str,
+        rut_emisor: str,
+        plan: str,
+        plan_expires_at: Optional[float],
+        free_limit: int,
+        free_annul_limit: int,
+        max_ruts_per_device: int,
+        now_ts: Optional[float] = None,
+    ) -> tuple[bool, QuotaStatus, str]:
+        now = now_ts if now_ts is not None else time.time()
+        periodo = periodo_actual_chile(now)
+        live_plan = self._effective_plan(plan, plan_expires_at, now)
+        dev = device_id.strip().lower()
+        rut = rut_emisor.strip()
+        dev_key = f"dev:{dev}" if dev else ""
+        rut_key = f"rut:{rut}" if rut else ""
+        target_limit = free_limit if column == "emitidas" else free_annul_limit
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._ensure_device_rut_in_tx(dev, rut, periodo, max_ruts_per_device, now):
+                    self._conn.execute("COMMIT")
+                    status = self.get_quota_status(dev, rut, live_plan, plan_expires_at, free_limit, free_annul_limit, now)
+                    return False, status, "device_rut_limit"
+
+                used = self._get_combined_usage(dev, rut, periodo, "emitidas")
+                annul_used = self._get_combined_usage(dev, rut, periodo, "anuladas")
+                current_val = used if column == "emitidas" else annul_used
+
+                if live_plan != "pro" and current_val >= target_limit:
+                    self._conn.execute("COMMIT")
+                    status = self._build_quota_status(live_plan, periodo, free_limit, used, free_annul_limit, annul_used)
+                    return False, status, exceeded_reason
+
+                if dev_key:
+                    self._increment_scope_usage(dev_key, periodo, 1, column=column)
+                if rut_key:
+                    self._increment_scope_usage(rut_key, periodo, 1, column=column)
+
+                if column == "emitidas":
+                    used += 1
+                else:
+                    annul_used += 1
+
+                self._conn.execute("COMMIT")
+                status = self._build_quota_status(live_plan, periodo, free_limit, used, free_annul_limit, annul_used)
+                return True, status, "ok"
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -450,84 +566,68 @@ class TenantStore:
         plan_expires_at: Optional[float],
         free_limit: int,
         max_ruts_per_device: int,
+        free_annul_limit: Optional[int] = None,
         now_ts: Optional[float] = None,
     ) -> tuple[bool, QuotaStatus, str]:
-        now = now_ts if now_ts is not None else time.time()
-        periodo = periodo_actual_chile(now)
-        live_plan = self._effective_plan(plan, plan_expires_at, now)
-        dev = device_id.strip().lower()
-        rut = rut_emisor.strip()
-        dev_key = f"dev:{dev}" if dev else ""
-        rut_key = f"rut:{rut}" if rut else ""
+        annul_cap = free_limit if free_annul_limit is None else free_annul_limit
+        return self._reserve_monthly_slot(
+            column="emitidas",
+            exceeded_reason="quota_exceeded",
+            device_id=device_id,
+            rut_emisor=rut_emisor,
+            plan=plan,
+            plan_expires_at=plan_expires_at,
+            free_limit=free_limit,
+            free_annul_limit=annul_cap,
+            max_ruts_per_device=max_ruts_per_device,
+            now_ts=now_ts,
+        )
 
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if dev and rut:
-                    already = self._conn.execute(
-                        "SELECT 1 FROM device_ruts WHERE device_id = ? AND rut_emisor = ? AND periodo = ?",
-                        (dev, rut, periodo),
-                    ).fetchone()
-                    if not already:
-                        cnt_row = self._conn.execute(
-                            "SELECT COUNT(*) AS cnt FROM device_ruts WHERE device_id = ? AND periodo = ?",
-                            (dev, periodo),
-                        ).fetchone()
-                        cnt = int(cnt_row["cnt"]) if cnt_row else 0
-                        if cnt >= max_ruts_per_device:
-                            self._conn.execute("COMMIT")
-                            status = self.get_quota_status(dev, rut, live_plan, plan_expires_at, free_limit, now)
-                            return False, status, "device_rut_limit"
-                        self._conn.execute(
-                            "INSERT INTO device_ruts (device_id, rut_emisor, periodo, first_seen) VALUES (?, ?, ?, ?)",
-                            (dev, rut, periodo, now),
-                        )
+    def reserve_annulment_slot(
+        self,
+        device_id: str,
+        rut_emisor: str,
+        plan: str,
+        plan_expires_at: Optional[float],
+        free_annul_limit: int,
+        max_ruts_per_device: int,
+        free_limit: Optional[int] = None,
+        now_ts: Optional[float] = None,
+    ) -> tuple[bool, QuotaStatus, str]:
+        emit_cap = free_annul_limit if free_limit is None else free_limit
+        return self._reserve_monthly_slot(
+            column="anuladas",
+            exceeded_reason="annul_quota_exceeded",
+            device_id=device_id,
+            rut_emisor=rut_emisor,
+            plan=plan,
+            plan_expires_at=plan_expires_at,
+            free_limit=emit_cap,
+            free_annul_limit=free_annul_limit,
+            max_ruts_per_device=max_ruts_per_device,
+            now_ts=now_ts,
+        )
 
-                dev_used = self._get_scope_usage(dev_key, periodo) if dev_key else 0
-                rut_used = self._get_scope_usage(rut_key, periodo) if rut_key else 0
-                used = max(dev_used, rut_used)
-
-                if live_plan != "pro" and used >= free_limit:
-                    self._conn.execute("COMMIT")
-                    status = QuotaStatus(
-                        plan="free",
-                        periodo=periodo,
-                        limit=free_limit,
-                        used=used,
-                        remaining=0,
-                        can_emit=False,
-                    )
-                    return False, status, "quota_exceeded"
-
-                if dev_key:
-                    self._increment_scope_usage(dev_key, periodo, 1)
-                if rut_key:
-                    self._increment_scope_usage(rut_key, periodo, 1)
-
-                new_used = used + 1
-                self._conn.execute("COMMIT")
-                if live_plan == "pro":
-                    return True, QuotaStatus("pro", periodo, None, new_used, None, True), "ok"
-                rem = max(0, free_limit - new_used)
-                return True, QuotaStatus("free", periodo, free_limit, new_used, rem, new_used < free_limit), "ok"
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
-
-    def release_emission_slot(self, device_id: str, rut_emisor: str, periodo: str) -> None:
+    def _release_monthly_slot(self, device_id: str, rut_emisor: str, periodo: str, column: str) -> None:
         dev = device_id.strip().lower()
         rut = rut_emisor.strip()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 if dev:
-                    self._decrement_scope_usage(f"dev:{dev}", periodo)
+                    self._decrement_scope_usage(f"dev:{dev}", periodo, column=column)
                 if rut:
-                    self._decrement_scope_usage(f"rut:{rut}", periodo)
+                    self._decrement_scope_usage(f"rut:{rut}", periodo, column=column)
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def release_emission_slot(self, device_id: str, rut_emisor: str, periodo: str) -> None:
+        self._release_monthly_slot(device_id, rut_emisor, periodo, column="emitidas")
+
+    def release_annulment_slot(self, device_id: str, rut_emisor: str, periodo: str) -> None:
+        self._release_monthly_slot(device_id, rut_emisor, periodo, column="anuladas")
 
     def record_emitted_folio(
         self,
