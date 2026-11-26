@@ -199,19 +199,33 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertEqual(exp_data["pacientes"][0]["rutBoleta"], "14.908.112-7")
 
     def test_emision_cuota_y_anulacion_pro_y_webhook_mp(self):
-        mock_emit = AsyncMock(
-            side_effect=[
-                ResultadoEmisionSII(True, "emitida", "OK 1", folio=501, pdf_bytes=SAMPLE_PDF, pdf_es_oficial_sii=True),
-                ResultadoEmisionSII(True, "emitida", "OK 2", folio=502, pdf_bytes=SAMPLE_PDF, pdf_es_oficial_sii=True),
-                ResultadoEmisionSII(True, "emitida", "OK 3", folio=503, pdf_bytes=SAMPLE_PDF, pdf_es_oficial_sii=True),
-                ResultadoEmisionSII(True, "emitida", "OK 4", folio=504, pdf_bytes=SAMPLE_PDF, pdf_es_oficial_sii=True),
-            ]
-        )
+        emit_counter = {"n": 500}
+
+        def _next_emit(**_kwargs):
+            emit_counter["n"] += 1
+            folio = emit_counter["n"]
+            return ResultadoEmisionSII(True, "emitida", f"OK {folio}", folio=folio, pdf_bytes=SAMPLE_PDF, pdf_es_oficial_sii=True)
+
+        mock_emit = AsyncMock(side_effect=_next_emit)
         mock_annul = AsyncMock(
-            return_value=ResultadoAnulacionSII(ok=True, estado="anulada", mensaje="Anulada en SII", folio=501)
+            side_effect=lambda **kw: ResultadoAnulacionSII(
+                ok=True,
+                estado="anulada",
+                mensaje="Anulada en SII",
+                folio=kw.get("folio", 501),
+            )
         )
 
-        with patch.dict(os.environ, {**self.env, "MERCADOPAGO_ACCESS_TOKEN": "mp_test_token"}, clear=False):
+        with patch.dict(
+            os.environ,
+            {
+                **self.env,
+                "MERCADOPAGO_ACCESS_TOKEN": "mp_test_token",
+                "RATE_LIMIT_BHE_PER_MIN": "50",
+                "RATE_LIMIT_RUT_PER_MIN": "50",
+            },
+            clear=False,
+        ):
             with patch("main.ejecutar_emision_sii", mock_emit), patch("main.ejecutar_anulacion_sii", mock_annul):
                 reg = self._register("siiweb@consulta.cl", "Dra. Web SII").json()
                 token = reg["access_token"]
@@ -278,13 +292,54 @@ class TestWebAndAndroidApi(unittest.TestCase):
                 self.assertEqual(pdf_res.status_code, 200)
                 self.assertEqual(pdf_res.content[:4], b"%PDF")
 
-                # Anulación en SII bloqueada sin PRO (402)
-                an_free = self.client.post(
+                # Con las 3 anulaciones gratuitas del mes, la primera anulación gratuita funciona y revierte cupo
+                an_free_ok = self.client.post(
                     f"/api/v1/web/payments/{pay_ids[0]}/anular-bhe",
                     headers=headers,
                     json={"claveTributaria": "clave123", "motivo": "error_digitacion"},
                 )
-                self.assertEqual(an_free.status_code, 402)
+                self.assertEqual(an_free_ok.status_code, 200, an_free_ok.text)
+                self.assertFalse(an_free_ok.json()["payment"]["boletaEmitida"])
+                self.assertEqual(an_free_ok.json()["quota"]["annul_used"], 1)
+                self.assertEqual(an_free_ok.json()["quota"]["used"], 2)
+
+                # Al revertirse la emisión, se puede re-emitir esa boleta y consumir las 2 anulaciones restantes (3/3)
+                for retry_idx in range(2):
+                    re_em = self.client.post(
+                        f"/api/v1/web/payments/{pay_ids[0]}/emitir-bhe",
+                        headers=headers,
+                        json={"claveTributaria": "clave123", "enviarCorreo": False},
+                    )
+                    self.assertEqual(re_em.status_code, 200, re_em.text)
+                    an_again = self.client.post(
+                        f"/api/v1/web/payments/{pay_ids[0]}/anular-bhe",
+                        headers=headers,
+                        json={"claveTributaria": "clave123", "motivo": "error_digitacion"},
+                    )
+                    self.assertEqual(an_again.status_code, 200, an_again.text)
+                    self.assertEqual(an_again.json()["quota"]["annul_used"], 2 + retry_idx)
+
+                # Tras usar las 3 anulaciones gratis, la 4a responde 402 hasta pasar a PRO
+                re_em_final = self.client.post(
+                    f"/api/v1/web/payments/{pay_ids[0]}/emitir-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "enviarCorreo": False},
+                )
+                self.assertEqual(re_em_final.status_code, 200, re_em_final.text)
+                an_free_4th = self.client.post(
+                    f"/api/v1/web/payments/{pay_ids[0]}/anular-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "motivo": "error_digitacion"},
+                )
+                self.assertEqual(an_free_4th.status_code, 402)
+
+                # Agotamos nuevamente el cupo de 3 emisiones gratis para probar el upgrade a PRO
+                em_cap = self.client.post(
+                    f"/api/v1/web/payments/{pay_ids[3]}/emitir-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "enviarCorreo": False},
+                )
+                self.assertEqual(em_cap.status_code, 402)
 
                 # Simular webhook aprobado de Mercado Pago -> sube a PRO en vivo
                 class FakeMPResponse:
@@ -947,6 +1002,108 @@ class TestWebAndAndroidApi(unittest.TestCase):
             b2 = r2.json()
             self.assertFalse(b2["appleProSynced"])
             self.assertEqual(b2["account"]["plan"], "free")
+
+    def test_sync_protege_perfil_web_de_defaults_iphone_y_sincroniza_pdf_bhe(self):
+        import base64
+        import uuid
+
+        with patch.dict(os.environ, self.env, clear=False):
+            token = self._register("webowner@consulta.cl", "Dra. Web Owner").json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+
+            # 1. En Web ya personalizó banco y plantilla
+            put_res = self.client.put(
+                "/api/v1/web/profile",
+                headers=headers,
+                json={
+                    "profesional": {
+                        "nombre": "Dra. Laura Vega",
+                        "nombreBanco": "Banco de Chile / Edwards",
+                        "tipoCuenta": "Cuenta Vista / RUT",
+                        "rutSII": "16.420.315-8",
+                    },
+                    "glosasBoleta": {
+                        "prestacionPersonalizada": "Psicoterapia Integral",
+                        "plantillaPresencial": "Glosa custom presencial",
+                        "plantillaOnline": "Glosa custom online",
+                        "incluirModalidadAutomatica": False,
+                    },
+                    "plantillasMensajes": {
+                        "confirmacion_cita": "Plantilla custom de {paciente}",
+                    },
+                },
+            )
+            self.assertEqual(put_res.status_code, 200, put_res.text)
+
+            # 2. Un iPhone nuevo (isInitialSync=True) envía defaults de PerfilStorage; NO debe pisar Web
+            pac_id = str(uuid.uuid4()).upper()
+            pay_id = str(uuid.uuid4()).upper()
+            pdf_b64 = base64.b64encode(b"%PDF-1.4\n%fake-ios-boleta").decode("ascii")
+            sync_res = self.client.post(
+                "/api/v1/web/sync",
+                headers=headers,
+                json={
+                    "isInitialSync": True,
+                    "profileChanged": True,
+                    "profile": {
+                        "profesional": {
+                            "nombre": "",
+                            "nombreBanco": "Banco Estado",
+                            "tipoCuenta": "Cuenta Corriente",
+                        },
+                        "glosasBoleta": {
+                            "prestacionPersonalizada": "",
+                            "plantillaPresencial": "1x SESIÓN DE {prestacion} (PRESENCIAL) {profesional} RUT {rut} ({fecha})",
+                            "plantillaOnline": "1x SESIÓN DE {prestacion} (ONLINE) {profesional} RUT {rut} ({fecha})",
+                            "incluirModalidadAutomatica": True,
+                        },
+                        "plantillasMensajes": {
+                            "confirmacion_cita": "Hola {paciente},\n\nTe confirmo que tu cita ha sido agendada para el {fecha} a las {hora}.\n\nModalidad: {modalidad}\n{link_virtual}\n\nPor favor avísanos con al menos 24 horas de antelación si requieres reprogramar tu sesión.\n\nSaludos cordiales,\n\n{firma}",
+                        },
+                        "updatedAt": time.time() + 10.0,
+                    },
+                    "patients": [
+                        {
+                            "id": pac_id,
+                            "nombre": "Paciente con Boleta iOS",
+                            "rut": "17.845.210-K",
+                            "valorSesion": 42000,
+                            "modalidad": "Presencial",
+                            "updatedAt": time.time(),
+                        }
+                    ],
+                    "payments": [
+                        {
+                            "id": pay_id,
+                            "pacienteID": pac_id,
+                            "nombrePaciente": "Paciente con Boleta iOS",
+                            "fecha": "2026-11-25T15:00:00Z",
+                            "monto": 42000,
+                            "medio": "Transferencia bancaria",
+                            "boletaEmitida": True,
+                            "folioBoleta": 777,
+                            "urlPdfBoleta": "",
+                            "retencionSII": 6405,
+                            "montoBruto": 42000,
+                            "pdfBase64": pdf_b64,
+                            "updatedAt": time.time(),
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(sync_res.status_code, 200, sync_res.text)
+            body = sync_res.json()
+            self.assertEqual(body["profile"]["profesional"]["nombre"], "Dra. Laura Vega")
+            self.assertEqual(body["profile"]["profesional"]["nombreBanco"], "Banco de Chile / Edwards")
+            self.assertEqual(body["profile"]["profesional"]["tipoCuenta"], "Cuenta Vista / RUT")
+            self.assertFalse(body["profile"]["glosasBoleta"]["incluirModalidadAutomatica"])
+            self.assertEqual(body["profile"]["plantillasMensajes"]["confirmacion_cita"], "Plantilla custom de {paciente}")
+
+            # 3. El PDF subido desde iOS se puede descargar desde Web
+            self.assertTrue(body["payments"][0]["tienePdfGuardado"])
+            pdf_dl = self.client.get(f"/api/v1/web/payments/{pay_id}/pdf", headers=headers)
+            self.assertEqual(pdf_dl.status_code, 200)
+            self.assertTrue(pdf_dl.content.startswith(b"%PDF-1.4"))
 
 
 if __name__ == "__main__":

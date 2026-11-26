@@ -1626,11 +1626,21 @@ class WebStore:
                 overwrite_prof = (not is_initial and client_prof_ts >= srv_prof_ts - 1.0) or (
                     is_initial and client_prof_ts > srv_prof_ts + 0.001
                 )
+                ios_initial_defaults = {
+                    "nombreBanco": {"", "Banco Estado"},
+                    "tipoCuenta": {"", "Cuenta Corriente"},
+                }
                 for key in DEFAULT_PERFIL_PROFESIONAL:
                     if key not in inc_prof or inc_prof[key] is None:
                         continue
                     inc_val = str(inc_prof[key]).strip()
                     cur_val = str(cur_prof.get(key, "")).strip()
+                    default_vals = ios_initial_defaults.get(
+                        key,
+                        {str(DEFAULT_PERFIL_PROFESIONAL.get(key, "")).strip()},
+                    )
+                    if is_initial and inc_val in default_vals and cur_val:
+                        continue
                     if (not cur_val and inc_val) or (overwrite_prof and (not is_initial or inc_val) and inc_val != cur_val):
                         cur_prof[key] = inc_val
                         merged_prof_changed = True
@@ -1640,6 +1650,9 @@ class WebStore:
                         continue
                     inc_v = bool(inc_glosas[key]) if key == "incluirModalidadAutomatica" else str(inc_glosas[key])
                     cur_v = cur_glosas.get(key)
+                    default_v = DEFAULT_GLOSAS_BOLETA[key]
+                    if is_initial and inc_v == default_v:
+                        continue
                     if key == "incluirModalidadAutomatica":
                         if overwrite_prof and inc_v != cur_v:
                             cur_glosas[key] = inc_v
@@ -1656,6 +1669,8 @@ class WebStore:
                         continue
                     inc_txt = str(inc_tpls[key])
                     cur_txt = str(cur_tpls.get(key, ""))
+                    if is_initial and inc_txt == default_val:
+                        continue
                     if (cur_txt == default_val and inc_txt != default_val and inc_txt.strip()) or (
                         overwrite_prof and inc_txt.strip() and inc_txt != cur_txt
                     ):

@@ -346,6 +346,20 @@ def build_web_router(
                 return updated
         return account
 
+    def _serialize_quota_payload(quota: Any) -> dict[str, Any]:
+        return {
+            "plan": quota.plan,
+            "periodo": quota.periodo,
+            "limit": quota.limit,
+            "used": quota.used,
+            "remaining": quota.remaining,
+            "can_emit": quota.can_emit,
+            "annul_limit": quota.annul_limit,
+            "annul_used": quota.annul_used,
+            "annul_remaining": quota.annul_remaining,
+            "can_annul": quota.can_annul,
+        }
+
     def _serialize_session_payload(account: WebAccountRecord, store: Any, web_store: WebStore) -> dict[str, Any]:
         account = _ensure_review_pro(account, web_store)
         profile_bundle = web_store.get_profile(account.user_id)
@@ -362,12 +376,14 @@ def build_web_router(
             ttl_seconds=effective_web_ttl,
         )
         free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
+        free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit)
         quota = store.get_quota_status(
             device_id=account.device_scope_id,
             rut_emisor=rut_fmt,
             plan=account.plan,
             plan_expires_at=account.plan_expires_at,
             free_limit=free_limit,
+            free_annul_limit=free_annul_limit,
         )
         return {
             "access_token": token,
@@ -383,14 +399,7 @@ def build_web_router(
                 "planSource": account.plan_source,
                 "planExpiresAt": account.plan_expires_at,
             },
-            "quota": {
-                "plan": quota.plan,
-                "periodo": quota.periodo,
-                "limit": quota.limit,
-                "used": quota.used,
-                "remaining": quota.remaining,
-                "can_emit": quota.can_emit,
-            },
+            "quota": _serialize_quota_payload(quota),
             "profile": profile_bundle,
         }
 
@@ -929,25 +938,21 @@ def build_web_router(
                 payment_id=payment["id"],
             )
 
+        free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
+        free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit)
         quota = store.get_quota_status(
             device_id=account.device_scope_id,
             rut_emisor=rut_emisor_fmt,
             plan=account.plan,
             plan_expires_at=account.plan_expires_at,
-            free_limit=_env_int("FREE_MONTHLY_BHE_LIMIT", 3),
+            free_limit=free_limit,
+            free_annul_limit=free_annul_limit,
         )
         return {
             "ok": res.ok,
             "result": res.model_dump(),
             "payment": payment,
-            "quota": {
-                "plan": quota.plan,
-                "periodo": quota.periodo,
-                "limit": quota.limit,
-                "used": quota.used,
-                "remaining": quota.remaining,
-                "can_emit": quota.can_emit,
-            },
+            "quota": _serialize_quota_payload(quota),
         }
 
     @router.post("/payments/{payment_id}/anular-bhe")
@@ -984,12 +989,6 @@ def build_web_router(
             )
             return {"ok": True, "soloRegistroLocal": True, "mensaje": "Estado local restablecido.", "payment": updated}
 
-        if principal.plan != "pro":
-            raise HTTPException(
-                status_code=402,
-                detail="La anulación directa de boletas en el SII es exclusiva de Sincronía PRO.",
-            )
-
         folio = payment.get("folioBoleta") or 0
         if folio <= 0:
             raise HTTPException(status_code=422, detail="Este cobro no tiene un folio SII válido para anular.")
@@ -1007,18 +1006,58 @@ def build_web_router(
             response.headers[k] = v
         check_sii_lockout(rut_emisor_fmt)
 
-        async with admit_browser():
-            resultado = await run_annulment(
+        free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
+        free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit)
+        base_max_ruts = _env_int("MAX_RUTS_PER_DEVICE_MONTH", 2)
+        max_ruts = max(base_max_ruts, 5) if principal.plan == "pro" else base_max_ruts
+        reserva_periodo: Optional[str] = None
+        if not principal.is_admin:
+            ok_slot, q_slot, reason_slot = store.reserve_annulment_slot(
+                device_id=principal.device_id,
                 rut_emisor=rut_emisor_fmt,
-                clave_tributaria=req.claveTributaria,
-                folio=folio,
-                motivo=req.motivo,
-                modo_borrador=False,
-                incluir_screenshot=False,
+                plan=principal.plan,
+                plan_expires_at=principal.plan_expires_at,
+                free_annul_limit=free_annul_limit,
+                max_ruts_per_device=max_ruts,
+                free_limit=free_limit,
             )
-        record_sii_result(rut_emisor_fmt, resultado.estado)
-        if not (resultado.ok or resultado.estado == "ya_anulada"):
-            raise HTTPException(status_code=400, detail=resultado.mensaje)
+            if not ok_slot:
+                if reason_slot == "device_rut_limit":
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Este dispositivo superó el máximo de RUT emisores distintos permitidos en el mes.",
+                    )
+                raise HTTPException(
+                    status_code=402,
+                    detail=(
+                        f"Has alcanzado tu cupo mensual gratuito de {q_slot.annul_limit} anulaciones SII "
+                        f"({q_slot.annul_used}/{q_slot.annul_limit} usadas en {q_slot.periodo}). "
+                        "Activa Sincronía PRO para emitir y anular boletas sin topes."
+                    ),
+                )
+            reserva_periodo = q_slot.periodo
+
+        anulacion_aceptada_sii = False
+        try:
+            async with admit_browser():
+                resultado = await run_annulment(
+                    rut_emisor=rut_emisor_fmt,
+                    clave_tributaria=req.claveTributaria,
+                    folio=folio,
+                    motivo=req.motivo,
+                    modo_borrador=False,
+                    incluir_screenshot=False,
+                )
+            record_sii_result(rut_emisor_fmt, resultado.estado)
+            anulacion_aceptada_sii = bool(resultado.ok or resultado.estado == "ya_anulada")
+            if reserva_periodo is not None and not anulacion_aceptada_sii:
+                store.release_annulment_slot(principal.device_id, rut_emisor_fmt, reserva_periodo)
+            if not anulacion_aceptada_sii:
+                raise HTTPException(status_code=400, detail=resultado.mensaje)
+        except Exception:
+            if reserva_periodo is not None and not anulacion_aceptada_sii:
+                store.release_annulment_slot(principal.device_id, rut_emisor_fmt, reserva_periodo)
+            raise
 
         if resultado.ok and resultado.estado == "anulada":
             store.revert_usage_on_annulment(rut_emisor=rut_emisor_fmt, folio=folio)
@@ -1036,12 +1075,21 @@ def build_web_router(
             },
             payment_id=payment["id"],
         )
+        quota_after = store.get_quota_status(
+            device_id=account.device_scope_id,
+            rut_emisor=rut_emisor_fmt,
+            plan=account.plan,
+            plan_expires_at=account.plan_expires_at,
+            free_limit=free_limit,
+            free_annul_limit=free_annul_limit,
+        )
         return {
             "ok": True,
             "soloRegistroLocal": False,
             "estado": resultado.estado,
             "mensaje": resultado.mensaje,
             "payment": updated,
+            "quota": _serialize_quota_payload(quota_after),
         }
 
     # --- Portabilidad JSON (1:1 con iOS) ---

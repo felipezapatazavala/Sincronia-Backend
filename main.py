@@ -217,6 +217,10 @@ class QuotaStatusResponse(BaseModel):
     used: int
     remaining: Optional[int] = None
     can_emit: bool
+    annul_limit: Optional[int] = None
+    annul_used: int = 0
+    annul_remaining: Optional[int] = None
+    can_annul: bool = True
 
 
 class AuthSessionResponse(BaseModel):
@@ -453,6 +457,10 @@ def _quota_to_schema(q: QuotaStatus) -> QuotaStatusResponse:
         used=q.used,
         remaining=q.remaining,
         can_emit=q.can_emit,
+        annul_limit=q.annul_limit,
+        annul_used=q.annul_used,
+        annul_remaining=q.annul_remaining,
+        can_annul=q.can_annul,
     )
 
 
@@ -543,17 +551,24 @@ async def _admitir_navegador():
         _ACTIVE_AND_QUEUED_BROWSERS = max(0, _ACTIVE_AND_QUEUED_BROWSERS - 1)
 
 
-def _verificar_y_reservar_cupo(
+def _free_monthly_limits() -> tuple[int, int]:
+    free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
+    free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit)
+    return free_limit, free_annul_limit
+
+
+def _reservar_operacion_mensual(
     store: TenantStore,
     principal: AuthenticatedPrincipal,
     rut_emisor_fmt: str,
     modo_borrador: bool,
+    es_anulacion: bool,
 ) -> Optional[tuple[str, str]]:
-    """Valida RUTs por dispositivo y reserva 1 cupo mensual si es emisión real gratuita."""
+    """Valida RUTs por dispositivo y reserva 1 cupo mensual gratuito (emisión o anulación)."""
     if principal.is_admin:
         return None
 
-    free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
+    free_limit, free_annul_limit = _free_monthly_limits()
     base_max_ruts = _env_int("MAX_RUTS_PER_DEVICE_MONTH", 2)
     max_ruts = max(base_max_ruts, 5) if principal.plan == "pro" else base_max_ruts
 
@@ -570,19 +585,41 @@ def _verificar_y_reservar_cupo(
             )
         return None
 
-    ok, quota, reason = store.reserve_emission_slot(
-        device_id=principal.device_id,
-        rut_emisor=rut_emisor_fmt,
-        plan=principal.plan,
-        plan_expires_at=principal.plan_expires_at,
-        free_limit=free_limit,
-        max_ruts_per_device=max_ruts,
-    )
+    if es_anulacion:
+        ok, quota, reason = store.reserve_annulment_slot(
+            device_id=principal.device_id,
+            rut_emisor=rut_emisor_fmt,
+            plan=principal.plan,
+            plan_expires_at=principal.plan_expires_at,
+            free_annul_limit=free_annul_limit,
+            max_ruts_per_device=max_ruts,
+            free_limit=free_limit,
+        )
+    else:
+        ok, quota, reason = store.reserve_emission_slot(
+            device_id=principal.device_id,
+            rut_emisor=rut_emisor_fmt,
+            plan=principal.plan,
+            plan_expires_at=principal.plan_expires_at,
+            free_limit=free_limit,
+            max_ruts_per_device=max_ruts,
+            free_annul_limit=free_annul_limit,
+        )
+
     if not ok:
         if reason == "device_rut_limit":
             raise HTTPException(
                 status_code=403,
                 detail="Este dispositivo superó el máximo de RUT emisores distintos permitidos en el mes.",
+            )
+        if es_anulacion:
+            raise HTTPException(
+                status_code=402,
+                detail=(
+                    f"Has alcanzado tu cupo mensual gratuito de {quota.annul_limit} anulaciones SII "
+                    f"({quota.annul_used}/{quota.annul_limit} usadas en {quota.periodo}). "
+                    "Activa Sincronía PRO para emitir y anular boletas sin topes."
+                ),
             )
         raise HTTPException(
             status_code=402,
@@ -593,6 +630,24 @@ def _verificar_y_reservar_cupo(
             ),
         )
     return quota.periodo, rut_emisor_fmt
+
+
+def _verificar_y_reservar_cupo(
+    store: TenantStore,
+    principal: AuthenticatedPrincipal,
+    rut_emisor_fmt: str,
+    modo_borrador: bool,
+) -> Optional[tuple[str, str]]:
+    return _reservar_operacion_mensual(store, principal, rut_emisor_fmt, modo_borrador, es_anulacion=False)
+
+
+def _verificar_y_reservar_anulacion(
+    store: TenantStore,
+    principal: AuthenticatedPrincipal,
+    rut_emisor_fmt: str,
+    modo_borrador: bool,
+) -> Optional[tuple[str, str]]:
+    return _reservar_operacion_mensual(store, principal, rut_emisor_fmt, modo_borrador, es_anulacion=True)
 
 
 async def _procesar_emision(
@@ -1032,13 +1087,14 @@ async def crear_o_renovar_sesion(
         storekit_checked=True,
     )
 
-    free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
+    free_limit, free_annul_limit = _free_monthly_limits()
     quota = store.get_quota_status(
         device_id=user.device_id,
         rut_emisor=user.rut_emisor,
         plan=user.plan,
         plan_expires_at=user.plan_expires_at,
         free_limit=free_limit,
+        free_annul_limit=free_annul_limit,
     )
     token, expires_at = crear_jwt_sesion(
         user_id=user.user_id,
@@ -1084,13 +1140,14 @@ async def estado_cuenta(
         response.headers[k] = v
 
     rut_check = _validar_rut_emisor_str(rut_emisor) if rut_emisor.strip() else principal.rut_emisor
-    free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
+    free_limit, free_annul_limit = _free_monthly_limits()
     quota = store.get_quota_status(
         device_id=principal.device_id,
         rut_emisor=rut_check,
         plan="pro" if principal.is_admin else principal.plan,
         plan_expires_at=principal.plan_expires_at,
         free_limit=free_limit,
+        free_annul_limit=free_annul_limit,
     )
     return AccountStatusResponse(
         user_id=principal.user_id,
@@ -1295,30 +1352,33 @@ async def anular_bhe(
     for k, v in headers_rate_limit(rate_res).items():
         response.headers[k] = v
 
-    if not principal.is_admin:
-        max_ruts = max(_env_int("MAX_RUTS_PER_DEVICE_MONTH", 2), 5) if principal.plan == "pro" else _env_int("MAX_RUTS_PER_DEVICE_MONTH", 2)
-        if not store.check_or_register_device_rut(principal.device_id, rut_emisor_fmt, max_ruts_per_device=max_ruts):
-            raise HTTPException(
-                status_code=403,
-                detail="Este dispositivo superó el máximo de RUT emisores distintos permitidos en el mes.",
-            )
-
     _verificar_bloqueo_sii(rut_emisor_fmt)
+    reserva = _verificar_y_reservar_anulacion(store, principal, rut_emisor_fmt, req.modo_borrador)
 
     incluir_shot = req.incluir_screenshot if req.incluir_screenshot is not None else req.modo_borrador
-    async with _admitir_navegador():
-        resultado = await ejecutar_anulacion_sii(
-            rut_emisor=rut_emisor_fmt,
-            clave_tributaria=req.clave_tributaria,
-            folio=req.folio,
-            motivo=req.motivo,
-            modo_borrador=req.modo_borrador,
-            incluir_screenshot=incluir_shot,
-        )
+    anulacion_aceptada_sii = False
+    try:
+        async with _admitir_navegador():
+            resultado = await ejecutar_anulacion_sii(
+                rut_emisor=rut_emisor_fmt,
+                clave_tributaria=req.clave_tributaria,
+                folio=req.folio,
+                motivo=req.motivo,
+                modo_borrador=req.modo_borrador,
+                incluir_screenshot=incluir_shot,
+            )
 
-    _registrar_resultado_auth_sii(rut_emisor_fmt, resultado.estado)
-    if resultado.ok and resultado.estado == "anulada" and not req.modo_borrador:
-        store.revert_usage_on_annulment(rut_emisor=rut_emisor_fmt, folio=req.folio)
+        _registrar_resultado_auth_sii(rut_emisor_fmt, resultado.estado)
+        anulacion_aceptada_sii = bool(resultado.ok)
+        if reserva is not None and not anulacion_aceptada_sii:
+            store.release_annulment_slot(principal.device_id, reserva[1], reserva[0])
+
+        if resultado.ok and resultado.estado == "anulada" and not req.modo_borrador:
+            store.revert_usage_on_annulment(rut_emisor=rut_emisor_fmt, folio=req.folio)
+    except Exception:
+        if reserva is not None and not anulacion_aceptada_sii:
+            store.release_annulment_slot(principal.device_id, reserva[1], reserva[0])
+        raise
 
     return BHEAnularResponse(
         ok=resultado.ok,
