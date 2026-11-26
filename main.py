@@ -4,14 +4,16 @@ import hmac
 import json
 import mimetypes
 import os
+import threading
 import time
 import uuid
+from collections import Counter, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -94,11 +96,93 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
         return default
 
 
+class _RuntimeTrafficStats:
+    """Contadores en memoria de tráfico HTTP y actividad API reciente (sin IPs ni payloads)."""
+
+    def __init__(self, max_events: int = 40) -> None:
+        self._lock = threading.Lock()
+        self._max_events = max_events
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.started_at = time.time()
+            self.total_requests = 0
+            self.errors_4xx = 0
+            self.errors_5xx = 0
+            self.categories: Counter[str] = Counter()
+            self.recent_events: deque[dict] = deque(maxlen=self._max_events)
+
+    @staticmethod
+    def _classify_path(path: str) -> str:
+        if path.startswith("/api/v1/web/sync"):
+            return "web_sync"
+        if path.startswith("/api/v1/web/auth"):
+            return "web_auth"
+        if path.startswith("/api/v1/web/bhe"):
+            return "web_bhe"
+        if path.startswith("/api/v1/web/billing"):
+            return "web_billing"
+        if path.startswith("/api/v1/web/"):
+            return "web_crud"
+        if path.startswith(("/api/v1/auth/", "/api/v1/bhe", "/api/v1/apple/")):
+            return "bhe_ios"
+        if path == "/app" or path.startswith("/app/"):
+            return "app_web"
+        if path in ("/", "/soporte", "/privacidad", "/terminos", "/eliminar-cuenta"):
+            return "landing"
+        return "otros"
+
+    def record(self, method: str, path: str, status_code: int, duration_ms: float) -> None:
+        category = self._classify_path(path)
+        is_tracked_api = path.startswith(("/api/v1/web/", "/api/v1/auth/", "/api/v1/bhe", "/api/v1/apple/"))
+        with self._lock:
+            self.total_requests += 1
+            self.categories[category] += 1
+            if 400 <= status_code < 500:
+                self.errors_4xx += 1
+            elif status_code >= 500:
+                self.errors_5xx += 1
+            if is_tracked_api and status_code != 404:
+                self.recent_events.appendleft(
+                    {
+                        "ts": time.time(),
+                        "method": method,
+                        "path": path,
+                        "status_code": int(status_code),
+                        "duration_ms": round(duration_ms, 1),
+                    }
+                )
+
+    def snapshot(self) -> dict:
+        now = time.time()
+        with self._lock:
+            return {
+                "started_at": self.started_at,
+                "uptime_seconds": max(0, int(now - self.started_at)),
+                "total_requests": self.total_requests,
+                "errors_4xx": self.errors_4xx,
+                "errors_5xx": self.errors_5xx,
+                "por_categoria": {
+                    "web_sync": self.categories["web_sync"],
+                    "web_auth": self.categories["web_auth"],
+                    "web_crud": self.categories["web_crud"],
+                    "web_bhe": self.categories["web_bhe"],
+                    "web_billing": self.categories["web_billing"],
+                    "bhe_ios": self.categories["bhe_ios"],
+                    "app_web": self.categories["app_web"],
+                    "landing": self.categories["landing"],
+                },
+                "eventos_api_recientes": list(self.recent_events),
+            }
+
+
 # --- Estado global (single-worker asyncio) ---
 _STORE: Optional[TenantStore] = None
 _WEB_STORE: Optional[WebStore] = None
 _RATE_LIMITER = SlidingWindowRateLimiter()
 _SII_LOCKOUT = SIIAuthLockoutTracker()
+_TRAFFIC_STATS = _RuntimeTrafficStats()
 _INFLIGHT_IDEMPOTENCY: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Future]] = {}
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
 _QUEUE_LOCK: Optional[tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = None
@@ -128,6 +212,7 @@ def reset_runtime_state(db_path: Optional[str] = None, web_db_target: Optional[s
     global _STORE, _WEB_STORE, _ACTIVE_AND_QUEUED_BROWSERS
     _RATE_LIMITER.reset()
     _SII_LOCKOUT.reset()
+    _TRAFFIC_STATS.reset()
     _INFLIGHT_IDEMPOTENCY.clear()
     _IDEMPOTENCY_CACHE.clear()
     _JOBS.clear()
@@ -150,14 +235,17 @@ def reset_runtime_state(db_path: Optional[str] = None, web_db_target: Optional[s
 
 @app.middleware("http")
 async def _security_headers_middleware(request: Request, call_next):
+    t0 = time.perf_counter()
     raw_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0]
     host = raw_host.split(":")[0].strip().lower()
     if request.method in ("GET", "HEAD") and host == "www.appsincronia.cl" and request.url.path != "/health":
         target = f"https://appsincronia.cl{request.url.path}"
         if request.url.query:
             target = f"{target}?{request.url.query}"
+        _TRAFFIC_STATS.record(request.method, request.url.path, 301, (time.perf_counter() - t0) * 1000.0)
         return RedirectResponse(url=target, status_code=301)
     response = await call_next(request)
+    _TRAFFIC_STATS.record(request.method, request.url.path, response.status_code, (time.perf_counter() - t0) * 1000.0)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -973,6 +1061,70 @@ async def health():
         "resend_configured": bool(os.getenv("RESEND_API_KEY", "").strip()),
         "soporte_configured": bool(os.getenv("SOPORTE_EMAIL", "").strip() or os.getenv("RESEND_REPLY_TO", "").strip()),
         "tasa_retencion_vigente": _tasa_retencion_actual(),
+    }
+
+
+@app.api_route("/admin/monitor", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/admin/monitor/", methods=["GET", "HEAD"], include_in_schema=False)
+async def admin_monitor_page():
+    resp = _serve_web_file("monitor.html", "text/html; charset=utf-8", cache_seconds=0)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return resp
+
+
+@app.get("/api/v1/admin/metrics")
+async def obtener_metricas_en_vivo(
+    request: Request,
+    response: Response,
+    limit: int = Query(default=30, ge=1, le=100),
+    x_admin_key: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    """Retorna métricas en tiempo real de Cuenta Sincronía (Postgres), BHE, tráfico y configuración."""
+    autenticar_admin(x_admin_key=x_admin_key, x_api_key=x_api_key, authorization=authorization)
+    client_ip = extraer_ip_cliente(request)
+    rate_res = exigir_rate_limit(
+        _RATE_LIMITER,
+        bucket=f"admin_metrics:{client_ip}",
+        limit=_env_int("RATE_LIMIT_ADMIN_PER_MIN", 60),
+        window_seconds=60,
+    )
+    for k, v in headers_rate_limit(rate_res).items():
+        response.headers[k] = v
+
+    now = time.time()
+    web_store = get_web_store()
+    seed_raw = os.getenv("PROMO_CODES_SEED", "").strip()
+    if seed_raw:
+        web_store.sync_seed_promo_codes(seed_raw)
+
+    web_metrics = web_store.get_admin_metrics(now_ts=now, recent_limit=limit)
+    tenant_metrics = get_store().get_live_metrics(now_ts=now, recent_limit=limit)
+    return {
+        "generated_at": now,
+        "timezone": "America/Santiago",
+        "periodo_actual": periodo_actual_chile(now),
+        "service": "sincronia-web-backend",
+        "database_engine": "postgresql" if web_store.is_postgres else "sqlite",
+        "configuracion": {
+            "google_oauth_configured": bool(os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()),
+            "mercadopago_configured": bool(os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()),
+            "google_play_configured": bool(os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip()),
+            "gmail_configured": bool(os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()),
+            "resend_configured": bool(os.getenv("RESEND_API_KEY", "").strip()),
+            "soporte_configured": bool(
+                os.getenv("SOPORTE_EMAIL", "").strip() or os.getenv("RESEND_REPLY_TO", "").strip()
+            ),
+            "handshake_configured": bool(os.getenv("APP_HANDSHAKE_SECRET", "").strip()),
+            "review_demo_configured": bool(os.getenv("REVIEW_PRO_EMAILS", "").strip()),
+            "free_bhe_limit": _env_int("FREE_MONTHLY_BHE_LIMIT", 3, minimum=1),
+            "tasa_retencion_vigente": _tasa_retencion_actual(),
+        },
+        "trafico_en_memoria": _TRAFFIC_STATS.snapshot(),
+        **web_metrics,
+        **tenant_metrics,
     }
 
 

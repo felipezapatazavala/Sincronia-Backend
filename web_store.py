@@ -14,7 +14,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from tenant_store import resolver_database_path
+from tenant_store import inicio_dia_chile, mascarar_rut, resolver_database_path
+
+
+def mascarar_email(email: str) -> str:
+    """Enmascara un correo conservando prefijo corto y dominio para diagnóstico administrativo."""
+    clean = (email or "").strip().lower()
+    if not clean:
+        return ""
+    if "@" not in clean:
+        return "***"
+    local, domain = clean.split("@", 1)
+    prefix_len = 1 if len(local) <= 2 else 3
+    return f"{local[:prefix_len]}***@{domain}"
 
 DEFAULT_GLOSAS_BOLETA = {
     "prestacionPersonalizada": "",
@@ -1972,3 +1984,234 @@ class WebStore:
                 "days": days,
                 "expiresAt": granted_until,
             }
+
+    def get_admin_metrics(self, now_ts: Optional[float] = None, recent_limit: int = 30) -> dict[str, Any]:
+        """Retorna métricas agregadas y enmascaradas de Cuenta Sincronía y datos sincronizados."""
+        now = now_ts if now_ts is not None else time.time()
+        limit = max(1, min(int(recent_limit), 100))
+        start_today = inicio_dia_chile(now)
+        last_24h = now - 86400
+        last_7d = now - (7 * 86400)
+
+        with self._tx() as conn:
+            acc_rows = self._fetchall(
+                conn,
+                """
+                SELECT user_id, email, password_hash, google_sub,
+                       plan, plan_product_id, plan_source, plan_expires_at,
+                       mp_preapproval_id, play_purchase_token, apple_original_tx_id,
+                       created_at, updated_at
+                FROM web_accounts
+                ORDER BY updated_at DESC
+                """,
+            )
+            profile_rows = self._fetchall(
+                conn,
+                "SELECT user_id, rut_sii FROM web_profiles",
+            )
+            patient_rows = self._fetchall(
+                conn,
+                """
+                SELECT user_id,
+                       COUNT(*) AS cnt,
+                       SUM(CASE WHEN es_activo = 1 THEN 1 ELSE 0 END) AS active_cnt
+                FROM web_patients
+                GROUP BY user_id
+                """,
+            )
+            appt_rows = self._fetchall(
+                conn,
+                "SELECT user_id, COUNT(*) AS cnt FROM web_appointments GROUP BY user_id",
+            )
+            blocks_row = self._fetchone(conn, "SELECT COUNT(*) AS cnt FROM web_agenda_blocks")
+            pay_rows = self._fetchall(
+                conn,
+                """
+                SELECT user_id,
+                       COUNT(*) AS cnt,
+                       SUM(CASE WHEN boleta_emitida = 1 OR folio_boleta IS NOT NULL THEN 1 ELSE 0 END) AS bhe_cnt,
+                       SUM(CASE WHEN COALESCE(pdf_base64, '') <> '' THEN 1 ELSE 0 END) AS pdf_cnt
+                FROM web_payments
+                GROUP BY user_id
+                """,
+            )
+            otp_row = self._fetchone(
+                conn,
+                "SELECT COUNT(*) AS cnt FROM web_auth_codes WHERE expires_at > ?",
+                (now,),
+            )
+            promo_rows = self._fetchall(
+                conn,
+                "SELECT active, uses_count, expires_at FROM web_promo_codes",
+            )
+
+        rut_por_user = {r["user_id"]: (r.get("rut_sii") or "").strip() for r in profile_rows}
+        con_rut_sii = sum(1 for r in rut_por_user.values() if r)
+
+        pac_por_user: dict[str, int] = {}
+        pac_total = 0
+        pac_activos = 0
+        for r in patient_rows:
+            cnt = int(r["cnt"] or 0)
+            pac_por_user[r["user_id"]] = cnt
+            pac_total += cnt
+            pac_activos += int(r["active_cnt"] or 0)
+
+        citas_por_user = {r["user_id"]: int(r["cnt"] or 0) for r in appt_rows}
+        citas_total = sum(citas_por_user.values())
+        bloqueos_total = int((blocks_row or {}).get("cnt") or 0)
+
+        pagos_por_user: dict[str, int] = {}
+        bhe_por_user: dict[str, int] = {}
+        pdf_por_user: dict[str, int] = {}
+        pagos_total = 0
+        boletas_con_folio = 0
+        boletas_con_pdf = 0
+        for r in pay_rows:
+            uid = r["user_id"]
+            cnt = int(r["cnt"] or 0)
+            bhe_cnt = int(r["bhe_cnt"] or 0)
+            pdf_cnt = int(r["pdf_cnt"] or 0)
+            pagos_por_user[uid] = cnt
+            bhe_por_user[uid] = bhe_cnt
+            pdf_por_user[uid] = pdf_cnt
+            pagos_total += cnt
+            boletas_con_folio += bhe_cnt
+            boletas_con_pdf += pdf_cnt
+
+        users_con_datos = set(pac_por_user) | set(citas_por_user) | set(pagos_por_user)
+
+        nuevas_hoy = nuevas_24h = nuevas_7d = 0
+        activas_hoy = activas_24h = activas_7d = 0
+        metodo_google = metodo_password = metodo_solo_otp = 0
+        pro_activas = pro_expiradas = free_count = 0
+        pro_por_origen: dict[str, int] = {
+            "apple_iap": 0,
+            "mercadopago": 0,
+            "google_play": 0,
+            "promo": 0,
+            "review_demo": 0,
+        }
+        cuentas_recientes = []
+
+        for idx, row in enumerate(acc_rows):
+            uid = row["user_id"]
+            created_at = float(row.get("created_at") or 0)
+            updated_at = float(row.get("updated_at") or 0)
+            if created_at >= start_today:
+                nuevas_hoy += 1
+            if created_at >= last_24h:
+                nuevas_24h += 1
+            if created_at >= last_7d:
+                nuevas_7d += 1
+            if updated_at >= start_today:
+                activas_hoy += 1
+            if updated_at >= last_24h:
+                activas_24h += 1
+            if updated_at >= last_7d:
+                activas_7d += 1
+
+            has_google = bool((row.get("google_sub") or "").strip())
+            has_password = bool((row.get("password_hash") or "").strip())
+            if has_google:
+                metodo_google += 1
+            if has_password:
+                metodo_password += 1
+            if not has_google and not has_password:
+                metodo_solo_otp += 1
+
+            raw_plan = (row.get("plan") or "free").strip().lower()
+            expires_raw = row.get("plan_expires_at")
+            expires_at = float(expires_raw) if expires_raw is not None else None
+            is_pro = raw_plan == "pro" and (expires_at is None or expires_at > now)
+            plan_source = (row.get("plan_source") or "free").strip() or "free"
+
+            if is_pro:
+                pro_activas += 1
+                pro_por_origen[plan_source] = pro_por_origen.get(plan_source, 0) + 1
+                eff_plan = "pro"
+            else:
+                if raw_plan == "pro":
+                    pro_expiradas += 1
+                free_count += 1
+                eff_plan = "free"
+
+            if idx < limit:
+                metodos = []
+                if has_google:
+                    metodos.append("Google")
+                if has_password:
+                    metodos.append("Clave")
+                if not metodos:
+                    metodos.append("OTP")
+                rut_val = rut_por_user.get(uid, "")
+                cuentas_recientes.append(
+                    {
+                        "user_id": uid,
+                        "email_mascarado": mascarar_email(row.get("email") or ""),
+                        "metodos_acceso": metodos,
+                        "plan": eff_plan,
+                        "plan_source": plan_source if is_pro else "free",
+                        "plan_product_id": (row.get("plan_product_id") or "") if is_pro else "",
+                        "plan_expires_at": expires_at if is_pro else None,
+                        "rut_configurado": bool(rut_val),
+                        "rut_mascarado": mascarar_rut(rut_val),
+                        "pacientes_count": pac_por_user.get(uid, 0),
+                        "citas_count": citas_por_user.get(uid, 0),
+                        "pagos_count": pagos_por_user.get(uid, 0),
+                        "boletas_count": bhe_por_user.get(uid, 0),
+                        "pdfs_count": pdf_por_user.get(uid, 0),
+                        "created_at": created_at,
+                        "updated_at": updated_at,
+                    }
+                )
+
+        promos_activos = sum(
+            1
+            for p in promo_rows
+            if int(p.get("active") or 0) == 1
+            and (p.get("expires_at") is None or float(p["expires_at"]) > now)
+        )
+        canjes_totales = sum(int(p.get("uses_count") or 0) for p in promo_rows)
+
+        return {
+            "cuentas_web": {
+                "total": len(acc_rows),
+                "nuevas_hoy": nuevas_hoy,
+                "nuevas_24h": nuevas_24h,
+                "nuevas_7d": nuevas_7d,
+                "activas_hoy": activas_hoy,
+                "activas_24h": activas_24h,
+                "activas_7d": activas_7d,
+                "con_rut_sii": con_rut_sii,
+                "con_datos_sincronizados": len(users_con_datos),
+                "metodos_acceso": {
+                    "google": metodo_google,
+                    "password": metodo_password,
+                    "solo_otp": metodo_solo_otp,
+                },
+                "planes": {
+                    "pro_activas": pro_activas,
+                    "pro_expiradas": pro_expiradas,
+                    "free": free_count,
+                    "pro_por_origen": pro_por_origen,
+                },
+            },
+            "datos_sincronizados": {
+                "perfiles": len(profile_rows),
+                "pacientes": pac_total,
+                "pacientes_activos": pac_activos,
+                "citas": citas_total,
+                "bloqueos": bloqueos_total,
+                "pagos": pagos_total,
+                "boletas_con_folio": boletas_con_folio,
+                "boletas_con_pdf": boletas_con_pdf,
+            },
+            "otp_pendientes": int((otp_row or {}).get("cnt") or 0),
+            "promos_resumen": {
+                "total": len(promo_rows),
+                "activos": promos_activos,
+                "canjes_totales": canjes_totales,
+            },
+            "cuentas_recientes": cuentas_recientes,
+        }

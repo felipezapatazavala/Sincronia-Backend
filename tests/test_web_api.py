@@ -1,5 +1,7 @@
+import base64
 import hashlib
 import hmac
+import json
 import os
 import time
 import unittest
@@ -1104,6 +1106,128 @@ class TestWebAndAndroidApi(unittest.TestCase):
             pdf_dl = self.client.get(f"/api/v1/web/payments/{pay_id}/pdf", headers=headers)
             self.assertEqual(pdf_dl.status_code, 200)
             self.assertTrue(pdf_dl.content.startswith(b"%PDF-1.4"))
+
+    def test_admin_monitor_y_metricas_en_vivo(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            # 1. Página /admin/monitor pública (HTML sin secretos) y headers anti-indexación
+            r_mon = self.client.get("/admin/monitor")
+            self.assertEqual(r_mon.status_code, 200)
+            self.assertIn("Sincronía Web &amp; iOS · Monitor en Vivo", r_mon.text)
+            self.assertIn("ADMIN_API_KEY", r_mon.text)
+            self.assertNotIn(self.env["ADMIN_API_KEY"], r_mon.text)
+            self.assertEqual(r_mon.headers.get("x-robots-tag"), "noindex, nofollow")
+            self.assertEqual(r_mon.headers.get("cache-control"), "no-store")
+
+            # 2. Endpoint /api/v1/admin/metrics exige ADMIN_API_KEY y rechaza JWT normal
+            r_unauth = self.client.get("/api/v1/admin/metrics")
+            self.assertEqual(r_unauth.status_code, 401)
+
+            reg = self._register("monitortest@consulta.cl", "Dra. Camila Rojas").json()
+            tok = reg["access_token"]
+            r_user = self.client.get("/api/v1/admin/metrics", headers={"Authorization": f"Bearer {tok}"})
+            self.assertEqual(r_user.status_code, 401)
+
+            # 3. Sincroniza datos + promo + BHE simulada para verificar conteos en vivo
+            pdf_b64 = base64.b64encode(SAMPLE_PDF).decode("ascii")
+            sync_resp = self.client.post(
+                "/api/v1/web/sync",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={
+                    "isInitial": True,
+                    "profile": {
+                        "profesional": {"nombre": "Dra. Camila Rojas", "rutSII": "16.890.421-5"},
+                        "updatedAt": time.time(),
+                    },
+                    "patients": [
+                        {
+                            "id": "pat-mon-1",
+                            "nombre": "Paciente Privado Secreto",
+                            "rut": "17.845.210-K",
+                            "valorSesion": 40000,
+                            "updatedAt": time.time(),
+                        }
+                    ],
+                    "appointments": [
+                        {
+                            "id": "app-mon-1",
+                            "pacienteID": "pat-mon-1",
+                            "nombrePaciente": "Paciente Privado Secreto",
+                            "fecha": "2026-11-26T16:00:00Z",
+                            "duracion": 50,
+                            "estado": "Agendada",
+                            "updatedAt": time.time(),
+                        }
+                    ],
+                    "blocks": [
+                        {
+                            "id": "blk-mon-1",
+                            "fechaInicio": "2026-11-27T13:00:00Z",
+                            "duracionMinutos": 60,
+                            "motivo": "Almuerzo",
+                            "updatedAt": time.time(),
+                        }
+                    ],
+                    "payments": [
+                        {
+                            "id": "pay-mon-1",
+                            "pacienteID": "pat-mon-1",
+                            "nombrePaciente": "Paciente Privado Secreto",
+                            "fecha": "2026-11-26T17:00:00Z",
+                            "monto": 40000,
+                            "boletaEmitida": True,
+                            "folioBoleta": 901,
+                            "pdfBase64": pdf_b64,
+                            "updatedAt": time.time(),
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(sync_resp.status_code, 200, sync_resp.text)
+
+            promo_res = self.client.post(
+                "/api/v1/web/admin/promos",
+                headers={"X-Admin-Key": self.env["ADMIN_API_KEY"]},
+                json={"code": "LANZAMIENTO30", "days": 30, "maxUses": 10, "active": True},
+            )
+            self.assertEqual(promo_res.status_code, 200)
+            redeem_res = self.client.post(
+                "/api/v1/web/billing/promo/redeem",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={"code": "LANZAMIENTO30"},
+            )
+            self.assertEqual(redeem_res.status_code, 200)
+
+            r_metrics = self.client.get(
+                "/api/v1/admin/metrics?limit=10",
+                headers={"X-Admin-Key": self.env["ADMIN_API_KEY"]},
+            )
+            self.assertEqual(r_metrics.status_code, 200, r_metrics.text)
+            m = r_metrics.json()
+            self.assertEqual(m["service"], "sincronia-web-backend")
+            self.assertEqual(m["cuentas_web"]["total"], 1)
+            self.assertEqual(m["cuentas_web"]["nuevas_hoy"], 1)
+            self.assertEqual(m["cuentas_web"]["con_rut_sii"], 1)
+            self.assertEqual(m["cuentas_web"]["con_datos_sincronizados"], 1)
+            self.assertEqual(m["cuentas_web"]["planes"]["pro_activas"], 1)
+            self.assertEqual(m["cuentas_web"]["planes"]["pro_por_origen"]["promo"], 1)
+            self.assertEqual(m["datos_sincronizados"]["pacientes"], 1)
+            self.assertEqual(m["datos_sincronizados"]["citas"], 1)
+            self.assertEqual(m["datos_sincronizados"]["bloqueos"], 1)
+            self.assertEqual(m["datos_sincronizados"]["pagos"], 1)
+            self.assertEqual(m["datos_sincronizados"]["boletas_con_folio"], 1)
+            self.assertEqual(m["datos_sincronizados"]["boletas_con_pdf"], 1)
+            self.assertEqual(m["promos_resumen"]["activos"], 1)
+            self.assertEqual(m["promos_resumen"]["canjes_totales"], 1)
+            self.assertGreaterEqual(m["trafico_en_memoria"]["por_categoria"]["web_sync"], 1)
+            self.assertGreater(len(m["cuentas_recientes"]), 0)
+            self.assertEqual(m["cuentas_recientes"][0]["email_mascarado"], "mon***@consulta.cl")
+
+            # Privacidad estricta: no exponer correo completo, RUT completo, pacientes ni claves
+            serialized = json.dumps(m)
+            self.assertNotIn("monitortest@consulta.cl", serialized)
+            self.assertNotIn("16.890.421-5", serialized)
+            self.assertNotIn("Paciente Privado Secreto", serialized)
+            self.assertNotIn(self.env["ADMIN_API_KEY"], serialized)
 
 
 if __name__ == "__main__":

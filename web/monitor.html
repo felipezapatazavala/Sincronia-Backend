@@ -1,0 +1,756 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>Monitor en Vivo · Sincronía Web &amp; iOS</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --card-2: #0b1220;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --teal: #14b8a6;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --indigo: #818cf8;
+      --sky: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 22px; }
+    h2 { margin: 0 0 10px; font-size: 16px; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    input[type="password"],
+    input[type="email"],
+    input[type="text"],
+    input[type="number"] {
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--text);
+      font-size: 14px;
+    }
+    input.grow { flex: 1 1 220px; }
+    input.sm { width: 110px; }
+    button {
+      padding: 9px 15px;
+      border-radius: 8px;
+      border: none;
+      background: var(--teal);
+      color: #042f2e;
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    button.secondary { background: #334155; color: var(--text); }
+    button.danger { background: rgba(239, 68, 68, 0.22); color: #fca5a5; padding: 5px 10px; font-size: 12px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+    }
+    .kpi-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .kpi-val { font-size: 28px; font-weight: 800; margin: 4px 0; }
+    .kpi-foot { color: var(--muted); font-size: 12px; }
+    .teal { color: var(--teal); }
+    .indigo { color: var(--indigo); }
+    .amber { color: var(--amber); }
+    .sky { color: var(--sky); }
+    .red { color: var(--red); }
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--muted);
+    }
+    .pill.on { border-color: rgba(20, 184, 166, 0.5); color: #5eead4; background: rgba(20, 184, 166, 0.12); }
+    .pill.warn { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; background: rgba(245, 158, 11, 0.12); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    td.wrap-cell { white-space: normal; }
+    .table-wrap { overflow-x: auto; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: #334155;
+      color: var(--text);
+      margin-right: 4px;
+    }
+    .badge.pro { background: rgba(20, 184, 166, 0.2); color: #5eead4; }
+    .badge.free { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
+    .badge.sky { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; }
+    .badge.amber { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    .badge.rev { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .hidden { display: none; }
+    .err { color: #fca5a5; font-size: 13px; margin-top: 8px; }
+    .ok { color: #5eead4; font-size: 13px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Sincronía Web &amp; iOS · Monitor en Vivo</h1>
+        <div class="sub" id="status-line">Ingresa tu clave administrativa (ADMIN_API_KEY) para ver cuentas, sincronización y actividad en tiempo real.</div>
+      </div>
+      <div id="controls" class="row hidden">
+        <span id="db-pill" class="pill">DB: —</span>
+        <button id="btn-refresh">Actualizar ahora</button>
+        <button id="btn-logout" class="secondary">Salir</button>
+      </div>
+    </header>
+
+    <div id="auth-card" class="card">
+      <div class="row">
+        <input id="admin-key-input" class="grow" type="password" placeholder="Pega aquí tu ADMIN_API_KEY" autocomplete="off" />
+        <button id="btn-login">Conectar</button>
+      </div>
+      <div id="auth-error" class="err hidden"></div>
+    </div>
+
+    <div id="dashboard" class="hidden">
+      <div class="grid">
+        <div class="card">
+          <div class="kpi-label">Cuentas Sincronía (Nube)</div>
+          <div class="kpi-val teal" id="kpi-accounts-total">0</div>
+          <div class="kpi-foot" id="kpi-accounts-foot">Nuevas hoy: 0 · 24h: 0 · 7d: 0</div>
+          <div class="kpi-foot" id="kpi-accounts-active">Activas hoy: 0 · 24h: 0 · Con datos: 0</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Suscripciones PRO Activas</div>
+          <div class="kpi-val indigo" id="kpi-pro-total">0</div>
+          <div class="kpi-foot" id="kpi-pro-sources">App Store: 0 · MP: 0 · Play: 0 · Promo: 0</div>
+          <div class="kpi-foot" id="kpi-pro-free">Free: 0 · PRO expiradas: 0 · Review: 0</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Datos Sincronizados</div>
+          <div class="kpi-val sky" id="kpi-sync-patients">0</div>
+          <div class="kpi-foot" id="kpi-sync-foot">Citas: 0 · Bloqueos: 0 · Pagos: 0</div>
+          <div class="kpi-foot" id="kpi-sync-bhe">Con folio: 0 · PDFs BHE: 0 · RUT SII: 0</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">BHE SII en este backend</div>
+          <div class="kpi-val amber" id="kpi-bhe-today">0</div>
+          <div class="kpi-foot" id="kpi-bhe-foot">Mes: 0 · Anuladas mes: 0 · Histórico: 0</div>
+          <div class="kpi-foot" id="kpi-bhe-scopes">Cuota Web: 0 · Cuota iOS local: 0</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Tráfico en vivo (desde último arranque)</h2>
+          <div class="kpi-foot" id="traffic-uptime">Uptime: — · Requests totales: 0 · 4xx: 0 · 5xx: 0</div>
+          <div class="pills" id="traffic-categories"></div>
+        </div>
+        <div class="card">
+          <h2>Estado de integraciones y métodos de acceso</h2>
+          <div class="kpi-foot" id="auth-methods-line">Google: 0 · Clave: 0 · Solo OTP: 0 · OTP vigentes: 0</div>
+          <div class="pills" id="config-pills"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Últimas Cuentas Sincronía (iOS 1.1, Web y Android)</h2>
+        <div class="sub" style="margin-bottom:10px;">Correos y RUT enmascarados por privacidad. Nunca se muestran fichas clínicas ni claves.</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Cuenta</th>
+                <th>Acceso</th>
+                <th>Plan / Origen</th>
+                <th>RUT SII</th>
+                <th>Pacientes · Citas · Pagos · PDFs</th>
+                <th>Creada (Chile)</th>
+                <th>Última actividad (Chile)</th>
+              </tr>
+            </thead>
+            <tbody id="accounts-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Actividad API reciente en vivo</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Hora (Chile)</th>
+                  <th>Método / Ruta</th>
+                  <th>Estado</th>
+                  <th>Latencia</th>
+                </tr>
+              </thead>
+              <tbody id="api-events-body"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Folios BHE recientes y dispositivos iOS locales</h2>
+          <div class="kpi-foot" id="local-devices-summary" style="margin-bottom:8px;">Dispositivos locales: 0 · Con RUT SII: 0</div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Hora (Chile)</th>
+                  <th>Folio</th>
+                  <th>RUT</th>
+                  <th>Origen</th>
+                  <th>Estado</th>
+                </tr>
+              </thead>
+              <tbody id="folios-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Códigos Promocionales Web</h2>
+        <div class="sub" id="promos-summary" style="margin-bottom:10px;">Activos: 0 · Canjes totales: 0</div>
+        <div class="row" style="margin-bottom:12px;">
+          <input id="promo-code" type="text" placeholder="Código (ej. BIENVENIDA30)" style="width:190px;" />
+          <input id="promo-days" class="sm" type="number" min="1" max="366" value="30" placeholder="Días" />
+          <input id="promo-max" class="sm" type="number" min="1" max="100000" placeholder="Máx usos" />
+          <input id="promo-exp" class="sm" type="number" min="1" max="3650" placeholder="Expira (d)" />
+          <input id="promo-note" class="grow" type="text" maxlength="200" placeholder="Nota interna opcional" />
+          <button id="btn-save-promo">Crear / Guardar</button>
+        </div>
+        <div id="promo-feedback" class="hidden" style="margin-bottom:10px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Código</th>
+                <th>Días PRO</th>
+                <th>Canjes / Máx</th>
+                <th>Expira (Chile)</th>
+                <th>Estado</th>
+                <th>Nota</th>
+                <th>Acción</th>
+              </tr>
+            </thead>
+            <tbody id="promos-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Probar Correo de Alertas y Códigos OTP</h2>
+        <div class="sub" style="margin-bottom:10px;">Envía un correo de prueba vía Gmail Apps Script (y respaldo Resend) para diagnosticar el envío en vivo.</div>
+        <div class="row">
+          <input id="test-email-input" class="grow" type="email" placeholder="tu_correo@gmail.com" autocomplete="email" />
+          <button id="btn-test-email">Probar correo</button>
+        </div>
+        <div id="email-test-result" class="hidden"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "sincronia_web_monitor_admin_key";
+    const TEST_EMAIL_STORAGE_KEY = "sincronia_monitor_test_email";
+    const fmt = new Intl.DateTimeFormat("es-CL", {
+      timeZone: "America/Santiago",
+      dateStyle: "short",
+      timeStyle: "medium",
+    });
+
+    function fmtTs(ts) {
+      if (!ts) return "—";
+      return fmt.format(new Date(ts * 1000));
+    }
+
+    function fmtUptime(sec) {
+      const s = Number(sec || 0);
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const rem = s % 60;
+      if (h > 0) return h + "h " + m + "m";
+      if (m > 0) return m + "m " + rem + "s";
+      return rem + "s";
+    }
+
+    function cell(text, className) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (className) td.className = className;
+      return td;
+    }
+
+    function badge(text, variant) {
+      const span = document.createElement("span");
+      span.className = "badge " + (variant || "free");
+      span.textContent = text;
+      return span;
+    }
+
+    function pill(text, kind) {
+      const span = document.createElement("span");
+      span.className = "pill" + (kind ? " " + kind : "");
+      span.textContent = text;
+      return span;
+    }
+
+    function sourceLabel(src) {
+      switch (src) {
+        case "apple_iap": return "App Store";
+        case "mercadopago": return "Mercado Pago";
+        case "google_play": return "Google Play";
+        case "promo": return "Promo";
+        case "review_demo": return "Review Demo";
+        default: return src || "Free";
+      }
+    }
+
+    function emptyRow(tbody, cols, msg) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = cols;
+      td.textContent = msg;
+      td.style.color = "#94a3b8";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+
+    function renderMetrics(data) {
+      const cw = data.cuentas_web || {};
+      const planes = cw.planes || {};
+      const orig = planes.pro_por_origen || {};
+      const met = cw.metodos_acceso || {};
+      const ds = data.datos_sincronizados || {};
+      const d = data.dispositivos || {};
+      const b = data.boletas_bhe || {};
+      const tm = data.trafico_en_memoria || {};
+      const cat = tm.por_categoria || {};
+      const cfg = data.configuracion || {};
+
+      const dbPill = document.getElementById("db-pill");
+      dbPill.textContent = "Motor: " + String(data.database_engine || "sqlite").toUpperCase();
+      dbPill.className = data.database_engine === "postgresql" ? "pill on" : "pill warn";
+
+      document.getElementById("kpi-accounts-total").textContent = String(cw.total ?? 0);
+      document.getElementById("kpi-accounts-foot").textContent =
+        "Nuevas hoy: " + (cw.nuevas_hoy ?? 0) + " · 24h: " + (cw.nuevas_24h ?? 0) + " · 7d: " + (cw.nuevas_7d ?? 0);
+      document.getElementById("kpi-accounts-active").textContent =
+        "Activas hoy: " + (cw.activas_hoy ?? 0) + " · 24h: " + (cw.activas_24h ?? 0) + " · Con datos: " + (cw.con_datos_sincronizados ?? 0);
+
+      document.getElementById("kpi-pro-total").textContent = String(planes.pro_activas ?? 0);
+      document.getElementById("kpi-pro-sources").textContent =
+        "App Store: " + (orig.apple_iap ?? 0) +
+        " · MP: " + (orig.mercadopago ?? 0) +
+        " · Play: " + (orig.google_play ?? 0) +
+        " · Promo: " + (orig.promo ?? 0);
+      document.getElementById("kpi-pro-free").textContent =
+        "Free: " + (planes.free ?? 0) +
+        " · PRO expiradas: " + (planes.pro_expiradas ?? 0) +
+        " · Review: " + (orig.review_demo ?? 0);
+
+      document.getElementById("kpi-sync-patients").textContent = (ds.pacientes ?? 0) + " pac.";
+      document.getElementById("kpi-sync-foot").textContent =
+        "Citas: " + (ds.citas ?? 0) + " · Bloqueos: " + (ds.bloqueos ?? 0) + " · Pagos: " + (ds.pagos ?? 0);
+      document.getElementById("kpi-sync-bhe").textContent =
+        "Con folio: " + (ds.boletas_con_folio ?? 0) + " · PDFs BHE: " + (ds.boletas_con_pdf ?? 0) + " · RUT SII: " + (cw.con_rut_sii ?? 0);
+
+      document.getElementById("kpi-bhe-today").textContent = String(b.emitidas_hoy ?? 0);
+      document.getElementById("kpi-bhe-foot").textContent =
+        "Mes (" + (data.periodo_actual || "") + "): " + (b.emitidas_mes_actual ?? 0) +
+        " · Anuladas mes: " + (b.anuladas_mes_actual ?? 0) +
+        " · Histórico: " + (b.emitidas_total_historico ?? 0);
+      const cwUso = b.consumo_mes_web_cuentas || {};
+      const ciUso = b.consumo_mes_dispositivos_ios || {};
+      document.getElementById("kpi-bhe-scopes").textContent =
+        "Cuota Web mes: " + (cwUso.emitidas ?? 0) + " em / " + (cwUso.anuladas ?? 0) + " an" +
+        " · iOS local: " + (ciUso.emitidas ?? 0) + " em";
+
+      document.getElementById("traffic-uptime").textContent =
+        "Uptime: " + fmtUptime(tm.uptime_seconds) +
+        " · Requests: " + (tm.total_requests ?? 0) +
+        " · 4xx: " + (tm.errors_4xx ?? 0) +
+        " · 5xx: " + (tm.errors_5xx ?? 0);
+
+      const catBox = document.getElementById("traffic-categories");
+      catBox.replaceChildren(
+        pill("Sync iOS↔Web: " + (cat.web_sync ?? 0), (cat.web_sync ?? 0) > 0 ? "on" : ""),
+        pill("Auth Web: " + (cat.web_auth ?? 0), (cat.web_auth ?? 0) > 0 ? "on" : ""),
+        pill("CRUD Web: " + (cat.web_crud ?? 0)),
+        pill("BHE Web: " + (cat.web_bhe ?? 0), (cat.web_bhe ?? 0) > 0 ? "on" : ""),
+        pill("Billing Web: " + (cat.web_billing ?? 0)),
+        pill("BHE/Sesión iOS: " + (cat.bhe_ios ?? 0)),
+        pill("App Web /app/: " + (cat.app_web ?? 0)),
+        pill("Landing: " + (cat.landing ?? 0))
+      );
+
+      document.getElementById("auth-methods-line").textContent =
+        "Google: " + (met.google ?? 0) +
+        " · Clave: " + (met.password ?? 0) +
+        " · Solo OTP: " + (met.solo_otp ?? 0) +
+        " · Códigos OTP activos: " + (data.otp_pendientes ?? 0);
+
+      const cfgBox = document.getElementById("config-pills");
+      cfgBox.replaceChildren(
+        pill("Google OAuth: " + (cfg.google_oauth_configured ? "OK" : "No"), cfg.google_oauth_configured ? "on" : "warn"),
+        pill("Mercado Pago: " + (cfg.mercadopago_configured ? "OK" : "No"), cfg.mercadopago_configured ? "on" : "warn"),
+        pill("Google Play: " + (cfg.google_play_configured ? "OK" : "No"), cfg.google_play_configured ? "on" : ""),
+        pill("Gmail Script: " + (cfg.gmail_configured ? "OK" : "No"), cfg.gmail_configured ? "on" : "warn"),
+        pill("Resend: " + (cfg.resend_configured ? "OK" : "No"), cfg.resend_configured ? "on" : "warn"),
+        pill("Review PRO: " + (cfg.review_demo_configured ? "OK" : "No"), cfg.review_demo_configured ? "on" : ""),
+        pill("Cupo gratis BHE: " + (cfg.free_bhe_limit ?? 3) + "/mes", "on"),
+        pill("Retención SII: " + ((Number(cfg.tasa_retencion_vigente || 0) * 100).toFixed(2)) + "%", "on")
+      );
+
+      const accBody = document.getElementById("accounts-body");
+      accBody.replaceChildren();
+      const accounts = data.cuentas_recientes || [];
+      if (accounts.length === 0) {
+        emptyRow(accBody, 7, "Aún no hay Cuentas Sincronía registradas.");
+      } else {
+        for (const acc of accounts) {
+          const tr = document.createElement("tr");
+          tr.appendChild(cell(acc.email_mascarado || acc.user_id || "—"));
+
+          const tdMet = document.createElement("td");
+          for (const m of (acc.metodos_acceso || [])) {
+            tdMet.appendChild(badge(m, m === "Google" ? "sky" : (m === "Clave" ? "pro" : "amber")));
+          }
+          tr.appendChild(tdMet);
+
+          const tdPlan = document.createElement("td");
+          const isPro = acc.plan === "pro";
+          tdPlan.appendChild(badge(isPro ? ("PRO · " + sourceLabel(acc.plan_source)) : "FREE", isPro ? "pro" : "free"));
+          tr.appendChild(tdPlan);
+
+          tr.appendChild(cell(acc.rut_configurado ? (acc.rut_mascarado || "Sí") : "No"));
+          tr.appendChild(
+            cell(
+              (acc.pacientes_count ?? 0) + " pac · " +
+              (acc.citas_count ?? 0) + " citas · " +
+              (acc.pagos_count ?? 0) + " pagos · " +
+              (acc.pdfs_count ?? 0) + " PDFs"
+            )
+          );
+          tr.appendChild(cell(fmtTs(acc.created_at)));
+          tr.appendChild(cell(fmtTs(acc.updated_at)));
+          accBody.appendChild(tr);
+        }
+      }
+
+      const apiBody = document.getElementById("api-events-body");
+      apiBody.replaceChildren();
+      const apiEvents = tm.eventos_api_recientes || [];
+      if (apiEvents.length === 0) {
+        emptyRow(apiBody, 4, "Sin llamadas API registradas desde el último arranque.");
+      } else {
+        for (const ev of apiEvents) {
+          const tr = document.createElement("tr");
+          tr.appendChild(cell(fmtTs(ev.ts)));
+          tr.appendChild(cell((ev.method || "") + " " + (ev.path || ""), "wrap-cell"));
+          const st = Number(ev.status_code || 0);
+          const tdSt = document.createElement("td");
+          tdSt.appendChild(badge(String(st), st >= 500 ? "rev" : (st >= 400 ? "amber" : "pro")));
+          tr.appendChild(tdSt);
+          tr.appendChild(cell((ev.duration_ms ?? 0) + " ms"));
+          apiBody.appendChild(tr);
+        }
+      }
+
+      document.getElementById("local-devices-summary").textContent =
+        "Dispositivos iOS sin login web en este servicio: " + (d.total ?? 0) +
+        " · Activos 24h: " + (d.activos_24h ?? 0) +
+        " · Con RUT SII: " + (d.con_rut_sii ?? 0) +
+        " · Jobs SII activos: " + (b.jobs_procesando ?? 0);
+
+      const foliosBody = document.getElementById("folios-body");
+      foliosBody.replaceChildren();
+      const folios = data.folios_recientes || [];
+      if (folios.length === 0) {
+        emptyRow(foliosBody, 5, "Sin folios BHE registrados en este servicio aún.");
+      } else {
+        for (const f of folios) {
+          const tr = document.createElement("tr");
+          tr.appendChild(cell(fmtTs(f.created_at)));
+          tr.appendChild(cell("N° " + f.folio));
+          tr.appendChild(cell(f.rut_mascarado || "—"));
+          tr.appendChild(cell(f.origen === "web_cuenta" ? "Cuenta Sincronía" : "iOS local"));
+          const tdEst = document.createElement("td");
+          tdEst.appendChild(badge(f.anulada ? "ANULADA" : "EMITIDA", f.anulada ? "rev" : "pro"));
+          tr.appendChild(tdEst);
+          foliosBody.appendChild(tr);
+        }
+      }
+
+      const pr = data.promos_resumen || {};
+      document.getElementById("promos-summary").textContent =
+        "Códigos totales: " + (pr.total ?? 0) +
+        " · Activos: " + (pr.activos ?? 0) +
+        " · Canjes acumulados: " + (pr.canjes_totales ?? 0);
+
+      document.getElementById("status-line").textContent =
+        "Actualizado: " + fmtTs(data.generated_at) + " (auto-refresco cada 30 s)";
+    }
+
+    function renderPromos(items) {
+      const tbody = document.getElementById("promos-body");
+      tbody.replaceChildren();
+      if (!items || items.length === 0) {
+        emptyRow(tbody, 7, "Sin códigos promocionales registrados.");
+        return;
+      }
+      const key = sessionStorage.getItem(STORAGE_KEY) || "";
+      for (const item of items) {
+        const tr = document.createElement("tr");
+        tr.appendChild(cell(item.code || "—"));
+        tr.appendChild(cell(String(item.days ?? 30) + " d"));
+        tr.appendChild(cell((item.usesCount ?? 0) + " / " + (item.maxUses ?? "∞")));
+        tr.appendChild(cell(fmtTs(item.expiresAt)));
+        const tdSt = document.createElement("td");
+        tdSt.appendChild(badge(item.active ? "ACTIVO" : "INACTIVO", item.active ? "pro" : "free"));
+        tr.appendChild(tdSt);
+        tr.appendChild(cell(item.note || "—", "wrap-cell"));
+        const tdAct = document.createElement("td");
+        if (item.active) {
+          const btn = document.createElement("button");
+          btn.className = "danger";
+          btn.textContent = "Desactivar";
+          btn.addEventListener("click", async () => {
+            if (!key) return;
+            await fetch("/api/v1/web/admin/promos/" + encodeURIComponent(item.code), {
+              method: "DELETE",
+              headers: { "X-Admin-Key": key },
+            });
+            loadAll();
+          });
+          tdAct.appendChild(btn);
+        } else {
+          tdAct.textContent = "—";
+        }
+        tr.appendChild(tdAct);
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function loadAll() {
+      const key = sessionStorage.getItem(STORAGE_KEY) || "";
+      if (!key) return;
+      const errBox = document.getElementById("auth-error");
+      try {
+        const [metricsResp, promosResp] = await Promise.all([
+          fetch("/api/v1/admin/metrics?limit=30", { headers: { "X-Admin-Key": key } }),
+          fetch("/api/v1/web/admin/promos", { headers: { "X-Admin-Key": key } }),
+        ]);
+        if (metricsResp.status === 401 || metricsResp.status === 403) {
+          sessionStorage.removeItem(STORAGE_KEY);
+          document.getElementById("auth-card").classList.remove("hidden");
+          document.getElementById("dashboard").classList.add("hidden");
+          document.getElementById("controls").classList.add("hidden");
+          errBox.textContent = "ADMIN_API_KEY inválida.";
+          errBox.classList.remove("hidden");
+          return;
+        }
+        if (!metricsResp.ok) {
+          throw new Error("HTTP " + metricsResp.status);
+        }
+        const metrics = await metricsResp.json();
+        const promosData = promosResp.ok ? await promosResp.json() : { items: [] };
+        errBox.classList.add("hidden");
+        document.getElementById("auth-card").classList.add("hidden");
+        document.getElementById("dashboard").classList.remove("hidden");
+        document.getElementById("controls").classList.remove("hidden");
+        renderMetrics(metrics);
+        renderPromos(promosData.items || []);
+      } catch (e) {
+        errBox.textContent = "Error al consultar métricas: " + String(e.message || e);
+        errBox.classList.remove("hidden");
+      }
+    }
+
+    document.getElementById("btn-login").addEventListener("click", () => {
+      const val = document.getElementById("admin-key-input").value.trim();
+      if (!val) return;
+      sessionStorage.setItem(STORAGE_KEY, val);
+      document.getElementById("admin-key-input").value = "";
+      loadAll();
+    });
+    document.getElementById("admin-key-input").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") document.getElementById("btn-login").click();
+    });
+    document.getElementById("btn-refresh").addEventListener("click", loadAll);
+    document.getElementById("btn-logout").addEventListener("click", () => {
+      sessionStorage.removeItem(STORAGE_KEY);
+      document.getElementById("dashboard").classList.add("hidden");
+      document.getElementById("controls").classList.add("hidden");
+      document.getElementById("auth-card").classList.remove("hidden");
+      document.getElementById("status-line").textContent = "Sesión cerrada.";
+    });
+
+    document.getElementById("btn-save-promo").addEventListener("click", async () => {
+      const key = sessionStorage.getItem(STORAGE_KEY) || "";
+      const out = document.getElementById("promo-feedback");
+      const code = document.getElementById("promo-code").value.trim().toUpperCase();
+      const days = parseInt(document.getElementById("promo-days").value || "30", 10);
+      const maxRaw = document.getElementById("promo-max").value.trim();
+      const expRaw = document.getElementById("promo-exp").value.trim();
+      const note = document.getElementById("promo-note").value.trim();
+      if (!key || !code) {
+        out.className = "err";
+        out.textContent = "Ingresa un código promocional válido.";
+        return;
+      }
+      const payload = {
+        code,
+        days: Number.isFinite(days) ? days : 30,
+        maxUses: maxRaw ? parseInt(maxRaw, 10) : null,
+        expiresInDays: expRaw ? parseInt(expRaw, 10) : null,
+        active: true,
+        note,
+      };
+      try {
+        const resp = await fetch("/api/v1/web/admin/promos", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Key": key },
+          body: JSON.stringify(payload),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          out.className = "err";
+          out.textContent = "Error (" + resp.status + "): " + (body.detail || "No se pudo guardar.");
+          return;
+        }
+        out.className = "ok";
+        out.textContent = "Código " + code + " guardado correctamente.";
+        document.getElementById("promo-code").value = "";
+        document.getElementById("promo-note").value = "";
+        loadAll();
+      } catch (e) {
+        out.className = "err";
+        out.textContent = "Error de red: " + String(e.message || e);
+      }
+    });
+
+    const emailInput = document.getElementById("test-email-input");
+    const savedTestEmail = localStorage.getItem(TEST_EMAIL_STORAGE_KEY) || "";
+    if (savedTestEmail) emailInput.value = savedTestEmail;
+
+    document.getElementById("btn-test-email").addEventListener("click", async () => {
+      const key = sessionStorage.getItem(STORAGE_KEY) || "";
+      const dest = emailInput.value.trim();
+      const out = document.getElementById("email-test-result");
+      const btn = document.getElementById("btn-test-email");
+      if (!key) {
+        out.className = "err";
+        out.textContent = "Conéctate primero con tu ADMIN_API_KEY.";
+        return;
+      }
+      if (!dest) {
+        out.className = "err";
+        out.textContent = "Ingresa un correo destinatario.";
+        return;
+      }
+      localStorage.setItem(TEST_EMAIL_STORAGE_KEY, dest);
+      btn.disabled = true;
+      btn.textContent = "Enviando...";
+      out.className = "sub";
+      out.textContent = "Enviando correo de prueba...";
+      try {
+        const resp = await fetch("/api/v1/email/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Key": key },
+          body: JSON.stringify({ destinatario: dest }),
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          out.className = "err";
+          out.textContent = "Error (" + resp.status + "): " + (body.detail || "No se pudo probar el envío.");
+          return;
+        }
+        out.className = body.ok ? "ok" : "err";
+        out.textContent = (body.ok ? "OK: " : "Fallo: ") + (body.detalle || "Sin detalle.");
+      } catch (e) {
+        out.className = "err";
+        out.textContent = "Error de red: " + String(e.message || e);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Probar correo";
+      }
+    });
+    emailInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") document.getElementById("btn-test-email").click();
+    });
+
+    if (sessionStorage.getItem(STORAGE_KEY)) {
+      loadAll();
+    }
+    setInterval(() => {
+      if (sessionStorage.getItem(STORAGE_KEY)) loadAll();
+    }, 30000);
+  </script>
+</body>
+</html>

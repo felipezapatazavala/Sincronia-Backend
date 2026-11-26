@@ -24,6 +24,22 @@ def periodo_actual_chile(now_ts: Optional[float] = None) -> str:
     return datetime.fromtimestamp(ts, tz=CHILE_TZ).strftime("%Y-%m")
 
 
+def inicio_dia_chile(now_ts: Optional[float] = None) -> float:
+    """Retorna el timestamp UTC correspondiente a las 00:00:00 de hoy en hora oficial de Chile."""
+    ts = now_ts if now_ts is not None else time.time()
+    dt = datetime.fromtimestamp(ts, tz=CHILE_TZ)
+    midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.timestamp()
+
+
+def mascarar_rut(rut: str) -> str:
+    """Enmascara un RUT chileno dejando solo los primeros y últimos caracteres visibles."""
+    clean = (rut or "").strip()
+    if len(clean) <= 4:
+        return "***" if clean else ""
+    return f"{clean[:2]}***{clean[-3:]}"
+
+
 def resolver_database_path() -> str:
     explicit = os.getenv("DATABASE_PATH", "").strip()
     if explicit:
@@ -740,6 +756,163 @@ class TenantStore:
                 (owner_sub,),
             ).fetchone()
             return int(row["cnt"]) if row else 0
+
+    def get_live_metrics(self, now_ts: Optional[float] = None, recent_limit: int = 25) -> dict:
+        """Retorna métricas en vivo de dispositivos iOS locales, cuotas y emisiones/anulaciones BHE."""
+        now = now_ts if now_ts is not None else time.time()
+        limit = max(1, min(int(recent_limit), 100))
+        periodo = periodo_actual_chile(now)
+        start_today = inicio_dia_chile(now)
+        last_24h = now - 86400
+
+        with self._lock:
+            user_rows = self._conn.execute(
+                """
+                SELECT user_id, rut_emisor, plan, plan_product_id, plan_expires_at,
+                       apple_environment, created_at, updated_at
+                FROM users
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+
+            total_devices = len(user_rows)
+            nuevos_hoy = 0
+            nuevos_24h = 0
+            activos_hoy = 0
+            activos_24h = 0
+            con_rut_sii = 0
+            plan_pro_vinculados = 0
+            dispositivos_recientes = []
+
+            for idx, r in enumerate(user_rows):
+                created_at = float(r["created_at"])
+                updated_at = float(r["updated_at"])
+                rut_val = r["rut_emisor"] or ""
+                eff_plan = self._effective_plan(r["plan"], r["plan_expires_at"], now)
+                if created_at >= start_today:
+                    nuevos_hoy += 1
+                if created_at >= last_24h:
+                    nuevos_24h += 1
+                if updated_at >= start_today:
+                    activos_hoy += 1
+                if updated_at >= last_24h:
+                    activos_24h += 1
+                if rut_val:
+                    con_rut_sii += 1
+                if eff_plan == "pro":
+                    plan_pro_vinculados += 1
+                if idx < limit:
+                    dispositivos_recientes.append(
+                        {
+                            "user_id": r["user_id"],
+                            "rut_configurado": bool(rut_val),
+                            "rut_mascarado": mascarar_rut(rut_val),
+                            "plan": eff_plan,
+                            "plan_product_id": r["plan_product_id"] or "",
+                            "apple_environment": r["apple_environment"] or "",
+                            "created_at": created_at,
+                            "updated_at": updated_at,
+                        }
+                    )
+
+            emitidas_hoy = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM emitted_folios WHERE anulada = 0 AND created_at >= ?",
+                    (start_today,),
+                ).fetchone()["cnt"]
+            )
+            emitidas_mes = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM emitted_folios WHERE anulada = 0 AND periodo = ?",
+                    (periodo,),
+                ).fetchone()["cnt"]
+            )
+            anuladas_mes = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM emitted_folios WHERE anulada = 1 AND periodo = ?",
+                    (periodo,),
+                ).fetchone()["cnt"]
+            )
+            emitidas_total = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM emitted_folios WHERE anulada = 0"
+                ).fetchone()["cnt"]
+            )
+            anuladas_total = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM emitted_folios WHERE anulada = 1"
+                ).fetchone()["cnt"]
+            )
+
+            usage_rows = self._conn.execute(
+                "SELECT scope_key, emitidas, anuladas FROM monthly_usage WHERE periodo = ?",
+                (periodo,),
+            ).fetchall()
+            cuota_web = {"scopes": 0, "emitidas": 0, "anuladas": 0}
+            cuota_ios = {"scopes": 0, "emitidas": 0, "anuladas": 0}
+            for u in usage_rows:
+                scope = u["scope_key"] or ""
+                if scope.startswith("web:"):
+                    cuota_web["scopes"] += 1
+                    cuota_web["emitidas"] += int(u["emitidas"] or 0)
+                    cuota_web["anuladas"] += int(u["anuladas"] or 0)
+                elif scope.startswith("user:"):
+                    cuota_ios["scopes"] += 1
+                    cuota_ios["emitidas"] += int(u["emitidas"] or 0)
+                    cuota_ios["anuladas"] += int(u["anuladas"] or 0)
+
+            folio_rows = self._conn.execute(
+                """
+                SELECT rut_emisor, folio, periodo, device_id, anulada, created_at
+                FROM emitted_folios
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            folios_recientes = [
+                {
+                    "folio": int(f["folio"]),
+                    "rut_mascarado": mascarar_rut(f["rut_emisor"] or ""),
+                    "periodo": f["periodo"],
+                    "anulada": bool(f["anulada"]),
+                    "origen": "web_cuenta" if str(f["device_id"] or "").startswith("web:") else "ios_dispositivo",
+                    "created_at": float(f["created_at"]),
+                }
+                for f in folio_rows
+            ]
+
+            self._conn.execute("DELETE FROM async_jobs WHERE expires_at <= ?", (now,))
+            jobs_procesando = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM async_jobs WHERE estado = 'procesando'"
+                ).fetchone()["cnt"]
+            )
+
+        return {
+            "dispositivos": {
+                "total": total_devices,
+                "nuevos_hoy": nuevos_hoy,
+                "nuevos_24h": nuevos_24h,
+                "activos_hoy": activos_hoy,
+                "activos_24h": activos_24h,
+                "con_rut_sii": con_rut_sii,
+                "plan_pro_vinculados": plan_pro_vinculados,
+                "plan_free": max(0, total_devices - plan_pro_vinculados),
+            },
+            "boletas_bhe": {
+                "emitidas_hoy": emitidas_hoy,
+                "emitidas_mes_actual": emitidas_mes,
+                "anuladas_mes_actual": anuladas_mes,
+                "emitidas_total_historico": emitidas_total,
+                "anuladas_total_historico": anuladas_total,
+                "jobs_procesando": jobs_procesando,
+                "consumo_mes_web_cuentas": cuota_web,
+                "consumo_mes_dispositivos_ios": cuota_ios,
+            },
+            "folios_recientes": folios_recientes,
+            "dispositivos_recientes": dispositivos_recientes,
+        }
 
     def reset_for_tests(self) -> None:
         with self._lock:
