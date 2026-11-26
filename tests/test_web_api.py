@@ -415,6 +415,8 @@ class TestWebAndAndroidApi(unittest.TestCase):
             h1 = {"Authorization": f"Bearer {u1['access_token']}"}
             h2 = {"Authorization": f"Bearer {u2['access_token']}"}
 
+            captured_mp_bodies = []
+
             class FakeCheckoutResp:
                 status_code = 201
 
@@ -425,10 +427,41 @@ class TestWebAndAndroidApi(unittest.TestCase):
                         "sandbox_init_point": "https://sandbox.mercadopago.cl/checkout/test",
                     }
 
-            with patch("web_routes.httpx.AsyncClient.post", AsyncMock(return_value=FakeCheckoutResp())):
+            async def fake_mp_post(*_args, **kwargs):
+                captured_mp_bodies.append(kwargs.get("json"))
+                return FakeCheckoutResp()
+
+            # Oferta de lanzamiento activa por defecto: $9.990 mensual y $59.940 semestral
+            plans_promo = self.client.get("/api/v1/web/billing/plans").json()
+            self.assertTrue(plans_promo["launchPromoActive"])
+            by_id_promo = {p["id"]: p for p in plans_promo["plans"]}
+            self.assertEqual(by_id_promo["mensual"]["precio_clp"], 9990)
+            self.assertEqual(by_id_promo["mensual"]["precio_regular_clp"], 14990)
+            self.assertEqual(by_id_promo["semestral"]["precio_clp"], 59940)
+            self.assertEqual(by_id_promo["semestral"]["precio_regular_clp"], 74990)
+
+            with patch("web_routes.httpx.AsyncClient.post", AsyncMock(side_effect=fake_mp_post)):
                 co = self.client.post("/api/v1/web/billing/mercadopago/checkout", headers=h1, json={"planId": "semestral"})
                 self.assertEqual(co.status_code, 200, co.text)
                 self.assertEqual(co.json()["checkoutUrl"], "https://sandbox.mercadopago.cl/checkout/test")
+                self.assertEqual(captured_mp_bodies[-1]["items"][0]["unit_price"], 59940)
+
+                co_mensual = self.client.post("/api/v1/web/billing/mercadopago/checkout", headers=h1, json={"planId": "mensual"})
+                self.assertEqual(co_mensual.status_code, 200)
+                self.assertEqual(captured_mp_bodies[-1]["items"][0]["unit_price"], 9990)
+
+            # Con PROMO_LANZAMIENTO_ACTIVA=false vuelven precios regulares ($14.990 / $74.990)
+            with patch.dict(os.environ, {"PROMO_LANZAMIENTO_ACTIVA": "false"}, clear=False):
+                plans_reg = self.client.get("/api/v1/web/billing/plans").json()
+                self.assertFalse(plans_reg["launchPromoActive"])
+                by_id_reg = {p["id"]: p for p in plans_reg["plans"]}
+                self.assertEqual(by_id_reg["mensual"]["precio_clp"], 14990)
+                self.assertIsNone(by_id_reg["mensual"]["precio_regular_clp"])
+                self.assertEqual(by_id_reg["semestral"]["precio_clp"], 74990)
+                with patch("web_routes.httpx.AsyncClient.post", AsyncMock(side_effect=fake_mp_post)):
+                    co_reg = self.client.post("/api/v1/web/billing/mercadopago/checkout", headers=h1, json={"planId": "mensual"})
+                    self.assertEqual(co_reg.status_code, 200)
+                    self.assertEqual(captured_mp_bodies[-1]["items"][0]["unit_price"], 14990)
 
             class FakePaymentResp:
                 status_code = 200

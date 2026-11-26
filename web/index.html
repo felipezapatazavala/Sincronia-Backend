@@ -184,7 +184,7 @@
                     </ul>
                 </div>
 
-                <div class="pricing-card featured">
+                <div class="pricing-card featured" data-plan-id="anual">
                     <span class="plan-tag tag-pro">Recomendado • 17% Ahorro</span>
                     <h3>Sincronía PRO Anual</h3>
                     <div class="price">$149.990 <span>CLP / año</span></div>
@@ -198,11 +198,11 @@
                     </ul>
                 </div>
 
-                <div class="pricing-card featured">
-                    <span class="plan-tag tag-pro">Ahorra $14.950</span>
+                <div class="pricing-card featured" data-plan-id="semestral">
+                    <span class="plan-tag tag-pro">$9.990/mes · 6 meses</span>
                     <h3>Sincronía PRO 6 Meses</h3>
-                    <div class="price">$74.990 <span>CLP / 6 meses</span></div>
-                    <p class="price-note">Ahorras $14.950 vs. mensual ($12.498/mes eq.)</p>
+                    <div class="price"><s class="price-strike">$74.990</s>$59.940 <span>CLP / 6 meses</span></div>
+                    <p class="price-note">Asegura 6 meses a $9.990/mes (pago único o en cuotas)</p>
                     <ul class="pricing-list">
                         <li>Boletas de Honorarios SII ilimitadas</li>
                         <li>Anulación directa de boletas desde la app</li>
@@ -212,11 +212,11 @@
                     </ul>
                 </div>
 
-                <div class="pricing-card">
-                    <span class="plan-tag tag-annual">Flexible</span>
+                <div class="pricing-card featured" data-plan-id="mensual">
+                    <span class="plan-tag tag-pro">Oferta lanzamiento · -33%</span>
                     <h3>Sincronía PRO Mensual</h3>
-                    <div class="price">$14.990 <span>CLP / mes</span></div>
-                    <p class="price-note">Sin permanencia, cancela cuando quieras</p>
+                    <div class="price"><s class="price-strike">$14.990</s>$9.990 <span>CLP / mes</span></div>
+                    <p class="price-note">Precio promocional del mes (precio normal $14.990/mes)</p>
                     <ul class="pricing-list">
                         <li>Boletas de Honorarios SII ilimitadas</li>
                         <li>Anulación directa de boletas desde la app</li>
@@ -400,6 +400,39 @@
                     btn.textContent = "Enviar Consulta a Soporte";
                 }
             });
+        })();
+
+        (function syncLandingPlans() {
+            var suffixes = { anual: "CLP / año", semestral: "CLP / 6 meses", mensual: "CLP / mes" };
+            fetch("/api/v1/web/billing/plans")
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (data) {
+                    if (!data || !Array.isArray(data.plans)) return;
+                    data.plans.forEach(function (plan) {
+                        var card = document.querySelector('[data-plan-id="' + plan.id + '"]');
+                        if (!card) return;
+                        var tag = card.querySelector(".plan-tag");
+                        var priceEl = card.querySelector(".price");
+                        var noteEl = card.querySelector(".price-note");
+                        if (tag && plan.badge) tag.textContent = plan.badge;
+                        if (noteEl && plan.descripcion) noteEl.textContent = plan.descripcion;
+                        if (priceEl && typeof plan.precio_clp === "number") {
+                            var nodes = [];
+                            if (plan.precio_regular_clp && plan.precio_regular_clp > plan.precio_clp) {
+                                var s = document.createElement("s");
+                                s.className = "price-strike";
+                                s.textContent = "$" + plan.precio_regular_clp.toLocaleString("es-CL");
+                                nodes.push(s);
+                            }
+                            nodes.push(document.createTextNode("$" + plan.precio_clp.toLocaleString("es-CL") + " "));
+                            var sp = document.createElement("span");
+                            sp.textContent = suffixes[plan.id] || "CLP";
+                            nodes.push(sp);
+                            priceEl.replaceChildren.apply(priceEl, nodes);
+                        }
+                    });
+                })
+                .catch(function () {});
         })();
     </script>
 

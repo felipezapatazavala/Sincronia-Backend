@@ -57,6 +57,41 @@ PRO_PLANS = {
     },
 }
 
+_LAUNCH_PROMO_OVERRIDES = {
+    "mensual": {
+        "precio_clp": 9990,
+        "badge": "Oferta lanzamiento · -33%",
+        "descripcion": "Oferta de lanzamiento: $9.990 CLP el mes (precio normal $14.990/mes).",
+    },
+    "semestral": {
+        "precio_clp": 59940,
+        "badge": "$9.990/mes · 6 meses",
+        "descripcion": "Asegura 6 meses completos a $9.990/mes ($59.940 CLP en 1 pago o cuotas).",
+    },
+}
+
+
+def is_launch_promo_active() -> bool:
+    """Indica si el precio promocional de lanzamiento está activo en Railway."""
+    raw = os.getenv("PROMO_LANZAMIENTO_ACTIVA", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def get_pro_plans() -> dict[str, dict[str, Any]]:
+    """Retorna el catálogo PRO con precios promocionales o regulares según PROMO_LANZAMIENTO_ACTIVA."""
+    promo_on = is_launch_promo_active()
+    resolved: dict[str, dict[str, Any]] = {}
+    for plan_id, base in PRO_PLANS.items():
+        item = dict(base)
+        override = _LAUNCH_PROMO_OVERRIDES.get(plan_id) if promo_on else None
+        if override and int(override["precio_clp"]) < int(base["precio_clp"]):
+            item["precio_regular_clp"] = base["precio_clp"]
+            item.update(override)
+        else:
+            item["precio_regular_clp"] = None
+        resolved[plan_id] = item
+    return resolved
+
 _PRESTACION_MAP = [
     ("psicolog", "PSICOTERAPIA"),
     ("psiquiat", "PSIQUIATRÍA"),
@@ -1167,7 +1202,8 @@ def build_web_router(
     async def list_billing_plans():
         google_client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
         return {
-            "plans": list(PRO_PLANS.values()),
+            "plans": list(get_pro_plans().values()),
+            "launchPromoActive": is_launch_promo_active(),
             "mercadopagoConfigured": bool(os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()),
             "googleOAuthConfigured": bool(google_client_id),
             "googleClientId": google_client_id,
@@ -1198,7 +1234,7 @@ def build_web_router(
         user_id, plan_id = ext_ref.split("|", 1)
         if expected_user_id and user_id != expected_user_id:
             return False, "not_owner", user_id
-        plan = PRO_PLANS.get(plan_id)
+        plan = get_pro_plans().get(plan_id)
         if not plan:
             return False, "invalid_plan", user_id
 
@@ -1227,7 +1263,7 @@ def build_web_router(
                 status_code=503,
                 detail="Mercado Pago aún no está configurado en Railway (falta MERCADOPAGO_ACCESS_TOKEN).",
             )
-        plan = PRO_PLANS[req.planId]
+        plan = get_pro_plans()[req.planId]
         public_url = os.getenv("APP_PUBLIC_URL", "https://appsincronia.cl").rstrip("/")
         web_app_url = (os.getenv("WEB_APP_URL", "").strip() or f"{public_url}/app").rstrip("/")
         body = {
@@ -1367,7 +1403,7 @@ def build_web_router(
                 detail="Verificación Google Play Billing pendiente (falta GOOGLE_PLAY_SERVICE_ACCOUNT_JSON al publicar en Play Store).",
             )
 
-        plan_match = next((p for p in PRO_PLANS.values() if p["product_id"] == req.productId.strip()), None)
+        plan_match = next((p for p in get_pro_plans().values() if p["product_id"] == req.productId.strip()), None)
         if not plan_match:
             raise HTTPException(status_code=422, detail="El productId enviado no corresponde a un plan PRO válido.")
 

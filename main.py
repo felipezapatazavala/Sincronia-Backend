@@ -39,7 +39,7 @@ from security import (
 from sii_automator import ejecutar_anulacion_sii, ejecutar_emision_sii
 from storekit_verifier import seleccionar_mejor_entitlement
 from tenant_store import QuotaStatus, TenantStore, periodo_actual_chile
-from web_routes import build_web_router
+from web_routes import build_web_router, is_launch_promo_active
 from web_store import WebStore
 
 load_dotenv()
@@ -1119,6 +1119,7 @@ async def obtener_metricas_en_vivo(
             ),
             "handshake_configured": bool(os.getenv("APP_HANDSHAKE_SECRET", "").strip()),
             "review_demo_configured": bool(os.getenv("REVIEW_PRO_EMAILS", "").strip()),
+            "promo_lanzamiento_activa": is_launch_promo_active(),
             "free_bhe_limit": _env_int("FREE_MONTHLY_BHE_LIMIT", 3, minimum=1),
             "tasa_retencion_vigente": _tasa_retencion_actual(),
         },

@@ -643,6 +643,14 @@ nav {
     color: var(--muted);
 }
 
+.price-strike {
+    font-size: 1rem;
+    font-weight: 600;
+    color: var(--muted);
+    text-decoration: line-through;
+    margin-right: 6px;
+}
+
 .price-note {
     font-size: 0.88rem;
     color: var(--success);
