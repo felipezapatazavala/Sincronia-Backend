@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Política de Privacidad | Sincronía</title>
-    <meta name="description" content="Política de Privacidad de Sincronía: cómo protegemos tus datos clínicos locales, iCloud privado, Keychain SII, envío de PDF y verificación StoreKit 2.">
+    <meta name="description" content="Política de Privacidad de Sincronía: cómo protegemos tus datos locales, iCloud privado, Cuenta Sincronía opcional (iOS, Web y Android), Keychain SII y suscripciones.">
     <link rel="canonical" href="https://appsincronia.cl/privacidad">
     <link rel="icon" type="image/png" href="/assets/favicon.png">
     <link rel="apple-touch-icon" href="/assets/sincronia-icon.png">
@@ -36,14 +36,14 @@
     <section class="legal-hero">
         <div class="container">
             <h1>Política de Privacidad</h1>
-            <p class="legal-meta">Sincronía (iOS / iPadOS • Bundle ID <code>com.felipe.consulta360</code>) • Última actualización: 13 de noviembre de 2026</p>
+            <p class="legal-meta">Sincronía (iOS / iPadOS • Bundle ID <code>com.felipe.consulta360</code> • Sincronía Web y Android) • Última actualización: 26 de noviembre de 2026</p>
         </div>
     </section>
 
     <main class="legal-wrapper">
         <article class="legal-card">
             <div class="legal-callout">
-                <strong>Resumen ejecutivo:</strong> Tus datos clínicos y fichas de pacientes pertenecen solo a ti. Se almacenan en tu dispositivo y en tu iCloud privado; <strong>nunca vendemos datos, nunca mostramos publicidad ni realizamos rastreo entre aplicaciones o sitios web</strong>.
+                <strong>Resumen ejecutivo:</strong> Tus datos clínicos y fichas de pacientes pertenecen solo a ti. En iOS/iPadOS operan localmente y en tu iCloud privado; únicamente si decides activar e iniciar sesión en tu <strong>Cuenta Sincronía</strong>, respaldamos y sincronizamos de forma cifrada (HTTPS/TLS) tus datos operativos para acceder desde <strong>Sincronía Web</strong> y otros dispositivos. <strong>Nunca vendemos datos, nunca mostramos publicidad ni realizamos rastreo entre aplicaciones o sitios web</strong>.
             </div>
 
             <h2>1. Responsable del Tratamiento</h2>
@@ -61,9 +61,14 @@
                 </thead>
                 <tbody>
                     <tr>
-                        <td><strong>Datos clínicos y de consulta</strong> (pacientes, apoderados, agenda, sesiones, pagos, notas, foto de perfil)</td>
+                        <td><strong>Datos clínicos y de consulta locales</strong> (pacientes, apoderados, agenda, sesiones, pagos, notas, foto de perfil)</td>
                         <td>Localmente en tu iPhone/iPad (<strong>SwiftData</strong>) y, si tienes iCloud activo, en tu contenedor privado de <strong>Apple iCloud (CloudKit)</strong>.</td>
-                        <td>Operación de tu agenda, control de cobros y respaldo personal entre tus dispositivos Apple. El desarrollador no tiene acceso a esta base clínica.</td>
+                        <td>Operación de tu agenda, control de cobros y respaldo personal entre tus dispositivos Apple, incluso sin conexión o sin cuenta en la nube.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Cuenta Sincronía (opcional — multidispositivo)</strong> (correo electrónico, nombre, ID de usuario, perfil de consulta, pacientes, citas, bloqueos, pagos y PDF de BHE)</td>
+                        <td>En la infraestructura en la nube de Sincronía (base de datos aislada por cuenta, transmitida exclusivamente mediante cifrado <strong>HTTPS/TLS</strong>), solo si creas cuenta o inicias sesión para usar Sincronía Web / Android.</td>
+                        <td>Sincronizar tu consulta y documentos entre iOS, Sincronía Web y Android; enviar códigos de verificación temporal (OTP) por correo o autenticar con Google Sign-In; y reflejar tu estado de suscripción unificado.</td>
                     </tr>
                     <tr>
                         <td><strong>Clave Tributaria del SII</strong></td>
@@ -88,14 +93,14 @@
             <ul>
                 <li>Tu Clave Tributaria viaja cifrada mediante TLS hacia el servidor de automatización y se utiliza exclusivamente en memoria RAM durante el flujo de esa solicitud.</li>
                 <li>La clave <strong>nunca</strong> se guarda en archivos, bases de datos, copias de seguridad del servidor ni registros (logs) técnicos.</li>
-                <li>No almacenamos ni indexamos el cuerpo clínico de tus atenciones en servidores comerciales.</li>
+                <li>Si no activas una Cuenta Sincronía, no almacenamos tus fichas ni agenda en servidores externos. Si decides activar la sincronización multidispositivo, tus datos permanecen asociados exclusivamente a tu sesión autenticada para operar la app, sin fines publicitarios ni cesión a terceros.</li>
             </ul>
 
             <h2>4. Envío de Correos Electrónicos (Comprobantes BHE)</h2>
             <p>Cuando solicitas despachar automáticamente la boleta oficial en PDF al paciente o apoderado (con copia opcional a tu correo), los datos mínimos del comprobante se transmiten al servicio de correo autorizado configurado en el servidor (<strong>Gmail vía Google Apps Script</strong> o proveedor SMTP/transaccional compatible, con dirección de respuesta hacia tu correo profesional). Si el servicio automático no está activo o alcanza su cuota diaria, la app conserva el PDF oficial en tu dispositivo para que puedas enviarlo directamente desde tu aplicación de Mail, Gmail o WhatsApp.</p>
 
-            <h2>5. Pagos, Suscripciones y StoreKit 2</h2>
-            <p>Todos los pagos de <strong>Sincronía PRO</strong> se procesan exclusivamente a través del sistema oficial In-App Purchase de <strong>Apple App Store (StoreKit 2)</strong>. Sincronía no recopila, procesa ni almacena números de tarjetas de crédito ni datos bancarios. El servidor recibe únicamente el token criptográfico de transacción emitido por Apple (JWS) para verificar la vigencia de tu plan.</p>
+            <h2>5. Pagos, Suscripciones y Sincronía PRO</h2>
+            <p>En <strong>iOS y iPadOS</strong>, las compras dentro de la app de <strong>Sincronía PRO</strong> se procesan exclusivamente mediante el sistema oficial In-App Purchase de <strong>Apple App Store (StoreKit 2)</strong>; el servidor recibe únicamente el token criptográfico de transacción firmado por Apple (JWS) para verificar la vigencia de tu plan y, si vinculaste una Cuenta Sincronía, habilitar ese mismo acceso PRO en Sincronía Web u otros dispositivos. En <strong>Sincronía Web</strong> y <strong>Android</strong>, las suscripciones también pueden gestionarse mediante <strong>Mercado Pago</strong> o <strong>Google Play Billing</strong>. Sincronía nunca recopila ni almacena números de tarjetas de crédito ni claves bancarias.</p>
 
             <h2>6. Cero Publicidad y Cero Rastreo (Tracking)</h2>
             <ul>
@@ -106,7 +111,8 @@
 
             <h2>7. Seguridad, Retención y Tus Derechos</h2>
             <ul>
-                <li><strong>Control local total:</strong> Puedes eliminar todos tus pacientes desde la pestaña <em>Mi Consulta → Vaciar Directorio de Pacientes</em> o borrando la aplicación y sus respaldos en iCloud.</li>
+                <li><strong>Control local total:</strong> Puedes eliminar todos tus pacientes locales en iOS desde la pestaña <em>Mi Consulta → Vaciar Directorio de Pacientes</em>, o borrando la aplicación y sus respaldos en iCloud.</li>
+                <li><strong>Eliminación inmediata de Cuenta Sincronía (nube):</strong> Si activaste sincronización multidispositivo, puedes eliminar de forma inmediata e irreversible tu cuenta y todos los datos almacenados en la nube desde la app (en iOS: <em>Mi Consulta → Cuenta Sincronía → Eliminar cuenta en la nube</em>; en Web/Android: <em>Mi Consulta → Eliminar mi cuenta y datos</em>) o siguiendo las instrucciones en <a href="/eliminar-cuenta">appsincronia.cl/eliminar-cuenta</a>.</li>
                 <li><strong>Registros técnicos de servicio:</strong> Las claves de idempotencia expiran automáticamente tras completar el flujo de emisión, y los contadores mensuales se limitan a registros numéricos/técnicos indispensables para operar las cuotas y prevenir abuso.</li>
                 <li><strong>Derechos de acceso, rectificación y supresión:</strong> Puedes ejercer en cualquier momento tus derechos conforme a la legislación chilena enviando tu solicitud a través de nuestro <a href="/soporte#soporte">Formulario de Soporte</a> (seleccionando el motivo <em>Privacidad y Datos</em>).</li>
             </ul>
