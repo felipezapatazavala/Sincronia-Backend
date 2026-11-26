@@ -13,7 +13,7 @@ from typing import Literal, Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from email_service import enviar_boleta_por_correo, enviar_consulta_soporte, enviar_correo_prueba
@@ -62,12 +62,20 @@ _DEFAULT_CORS_ORIGINS = [
     "http://localhost",
     "https://localhost",
     "capacitor://localhost",
+    "https://appsincronia.cl",
+    "https://www.appsincronia.cl",
+    "https://sincronia-web-backend-production.up.railway.app",
     "https://sincronia-bhe-backend-production.up.railway.app",
 ]
 _env_cors = [o.strip() for o in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+_allowed_cors = (
+    list(dict.fromkeys([*_env_cors, "https://appsincronia.cl", "https://www.appsincronia.cl"]))
+    if _env_cors
+    else _DEFAULT_CORS_ORIGINS
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_env_cors or _DEFAULT_CORS_ORIGINS,
+    allow_origins=_allowed_cors,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Idempotency-Key", "X-API-Key", "X-Admin-Key"],
@@ -142,6 +150,13 @@ def reset_runtime_state(db_path: Optional[str] = None, web_db_target: Optional[s
 
 @app.middleware("http")
 async def _security_headers_middleware(request: Request, call_next):
+    raw_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0]
+    host = raw_host.split(":")[0].strip().lower()
+    if request.method in ("GET", "HEAD") and host == "www.appsincronia.cl" and request.url.path != "/health":
+        target = f"https://appsincronia.cl{request.url.path}"
+        if request.url.query:
+            target = f"{target}?{request.url.query}"
+        return RedirectResponse(url=target, status_code=301)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")

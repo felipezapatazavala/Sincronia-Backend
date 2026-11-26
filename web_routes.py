@@ -1180,7 +1180,7 @@ def build_web_router(
                 detail="Mercado Pago aún no está configurado en Railway (falta MERCADOPAGO_ACCESS_TOKEN).",
             )
         plan = PRO_PLANS[req.planId]
-        public_url = os.getenv("APP_PUBLIC_URL", "https://sincronia-web-backend-production.up.railway.app").rstrip("/")
+        public_url = os.getenv("APP_PUBLIC_URL", "https://appsincronia.cl").rstrip("/")
         web_app_url = (os.getenv("WEB_APP_URL", "").strip() or f"{public_url}/app").rstrip("/")
         body = {
             "items": [
