@@ -678,6 +678,276 @@ class TestWebAndAndroidApi(unittest.TestCase):
             redeem_disabled = self.client.post("/api/v1/web/billing/promo/redeem", headers=h3, json={"code": "IGVIP"})
             self.assertEqual(redeem_disabled.status_code, 410)
 
+    def test_otp_email_code_y_unificacion_con_google_y_password(self):
+        sent_codes: list[tuple[str, str]] = []
+
+        async def fake_send_code(destinatario: str, codigo: str, expiracion_minutos: int = 15, client=None):
+            sent_codes.append((destinatario, codigo))
+            return True, "ok"
+
+        with patch.dict(os.environ, self.env, clear=False):
+            with patch("web_routes.enviar_codigo_acceso_email", fake_send_code):
+                # 1. Usuario creado en Web vía Google (sin contraseña)
+                google_acc = main.get_web_store().upsert_google_account(
+                    email="camila.google@consulta.cl",
+                    google_sub="sub-google-999",
+                    full_name="Dra. Camila Google",
+                )
+                self.assertFalse(google_acc.has_password)
+
+                # Login con clave debe dar guía clara si aún no define contraseña
+                r_no_pw = self.client.post(
+                    "/api/v1/web/auth/login",
+                    json={"email": "camila.google@consulta.cl", "password": "Cualquiera123"},
+                )
+                self.assertEqual(r_no_pw.status_code, 401)
+                self.assertIn("código", r_no_pw.json()["detail"].lower())
+
+                # Solicitar código OTP en iOS con ese mismo correo
+                r_req = self.client.post(
+                    "/api/v1/web/auth/email-code/request",
+                    json={"email": "camila.google@consulta.cl"},
+                )
+                self.assertEqual(r_req.status_code, 200, r_req.text)
+                self.assertEqual(len(sent_codes), 1)
+                otp_code = sent_codes[0][1]
+
+                # Cooldown anti-spam
+                r_cool = self.client.post(
+                    "/api/v1/web/auth/email-code/request",
+                    json={"email": "camila.google@consulta.cl"},
+                )
+                self.assertEqual(r_cool.status_code, 429)
+
+                # Código inválido -> 401
+                r_bad = self.client.post(
+                    "/api/v1/web/auth/email-code/verify",
+                    json={"email": "camila.google@consulta.cl", "code": "000000" if otp_code != "000000" else "111111"},
+                )
+                self.assertEqual(r_bad.status_code, 401)
+
+                # Código correcto -> mismo user_id unificado
+                r_ok = self.client.post(
+                    "/api/v1/web/auth/email-code/verify",
+                    json={"email": "camila.google@consulta.cl", "code": otp_code},
+                )
+                self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                body = r_ok.json()
+                self.assertEqual(body["account"]["userId"], google_acc.user_id)
+                self.assertFalse(body["account"]["hasPassword"])
+                headers = {"Authorization": f"Bearer {body['access_token']}"}
+
+                # Define contraseña para entrar también con email+clave
+                r_setpw = self.client.post(
+                    "/api/v1/web/auth/password",
+                    headers=headers,
+                    json={"newPassword": "MiClaveNueva123"},
+                )
+                self.assertEqual(r_setpw.status_code, 200, r_setpw.text)
+                self.assertTrue(r_setpw.json()["hasPassword"])
+
+                r_login_pw = self.client.post(
+                    "/api/v1/web/auth/login",
+                    json={"email": "camila.google@consulta.cl", "password": "MiClaveNueva123"},
+                )
+                self.assertEqual(r_login_pw.status_code, 200)
+                self.assertEqual(r_login_pw.json()["account"]["userId"], google_acc.user_id)
+
+                # Cuenta nueva creada directo vía OTP
+                r_new_req = self.client.post(
+                    "/api/v1/web/auth/email-code/request",
+                    json={"email": "nuevo.ios@consulta.cl", "fullName": "Dr. Nuevo iOS"},
+                )
+                self.assertEqual(r_new_req.status_code, 200)
+                r_new_ver = self.client.post(
+                    "/api/v1/web/auth/email-code/verify",
+                    json={"email": "nuevo.ios@consulta.cl", "code": sent_codes[-1][1]},
+                )
+                self.assertEqual(r_new_ver.status_code, 200)
+                self.assertEqual(r_new_ver.json()["account"]["fullName"], "Dr. Nuevo iOS")
+
+    def test_sync_bidireccional_ios_web_y_eliminaciones(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            reg = self._register("sync@consulta.cl", "Dra. Sync")
+            self.assertEqual(reg.status_code, 200)
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+            # En Web ya existe un bloqueo y un pago con PDF emitido
+            pac_web = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"id": "AAAAAAAA-1111-1111-1111-111111111111", "nombre": "Paciente Web", "valorSesion": 42000},
+            ).json()
+            blk_web = self.client.post(
+                "/api/v1/web/blocks",
+                headers=headers,
+                json={"id": "BBBBBBBB-1111-1111-1111-111111111111", "fechaInicio": "2026-11-26T13:00:00Z", "duracionMinutos": 60, "motivo": "Almuerzo"},
+            ).json()
+            main.get_web_store().upsert_payment(
+                reg.json()["account"]["userId"],
+                {
+                    "id": "PPPPPPPP-1111-1111-1111-111111111111",
+                    "pacienteID": pac_web["id"],
+                    "nombrePaciente": "Paciente Web",
+                    "fecha": "2026-11-25T15:00:00Z",
+                    "monto": 42000,
+                    "boletaEmitida": True,
+                    "folioBoleta": 77,
+                    "montoBruto": 42000,
+                    "retencionSII": 6405,
+                    "pdfBase64": "JVBERi0xLjQK",
+                },
+            )
+
+            # iPhone hace primer sync inicial con un paciente iOS + cita iOS + el pago viejo sin boleta
+            t_sync_1 = time.time() - 5
+            s1 = self.client.post(
+                "/api/v1/web/sync",
+                headers=headers,
+                json={
+                    "isInitialSync": True,
+                    "profile": {
+                        "profesional": {"nombre": "Dra. Sync iOS", "rutSII": "16.890.421-5"},
+                        "glosasBoleta": {"prestacionPersonalizada": "PSICOTERAPIA"},
+                        "updatedAt": time.time(),
+                    },
+                    "patients": [
+                        {
+                            "id": "CCCCCCCC-2222-2222-2222-222222222222",
+                            "nombre": "Paciente iPhone",
+                            "valorSesion": 38000,
+                            "modalidad": "Online",
+                            "updatedAt": t_sync_1,
+                        }
+                    ],
+                    "appointments": [
+                        {
+                            "id": "DDDDDDDD-2222-2222-2222-222222222222",
+                            "pacienteID": "CCCCCCCC-2222-2222-2222-222222222222",
+                            "nombrePaciente": "Paciente iPhone",
+                            "fecha": "2026-11-26T16:00:00Z",
+                            "duracion": 50,
+                            "modalidad": "Online",
+                            "estado": "Agendada",
+                            "updatedAt": t_sync_1,
+                        }
+                    ],
+                    "payments": [
+                        {
+                            "id": "PPPPPPPP-1111-1111-1111-111111111111",
+                            "pacienteID": pac_web["id"],
+                            "nombrePaciente": "Paciente Web",
+                            "fecha": "2026-11-25T15:00:00Z",
+                            "monto": 42000,
+                            "boletaEmitida": False,
+                            "updatedAt": time.time() + 2,
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(s1.status_code, 200, s1.text)
+            d1 = s1.json()
+            self.assertEqual(len(d1["patients"]), 2)
+            self.assertEqual(len(d1["blocks"]), 1)
+            self.assertEqual(d1["profile"]["profesional"]["rutSII"], "16.890.421-5")
+            # Protección inicial: no pisa boleta ya emitida ni borra PDF guardado
+            pay_merged = next(p for p in d1["payments"] if p["id"] == "PPPPPPPP-1111-1111-1111-111111111111")
+            self.assertTrue(pay_merged["boletaEmitida"])
+            self.assertEqual(pay_merged["folioBoleta"], 77)
+            self.assertTrue(pay_merged["tienePdfGuardado"])
+
+            last_srv_time = d1["serverTime"]
+
+            # Web edita la cita de iPhone -> Realizada y borra el bloqueo
+            time.sleep(0.02)
+            self.client.put(
+                "/api/v1/web/appointments/DDDDDDDD-2222-2222-2222-222222222222",
+                headers=headers,
+                json={
+                    "pacienteID": "CCCCCCCC-2222-2222-2222-222222222222",
+                    "nombrePaciente": "Paciente iPhone",
+                    "fecha": "2026-11-26T16:00:00Z",
+                    "duracion": 50,
+                    "modalidad": "Online",
+                    "estado": "Realizada",
+                },
+            )
+            self.client.delete(f"/api/v1/web/blocks/{blk_web['id']}", headers=headers)
+
+            # iPhone sincroniza de vuelta: recibe estado Realizada y tombstone del bloqueo sin resucitarlo
+            s2 = self.client.post(
+                "/api/v1/web/sync",
+                headers=headers,
+                json={
+                    "lastSyncAt": last_srv_time,
+                    "isInitialSync": False,
+                    "profileChanged": False,
+                    "blocks": [
+                        {
+                            "id": blk_web["id"],
+                            "fechaInicio": "2026-11-26T13:00:00Z",
+                            "duracionMinutos": 60,
+                            "motivo": "Almuerzo",
+                            "updatedAt": last_srv_time - 2,
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(s2.status_code, 200, s2.text)
+            d2 = s2.json()
+            self.assertEqual(d2["appointments"][0]["estado"], "Realizada")
+            self.assertEqual(d2["blocks"], [])
+            self.assertEqual([x["id"] for x in d2["deletions"]["blocks"]], [blk_web["id"]])
+
+    def test_apple_storekit_sync_desbloquea_pro_en_web_y_evita_duplicacion(self):
+        import base64
+        import json
+
+        def _b64u(obj: dict) -> str:
+            raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+        fake_jws = (
+            _b64u({"alg": "ES256"})
+            + "."
+            + _b64u({
+                "environment": "Xcode",
+                "bundleId": "com.felipe.consulta360",
+                "productId": "com.felipe.consulta360.pro.anual",
+                "originalTransactionId": "orig-apple-tx-999",
+                "transactionId": "tx-apple-999",
+                "expiresDate": int((time.time() + 86400 * 30) * 1000),
+            })
+            + ".fakesig"
+        )
+
+        with patch.dict(os.environ, {**self.env, "ALLOW_XCODE_STOREKIT_TEST": "true"}, clear=False):
+            t1 = self._register("iospro@consulta.cl", "Dra. Apple PRO").json()["access_token"]
+            t2 = self._register("otro@consulta.cl", "Otro Usuario").json()["access_token"]
+
+            r1 = self.client.post(
+                "/api/v1/web/billing/apple/sync",
+                headers={"Authorization": f"Bearer {t1}"},
+                json={"storekitTransactions": [fake_jws]},
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            b1 = r1.json()
+            self.assertTrue(b1["appleProSynced"])
+            self.assertEqual(b1["account"]["plan"], "pro")
+            self.assertEqual(b1["account"]["planSource"], "apple_storekit")
+            self.assertIsNone(b1["quota"]["limit"])
+
+            # Otro usuario distinto no puede apropiarse del mismo originalTransactionId activo
+            r2 = self.client.post(
+                "/api/v1/web/billing/apple/sync",
+                headers={"Authorization": f"Bearer {t2}"},
+                json={"storekitTransactions": [fake_jws]},
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+            b2 = r2.json()
+            self.assertFalse(b2["appleProSynced"])
+            self.assertEqual(b2["account"]["plan"], "free")
+
 
 if __name__ == "__main__":
     unittest.main()

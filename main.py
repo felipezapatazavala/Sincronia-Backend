@@ -1056,7 +1056,13 @@ async def estado_cuenta(
     x_admin_key: Optional[str] = Header(default=None),
 ):
     store = get_store()
-    principal = autenticar_bhe(store, x_api_key=x_api_key, authorization=authorization, x_admin_key=x_admin_key)
+    principal = autenticar_bhe(
+        store,
+        x_api_key=x_api_key,
+        authorization=authorization,
+        x_admin_key=x_admin_key,
+        web_store=get_web_store(),
+    )
     client_ip = extraer_ip_cliente(request)
     rate_res = _exigir_rate_limit_api(principal, client_ip)
     for k, v in headers_rate_limit(rate_res).items():
@@ -1091,7 +1097,13 @@ async def emitir_bhe(
     x_idempotency_key: Optional[str] = Header(default=None),
 ):
     store = get_store()
-    principal = autenticar_bhe(store, x_api_key=x_api_key, authorization=authorization, x_admin_key=x_admin_key)
+    principal = autenticar_bhe(
+        store,
+        x_api_key=x_api_key,
+        authorization=authorization,
+        x_admin_key=x_admin_key,
+        web_store=get_web_store(),
+    )
     rut_emisor_fmt = _validar_rut_emisor_str(req.rut_emisor)
     rate_res = _exigir_rate_limit_usuario_y_bhe(principal, extraer_ip_cliente(request), rut_emisor_fmt)
     for k, v in headers_rate_limit(rate_res).items():
@@ -1112,7 +1124,13 @@ async def emitir_bhe_async(
     x_idempotency_key: Optional[str] = Header(default=None),
 ):
     store = get_store()
-    principal = autenticar_bhe(store, x_api_key=x_api_key, authorization=authorization, x_admin_key=x_admin_key)
+    principal = autenticar_bhe(
+        store,
+        x_api_key=x_api_key,
+        authorization=authorization,
+        x_admin_key=x_admin_key,
+        web_store=get_web_store(),
+    )
     _sanitizar_campos_emision(req)
     rut_emisor_fmt, _ = _validar_ruts_request(req)
     _resolver_correos(req)
@@ -1191,7 +1209,13 @@ async def estado_job_bhe(
     x_admin_key: Optional[str] = Header(default=None),
 ):
     store = get_store()
-    principal = autenticar_bhe(store, x_api_key=x_api_key, authorization=authorization, x_admin_key=x_admin_key)
+    principal = autenticar_bhe(
+        store,
+        x_api_key=x_api_key,
+        authorization=authorization,
+        x_admin_key=x_admin_key,
+        web_store=get_web_store(),
+    )
     rate_res = _exigir_rate_limit_api(principal, extraer_ip_cliente(request))
     for k, v in headers_rate_limit(rate_res).items():
         response.headers[k] = v
@@ -1244,7 +1268,13 @@ async def anular_bhe(
     x_admin_key: Optional[str] = Header(default=None),
 ):
     store = get_store()
-    principal = autenticar_bhe(store, x_api_key=x_api_key, authorization=authorization, x_admin_key=x_admin_key)
+    principal = autenticar_bhe(
+        store,
+        x_api_key=x_api_key,
+        authorization=authorization,
+        x_admin_key=x_admin_key,
+        web_store=get_web_store(),
+    )
     rut_emisor_fmt = _validar_rut_emisor_str(req.rut_emisor)
     rate_res = _exigir_rate_limit_usuario_y_bhe(principal, extraer_ip_cliente(request), rut_emisor_fmt)
     for k, v in headers_rate_limit(rate_res).items():

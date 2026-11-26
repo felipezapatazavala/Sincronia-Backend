@@ -12,6 +12,7 @@ import httpx
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from email_service import enviar_codigo_acceso_email
 from google_play_billing import GooglePlayBillingError, verify_and_acknowledge_subscription
 from rate_limiter import SlidingWindowRateLimiter, exigir_rate_limit, extraer_ip_cliente, headers_rate_limit
 from rut_utils import es_rut_valido, formatear_rut_api
@@ -23,7 +24,8 @@ from security import (
     limpiar_y_validar_texto_linea,
     validar_email_opcional,
 )
-from web_store import PromoCodeError, WebAccountRecord, WebStore
+from storekit_verifier import seleccionar_mejor_entitlement
+from web_store import AuthCodeError, PromoCodeError, WebAccountRecord, WebStore
 
 PRO_PLANS = {
     "mensual": {
@@ -82,6 +84,39 @@ class LoginRequest(BaseModel):
 
 class GoogleAuthRequest(BaseModel):
     idToken: str = Field(min_length=20, max_length=8192)
+
+
+class EmailCodeRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    fullName: str = Field(default="", max_length=160)
+
+
+class EmailCodeVerifyRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    code: str = Field(min_length=4, max_length=12)
+    fullName: str = Field(default="", max_length=160)
+
+
+class SetPasswordRequest(BaseModel):
+    currentPassword: Optional[str] = Field(default=None, max_length=128)
+    newPassword: str = Field(min_length=8, max_length=128)
+
+
+class AppleSyncRequest(BaseModel):
+    storekitTransactions: list[str] = Field(default_factory=list, max_length=20)
+
+
+class WorkspaceSyncRequest(BaseModel):
+    lastSyncAt: Optional[float] = None
+    isInitialSync: bool = False
+    profileChanged: bool = True
+    profile: Optional[dict[str, Any]] = None
+    patients: list[dict[str, Any]] = Field(default_factory=list)
+    appointments: list[dict[str, Any]] = Field(default_factory=list)
+    blocks: list[dict[str, Any]] = Field(default_factory=list)
+    payments: list[dict[str, Any]] = Field(default_factory=list)
+    deletions: Optional[dict[str, list[dict[str, Any]]]] = None
+    storekitTransactions: list[str] = Field(default_factory=list, max_length=20)
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -316,6 +351,7 @@ def build_web_router(
         profile_bundle = web_store.get_profile(account.user_id)
         rut_sii = profile_bundle["profesional"].get("rutSII", "")
         rut_fmt = formatear_rut_api(rut_sii) if rut_sii and es_rut_valido(rut_sii) else ""
+        effective_web_ttl = _env_int("WEB_JWT_TTL_SECONDS", max(jwt_ttl_seconds, 30 * 86400))
         token, expires_at = crear_jwt_sesion(
             user_id=account.user_id,
             device_id=account.device_scope_id,
@@ -323,7 +359,7 @@ def build_web_router(
             plan=account.plan,
             plan_expires_at=account.plan_expires_at,
             secret=_jwt_secret(),
-            ttl_seconds=jwt_ttl_seconds,
+            ttl_seconds=effective_web_ttl,
         )
         free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
         quota = store.get_quota_status(
@@ -341,6 +377,7 @@ def build_web_router(
                 "userId": account.user_id,
                 "email": account.email,
                 "fullName": account.full_name,
+                "hasPassword": account.has_password,
                 "plan": quota.plan,
                 "planProductId": account.plan_product_id,
                 "planSource": account.plan_source,
@@ -380,6 +417,23 @@ def build_web_router(
         for k, v in headers_rate_limit(rate_res).items():
             response.headers[k] = v
         return principal, account
+
+    def _apply_apple_transactions(
+        account: WebAccountRecord,
+        transactions: list[str],
+        web_store: WebStore,
+    ) -> tuple[WebAccountRecord, bool]:
+        if not transactions:
+            return account, False
+        expected_bundle = os.getenv("APPLE_BUNDLE_ID", "com.felipe.consulta360").strip() or "com.felipe.consulta360"
+        entitlement = seleccionar_mejor_entitlement(
+            transactions,
+            expected_bundle_id=expected_bundle,
+        )
+        if entitlement is None:
+            return account, False
+        updated, synced = web_store.sync_apple_entitlement(account.user_id, entitlement)
+        return (updated or account), synced
 
     # --- Auth Endpoints ---
     @router.post("/auth/register")
@@ -426,6 +480,11 @@ def build_web_router(
         web_store = get_web_store()
         account = web_store.authenticate_email(email_clean, req.password)
         if account is None:
+            if web_store.email_without_password_exists(email_clean):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Esta cuenta se creó con Google o sin contraseña. Entra usando 'Código al correo' o 'Continuar con Google'.",
+                )
             raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos.")
         return _serialize_session_payload(account, get_store(), web_store)
 
@@ -464,6 +523,87 @@ def build_web_router(
             full_name=str(info.get("name") or "").strip(),
         )
         return _serialize_session_payload(account, get_store(), get_web_store())
+
+    @router.post("/auth/email-code/request")
+    async def request_web_email_code(req: EmailCodeRequest, request: Request, response: Response):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"web_otp_req:{client_ip}",
+            limit=_env_int("RATE_LIMIT_OTP_REQ_PER_5MIN", 8),
+            window_seconds=300,
+            mensaje="Demasiadas solicitudes de código desde esta red. Intenta en unos minutos.",
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        email_clean = validar_email_opcional(req.email, "email")
+        if not email_clean:
+            raise HTTPException(status_code=422, detail="Ingresa un correo electrónico válido.")
+        full_name = limpiar_y_validar_texto_linea(req.fullName, "fullName")
+
+        web_store = get_web_store()
+        try:
+            code = web_store.create_email_code(email_clean, full_name=full_name)
+        except AuthCodeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        ok, detail = await enviar_codigo_acceso_email(destinatario=email_clean, codigo=code, expiracion_minutos=15)
+        if not ok:
+            raise HTTPException(
+                status_code=503,
+                detail=f"No pudimos enviar el código al correo en este momento ({detail}).",
+            )
+        return {
+            "ok": True,
+            "email": email_clean,
+            "expiresInMinutes": 15,
+            "mensaje": f"Enviamos un código de 6 dígitos a {email_clean}.",
+        }
+
+    @router.post("/auth/email-code/verify")
+    async def verify_web_email_code(req: EmailCodeVerifyRequest, request: Request, response: Response):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"web_auth:{client_ip}",
+            limit=_env_int("RATE_LIMIT_AUTH_PER_5MIN", 20),
+            window_seconds=300,
+            mensaje="Demasiados intentos de verificación desde esta red.",
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        email_clean = validar_email_opcional(req.email, "email")
+        if not email_clean:
+            raise HTTPException(status_code=422, detail="Ingresa un correo electrónico válido.")
+        full_name = limpiar_y_validar_texto_linea(req.fullName, "fullName")
+
+        web_store = get_web_store()
+        try:
+            account = web_store.verify_email_code(email_clean, req.code, full_name=full_name)
+        except AuthCodeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return _serialize_session_payload(account, get_store(), web_store)
+
+    @router.post("/auth/password")
+    async def set_web_password(
+        req: SetPasswordRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        try:
+            updated = web_store.set_account_password(
+                user_id=account.user_id,
+                new_password=req.newPassword,
+                current_password=req.currentPassword,
+            )
+        except AuthCodeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {"ok": True, "hasPassword": updated.has_password}
 
     @router.get("/auth/me")
     async def web_me(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
@@ -921,6 +1061,58 @@ def build_web_router(
         if "pacientes" not in payload and "citas" not in payload and "pagos" not in payload:
             raise HTTPException(status_code=422, detail="El archivo JSON no corresponde a un respaldo de Sincronía.")
         return get_web_store().import_ios_backup(account.user_id, payload)
+
+    @router.post("/sync")
+    async def sync_web_workspace(
+        req: WorkspaceSyncRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        account, apple_synced = _apply_apple_transactions(account, req.storekitTransactions, web_store)
+        sync_result = web_store.sync_workspace(
+            account.user_id,
+            {
+                "lastSyncAt": req.lastSyncAt,
+                "isInitialSync": req.isInitialSync,
+                "profileChanged": req.profileChanged,
+                "profile": req.profile,
+                "patients": req.patients,
+                "appointments": req.appointments,
+                "blocks": req.blocks,
+                "payments": req.payments,
+                "deletions": req.deletions or {},
+            },
+        )
+        session_payload = _serialize_session_payload(account, get_store(), web_store)
+        return {
+            **sync_result,
+            "ok": True,
+            "appleProSynced": apple_synced,
+            "access_token": session_payload["access_token"],
+            "expires_at": session_payload["expires_at"],
+            "account": session_payload["account"],
+            "quota": session_payload["quota"],
+        }
+
+    @router.post("/billing/apple/sync")
+    async def sync_apple_subscription(
+        req: AppleSyncRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        updated, synced = _apply_apple_transactions(account, req.storekitTransactions, web_store)
+        return {
+            "ok": True,
+            "activated": synced or updated.is_pro_active(),
+            "appleProSynced": synced,
+            **_serialize_session_payload(updated, get_store(), web_store),
+        }
 
     # --- Billing: Mercado Pago (Web/Windows) & Google Play (Android) ---
     @router.get("/billing/plans")

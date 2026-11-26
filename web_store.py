@@ -94,6 +94,8 @@ class WebAccountRecord:
     plan_expires_at: Optional[float]
     mp_preapproval_id: str
     play_purchase_token: str
+    has_password: bool = False
+    apple_original_tx_id: str = ""
 
     @property
     def device_scope_id(self) -> str:
@@ -115,6 +117,29 @@ class PromoCodeError(ValueError):
         super().__init__(message)
         self.status_code = status_code
         self.message = message
+
+
+class AuthCodeError(PromoCodeError):
+    """Error controlado al solicitar o verificar un código OTP de acceso por correo."""
+
+
+def _hash_otp_code(code: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.sha256(salt + code.encode("utf-8")).hexdigest()
+    return f"sha256${salt.hex()}${digest}"
+
+
+def _verify_otp_code(code: str, stored_hash: str) -> bool:
+    parts = (stored_hash or "").split("$")
+    if len(parts) != 3 or parts[0] != "sha256":
+        return False
+    try:
+        salt = bytes.fromhex(parts[1])
+    except ValueError:
+        return False
+    expected = parts[2]
+    computed = hashlib.sha256(salt + code.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(computed, expected)
 
 
 def normalize_promo_code(raw_code: str) -> str:
@@ -274,8 +299,28 @@ class WebStore:
                 plan_expires_at DOUBLE PRECISION,
                 mp_preapproval_id TEXT NOT NULL DEFAULT '',
                 play_purchase_token TEXT NOT NULL DEFAULT '',
+                apple_original_tx_id TEXT NOT NULL DEFAULT '',
                 created_at DOUBLE PRECISION NOT NULL,
                 updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_auth_codes (
+                email TEXT PRIMARY KEY,
+                code_hash TEXT NOT NULL,
+                full_name TEXT NOT NULL DEFAULT '',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                expires_at DOUBLE PRECISION NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_sync_tombstones (
+                user_id TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                deleted_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (user_id, entity_type, entity_id)
             )
             """,
             """
@@ -393,10 +438,25 @@ class WebStore:
         with self._tx() as conn:
             for stmt in statements:
                 self._exec(conn, stmt)
+            if self.is_postgres:
+                self._exec(
+                    conn,
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS apple_original_tx_id TEXT NOT NULL DEFAULT ''",
+                )
+            else:
+                cols = self._fetchall(conn, "PRAGMA table_info(web_accounts)")
+                col_names = {c.get("name") for c in cols}
+                if "apple_original_tx_id" not in col_names:
+                    self._exec(
+                        conn,
+                        "ALTER TABLE web_accounts ADD COLUMN apple_original_tx_id TEXT NOT NULL DEFAULT ''",
+                    )
 
     def reset_for_tests(self) -> None:
         with self._tx() as conn:
             for table in (
+                "web_sync_tombstones",
+                "web_auth_codes",
                 "web_promo_redemptions",
                 "web_promo_codes",
                 "web_payments",
@@ -424,6 +484,8 @@ class WebStore:
             plan_expires_at=float(pexp) if pexp is not None else None,
             mp_preapproval_id=row["mp_preapproval_id"] or "",
             play_purchase_token=row["play_purchase_token"] or "",
+            has_password=bool(str(row.get("password_hash") or "").strip()),
+            apple_original_tx_id=str(row.get("apple_original_tx_id") or ""),
         )
 
     # --- Cuentas y Auth ---
@@ -468,6 +530,12 @@ class WebStore:
             if not row or not verify_password(password, row["password_hash"] or ""):
                 return None
             return self._row_to_account(row, now)
+
+    def email_without_password_exists(self, email: str) -> bool:
+        email_clean = email.strip().lower()
+        with self._tx() as conn:
+            row = self._fetchone(conn, "SELECT password_hash FROM web_accounts WHERE email = ?", (email_clean,))
+            return bool(row is not None and not str(row.get("password_hash") or "").strip())
 
     def upsert_google_account(
         self,
@@ -558,6 +626,7 @@ class WebStore:
             if not row:
                 return False
             for table in (
+                "web_sync_tombstones",
                 "web_promo_redemptions",
                 "web_payments",
                 "web_agenda_blocks",
@@ -568,6 +637,198 @@ class WebStore:
             ):
                 self._exec(conn, f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
             return True
+
+    def create_email_code(
+        self,
+        email: str,
+        full_name: str = "",
+        ttl_seconds: int = 900,
+        cooldown_seconds: int = 45,
+        now_ts: Optional[float] = None,
+    ) -> str:
+        """Genera y almacena un código OTP de 6 dígitos para acceso sin contraseña entre dispositivos."""
+        now = now_ts if now_ts is not None else time.time()
+        email_clean = email.strip().lower()
+        name_clean = full_name.strip()
+        with self._tx() as conn:
+            self._exec(conn, "DELETE FROM web_auth_codes WHERE expires_at <= ?", (now,))
+            existing = self._fetchone(conn, "SELECT * FROM web_auth_codes WHERE email = ?", (email_clean,))
+            if existing is not None:
+                elapsed = now - float(existing["created_at"])
+                if elapsed < cooldown_seconds:
+                    wait = max(1, int(cooldown_seconds - elapsed))
+                    raise AuthCodeError(429, f"Ya enviamos un código recién. Espera {wait} s para solicitar otro.")
+
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            code_hash = _hash_otp_code(code)
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_auth_codes (email, code_hash, full_name, attempts, expires_at, created_at)
+                VALUES (?, ?, ?, 0, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    code_hash = excluded.code_hash,
+                    full_name = COALESCE(NULLIF(excluded.full_name, ''), web_auth_codes.full_name),
+                    attempts = 0,
+                    expires_at = excluded.expires_at,
+                    created_at = excluded.created_at
+                """,
+                (email_clean, code_hash, name_clean, now + ttl_seconds, now),
+            )
+            return code
+
+    def verify_email_code(
+        self,
+        email: str,
+        code: str,
+        full_name: str = "",
+        now_ts: Optional[float] = None,
+    ) -> WebAccountRecord:
+        """Verifica código OTP de 6 dígitos y retorna la cuenta existente o crea una nueva unificada."""
+        now = now_ts if now_ts is not None else time.time()
+        email_clean = email.strip().lower()
+        code_clean = re.sub(r"\s+", "", code or "")
+        name_clean = full_name.strip()
+        if not re.fullmatch(r"\d{6}", code_clean):
+            raise AuthCodeError(422, "El código debe tener exactamente 6 dígitos.")
+
+        with self._tx() as conn:
+            row = self._fetchone(conn, "SELECT * FROM web_auth_codes WHERE email = ?", (email_clean,))
+            if row is None:
+                raise AuthCodeError(401, "No hay un código activo para este correo. Solicita uno nuevo.")
+            if float(row["expires_at"]) <= now:
+                self._exec(conn, "DELETE FROM web_auth_codes WHERE email = ?", (email_clean,))
+                raise AuthCodeError(401, "El código expiró. Solicita uno nuevo.")
+
+            attempts = int(row["attempts"]) + 1
+            if attempts > 5:
+                self._exec(conn, "DELETE FROM web_auth_codes WHERE email = ?", (email_clean,))
+                raise AuthCodeError(429, "Demasiados intentos incorrectos. Solicita un nuevo código.")
+
+            if not _verify_otp_code(code_clean, str(row["code_hash"])):
+                if attempts >= 5:
+                    self._exec(conn, "DELETE FROM web_auth_codes WHERE email = ?", (email_clean,))
+                    raise AuthCodeError(429, "Demasiados intentos incorrectos. Solicita un nuevo código.")
+                self._exec(conn, "UPDATE web_auth_codes SET attempts = ? WHERE email = ?", (attempts, email_clean))
+                raise AuthCodeError(401, "Código de verificación incorrecto.")
+
+            effective_name = name_clean or str(row.get("full_name") or "").strip()
+            self._exec(conn, "DELETE FROM web_auth_codes WHERE email = ?", (email_clean,))
+
+            acc = self._fetchone(conn, "SELECT * FROM web_accounts WHERE email = ?", (email_clean,))
+            if acc is not None:
+                final_name = acc["full_name"] or effective_name
+                if final_name != (acc["full_name"] or ""):
+                    self._exec(
+                        conn,
+                        "UPDATE web_accounts SET full_name = ?, updated_at = ? WHERE user_id = ?",
+                        (final_name, now, acc["user_id"]),
+                    )
+                self._ensure_profile_row(conn, acc["user_id"], nombre=final_name, correo=email_clean, now=now)
+                refreshed = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (acc["user_id"],))
+                assert refreshed is not None
+                return self._row_to_account(refreshed, now)
+
+            user_id = f"web_{uuid.uuid4().hex}"
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_accounts (
+                    user_id, email, password_hash, google_sub, full_name,
+                    plan, plan_product_id, plan_source, plan_expires_at,
+                    mp_preapproval_id, play_purchase_token, apple_original_tx_id,
+                    created_at, updated_at
+                ) VALUES (?, ?, '', '', ?, 'free', '', 'free', NULL, '', '', '', ?, ?)
+                """,
+                (user_id, email_clean, effective_name, now, now),
+            )
+            self._ensure_profile_row(conn, user_id, nombre=effective_name, correo=email_clean, now=now)
+            created = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+            assert created is not None
+            return self._row_to_account(created, now)
+
+    def set_account_password(
+        self,
+        user_id: str,
+        new_password: str,
+        current_password: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> WebAccountRecord:
+        """Define o actualiza la contraseña de una cuenta (permite a cuentas Google/OTP activar contraseña)."""
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            row = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+            if not row:
+                raise AuthCodeError(404, "Cuenta no encontrada.")
+            stored_hash = str(row.get("password_hash") or "").strip()
+            if stored_hash:
+                if not current_password or not verify_password(current_password, stored_hash):
+                    raise AuthCodeError(401, "La contraseña actual es incorrecta.")
+            new_hash = hash_password(new_password)
+            self._exec(
+                conn,
+                "UPDATE web_accounts SET password_hash = ?, updated_at = ? WHERE user_id = ?",
+                (new_hash, now, user_id),
+            )
+            updated = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+            assert updated is not None
+            return self._row_to_account(updated, now)
+
+    def sync_apple_entitlement(
+        self,
+        user_id: str,
+        entitlement: Any,
+        now_ts: Optional[float] = None,
+    ) -> tuple[Optional[WebAccountRecord], bool]:
+        """Vincula un recibo PRO verificado de App Store (StoreKit 2) a la cuenta web unificada."""
+        now = now_ts if now_ts is not None else time.time()
+        orig_tx = str(getattr(entitlement, "original_transaction_id", "") or "").strip()
+        product_id = str(getattr(entitlement, "product_id", "") or "").strip()
+        apple_exp = getattr(entitlement, "expires_at", None)
+        with self._tx() as conn:
+            row = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+            if not row:
+                return None, False
+
+            if orig_tx:
+                holder = self._fetchone(
+                    conn,
+                    "SELECT user_id, plan, plan_expires_at FROM web_accounts WHERE apple_original_tx_id = ?",
+                    (orig_tx,),
+                )
+                if holder and holder["user_id"] != user_id:
+                    holder_exp = holder.get("plan_expires_at")
+                    holder_active = holder["plan"] == "pro" and (holder_exp is None or float(holder_exp) > now)
+                    if holder_active:
+                        return self._row_to_account(row, now), False
+
+            current = self._row_to_account(row, now)
+            # Conserva otro plan PRO vigente si expira después (o no tiene fecha de expiración)
+            if current.is_pro_active(now):
+                cur_exp = current.plan_expires_at
+                if cur_exp is None or (apple_exp is not None and cur_exp >= float(apple_exp)):
+                    if orig_tx and not current.apple_original_tx_id:
+                        self._exec(
+                            conn,
+                            "UPDATE web_accounts SET apple_original_tx_id = ?, updated_at = ? WHERE user_id = ?",
+                            (orig_tx, now, user_id),
+                        )
+                    updated = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+                    return self._row_to_account(updated, now) if updated else current, False
+
+            self._exec(
+                conn,
+                """
+                UPDATE web_accounts
+                SET plan = 'pro', plan_product_id = ?, plan_source = 'apple_storekit',
+                    plan_expires_at = ?, apple_original_tx_id = COALESCE(NULLIF(?, ''), apple_original_tx_id),
+                    updated_at = ?
+                WHERE user_id = ?
+                """,
+                (product_id, apple_exp, orig_tx, now, user_id),
+            )
+            updated = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+            return (self._row_to_account(updated, now) if updated else current), True
 
     # --- Perfil, Glosas y Plantillas ---
     def _ensure_profile_row(
@@ -648,6 +909,46 @@ class WebStore:
             )
             return {"profesional": cur_prof, "glosasBoleta": cur_glosas, "plantillasMensajes": cur_tpls}
 
+    # --- Helpers compartidos de Tombstones y Sincronización ---
+    def _clear_tombstone_tx(self, conn: Any, user_id: str, entity_type: str, entity_id: str) -> None:
+        self._exec(
+            conn,
+            "DELETE FROM web_sync_tombstones WHERE user_id = ? AND entity_type = ? AND entity_id = ?",
+            (user_id, entity_type, entity_id),
+        )
+
+    def _record_tombstone_tx(self, conn: Any, user_id: str, entity_type: str, entity_id: str, deleted_at: float) -> None:
+        self._exec(
+            conn,
+            """
+            INSERT INTO web_sync_tombstones (user_id, entity_type, entity_id, deleted_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, entity_type, entity_id) DO UPDATE SET
+                deleted_at = CASE
+                    WHEN excluded.deleted_at > web_sync_tombstones.deleted_at
+                    THEN excluded.deleted_at
+                    ELSE web_sync_tombstones.deleted_at
+                END
+            """,
+            (user_id, entity_type, entity_id, deleted_at),
+        )
+
+    def _delete_entity_tx(
+        self,
+        conn: Any,
+        *,
+        user_id: str,
+        table: str,
+        entity_type: str,
+        entity_id: str,
+        deleted_at: float,
+    ) -> bool:
+        eid = entity_id.strip().upper()
+        cur = self._exec(conn, f"DELETE FROM {table} WHERE user_id = ? AND id = ?", (user_id, eid))
+        deleted = getattr(cur, "rowcount", 0) > 0
+        self._record_tombstone_tx(conn, user_id, entity_type, eid, deleted_at)
+        return deleted
+
     # --- Pacientes ---
     def _row_to_patient(self, row: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -670,6 +971,7 @@ class WebStore:
             "nombreBoleta": row["nombre_boleta"],
             "rutBoleta": row["rut_boleta"],
             "correoBoleta": row["correo_boleta"],
+            "updatedAt": float(row["updated_at"]),
         }
 
     def list_patients(self, user_id: str) -> list[dict[str, Any]]:
@@ -681,80 +983,101 @@ class WebStore:
             )
             return [self._row_to_patient(r) for r in rows]
 
+    def _upsert_patient_tx(
+        self,
+        conn: Any,
+        user_id: str,
+        data: dict[str, Any],
+        patient_id: Optional[str],
+        now: float,
+        existing: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        pid = (patient_id or str(data.get("id") or uuid.uuid4())).upper()
+        if existing is None:
+            existing = self._fetchone(conn, "SELECT * FROM web_patients WHERE user_id = ? AND id = ?", (user_id, pid))
+        created_at = float(existing["created_at"]) if existing else now
+        f_reg = normalize_iso(data.get("fechaRegistro") or (existing["fecha_registro"] if existing else None))
+        f_prim = normalize_iso(data.get("fechaPrimeraSesion") or (existing["fecha_primera_sesion"] if existing else f_reg))
+        modalidad = data.get("modalidad", "Presencial")
+        if modalidad not in ("Presencial", "Online"):
+            modalidad = "Presencial"
+        nombre_val = str(data.get("nombre") or (existing["nombre"] if existing else "") or "Paciente").strip() or "Paciente"
+        self._exec(
+            conn,
+            """
+            INSERT INTO web_patients (
+                user_id, id, nombre, rut, direccion, adulto_responsable, telefono, correo,
+                valor_sesion, modalidad, fecha_registro, fecha_primera_sesion, es_activo,
+                es_menor_de_edad, parentesco_apoderado, telefono_apoderado,
+                boleta_a_otro, nombre_boleta, rut_boleta, correo_boleta, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, id) DO UPDATE SET
+                nombre = excluded.nombre,
+                rut = excluded.rut,
+                direccion = excluded.direccion,
+                adulto_responsable = excluded.adulto_responsable,
+                telefono = excluded.telefono,
+                correo = excluded.correo,
+                valor_sesion = excluded.valor_sesion,
+                modalidad = excluded.modalidad,
+                fecha_registro = excluded.fecha_registro,
+                fecha_primera_sesion = excluded.fecha_primera_sesion,
+                es_activo = excluded.es_activo,
+                es_menor_de_edad = excluded.es_menor_de_edad,
+                parentesco_apoderado = excluded.parentesco_apoderado,
+                telefono_apoderado = excluded.telefono_apoderado,
+                boleta_a_otro = excluded.boleta_a_otro,
+                nombre_boleta = excluded.nombre_boleta,
+                rut_boleta = excluded.rut_boleta,
+                correo_boleta = excluded.correo_boleta,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                pid,
+                nombre_val,
+                str(data.get("rut", "")).strip(),
+                str(data.get("direccion", "")).strip(),
+                str(data.get("adultoResponsable", "")).strip(),
+                str(data.get("telefono", "")).strip(),
+                str(data.get("correo", "")).strip(),
+                max(0, int(data.get("valorSesion", 35000))),
+                modalidad,
+                f_reg,
+                f_prim,
+                1 if data.get("esActivo", True) else 0,
+                1 if data.get("esMenorDeEdad", False) else 0,
+                str(data.get("parentescoApoderado", "Madre")).strip() or "Madre",
+                str(data.get("telefonoApoderado", "")).strip(),
+                1 if data.get("boletaAOtro", False) else 0,
+                str(data.get("nombreBoleta", "")).strip(),
+                str(data.get("rutBoleta", "")).strip(),
+                str(data.get("correoBoleta", "")).strip(),
+                created_at,
+                now,
+            ),
+        )
+        self._clear_tombstone_tx(conn, user_id, "patient", pid)
+        saved = self._fetchone(conn, "SELECT * FROM web_patients WHERE user_id = ? AND id = ?", (user_id, pid))
+        assert saved is not None
+        return self._row_to_patient(saved)
+
     def upsert_patient(self, user_id: str, data: dict[str, Any], patient_id: Optional[str] = None) -> dict[str, Any]:
         now = time.time()
-        pid = patient_id or str(data.get("id") or uuid.uuid4()).upper()
         with self._tx() as conn:
-            existing = self._fetchone(conn, "SELECT * FROM web_patients WHERE user_id = ? AND id = ?", (user_id, pid))
-            created_at = existing["created_at"] if existing else now
-            f_reg = normalize_iso(data.get("fechaRegistro") or (existing["fecha_registro"] if existing else None))
-            f_prim = normalize_iso(data.get("fechaPrimeraSesion") or (existing["fecha_primera_sesion"] if existing else f_reg))
-            modalidad = data.get("modalidad", "Presencial")
-            if modalidad not in ("Presencial", "Online"):
-                modalidad = "Presencial"
-            self._exec(
-                conn,
-                """
-                INSERT INTO web_patients (
-                    user_id, id, nombre, rut, direccion, adulto_responsable, telefono, correo,
-                    valor_sesion, modalidad, fecha_registro, fecha_primera_sesion, es_activo,
-                    es_menor_de_edad, parentesco_apoderado, telefono_apoderado,
-                    boleta_a_otro, nombre_boleta, rut_boleta, correo_boleta, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, id) DO UPDATE SET
-                    nombre = excluded.nombre,
-                    rut = excluded.rut,
-                    direccion = excluded.direccion,
-                    adulto_responsable = excluded.adulto_responsable,
-                    telefono = excluded.telefono,
-                    correo = excluded.correo,
-                    valor_sesion = excluded.valor_sesion,
-                    modalidad = excluded.modalidad,
-                    fecha_registro = excluded.fecha_registro,
-                    fecha_primera_sesion = excluded.fecha_primera_sesion,
-                    es_activo = excluded.es_activo,
-                    es_menor_de_edad = excluded.es_menor_de_edad,
-                    parentesco_apoderado = excluded.parentesco_apoderado,
-                    telefono_apoderado = excluded.telefono_apoderado,
-                    boleta_a_otro = excluded.boleta_a_otro,
-                    nombre_boleta = excluded.nombre_boleta,
-                    rut_boleta = excluded.rut_boleta,
-                    correo_boleta = excluded.correo_boleta,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    user_id,
-                    pid,
-                    str(data["nombre"]).strip(),
-                    str(data.get("rut", "")).strip(),
-                    str(data.get("direccion", "")).strip(),
-                    str(data.get("adultoResponsable", "")).strip(),
-                    str(data.get("telefono", "")).strip(),
-                    str(data.get("correo", "")).strip(),
-                    max(0, int(data.get("valorSesion", 35000))),
-                    modalidad,
-                    f_reg,
-                    f_prim,
-                    1 if data.get("esActivo", True) else 0,
-                    1 if data.get("esMenorDeEdad", False) else 0,
-                    str(data.get("parentescoApoderado", "Madre")).strip() or "Madre",
-                    str(data.get("telefonoApoderado", "")).strip(),
-                    1 if data.get("boletaAOtro", False) else 0,
-                    str(data.get("nombreBoleta", "")).strip(),
-                    str(data.get("rutBoleta", "")).strip(),
-                    str(data.get("correoBoleta", "")).strip(),
-                    created_at,
-                    now,
-                ),
-            )
-            saved = self._fetchone(conn, "SELECT * FROM web_patients WHERE user_id = ? AND id = ?", (user_id, pid))
-            assert saved is not None
-            return self._row_to_patient(saved)
+            return self._upsert_patient_tx(conn, user_id, data, patient_id, now)
 
     def delete_patient(self, user_id: str, patient_id: str) -> bool:
+        now = time.time()
         with self._tx() as conn:
-            cur = self._exec(conn, "DELETE FROM web_patients WHERE user_id = ? AND id = ?", (user_id, patient_id))
-            return getattr(cur, "rowcount", 0) > 0
+            return self._delete_entity_tx(
+                conn,
+                user_id=user_id,
+                table="web_patients",
+                entity_type="patient",
+                entity_id=patient_id,
+                deleted_at=now,
+            )
 
     # --- Agenda: Citas y Bloqueos ---
     def _row_to_appointment(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -768,6 +1091,7 @@ class WebStore:
             "estado": row["estado"],
             "notas": row["notas"],
             "linkReunion": row["link_reunion"],
+            "updatedAt": float(row["updated_at"]),
         }
 
     def list_appointments(self, user_id: str) -> list[dict[str, Any]]:
@@ -817,9 +1141,16 @@ class WebStore:
                     return f"Horario bloqueado ({b['motivo']})."
         return None
 
-    def upsert_appointment(self, user_id: str, data: dict[str, Any], appointment_id: Optional[str] = None) -> dict[str, Any]:
-        now = time.time()
-        aid = appointment_id or str(data.get("id") or uuid.uuid4()).upper()
+    def _upsert_appointment_tx(
+        self,
+        conn: Any,
+        user_id: str,
+        data: dict[str, Any],
+        appointment_id: Optional[str],
+        now: float,
+        existing: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        aid = (appointment_id or str(data.get("id") or uuid.uuid4())).upper()
         modalidad = data.get("modalidad", "Presencial")
         if modalidad not in ("Presencial", "Online"):
             modalidad = "Presencial"
@@ -827,51 +1158,64 @@ class WebStore:
         if estado not in ("Agendada", "Realizada", "Cancelada"):
             estado = "Agendada"
 
-        with self._tx() as conn:
+        if existing is None:
             existing = self._fetchone(conn, "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?", (user_id, aid))
-            created_at = existing["created_at"] if existing else now
-            fecha = normalize_iso(data.get("fecha") or (existing["fecha"] if existing else None))
-            self._exec(
-                conn,
-                """
-                INSERT INTO web_appointments (
-                    user_id, id, paciente_id, nombre_paciente, fecha, duracion,
-                    modalidad, estado, notas, link_reunion, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, id) DO UPDATE SET
-                    paciente_id = excluded.paciente_id,
-                    nombre_paciente = excluded.nombre_paciente,
-                    fecha = excluded.fecha,
-                    duracion = excluded.duracion,
-                    modalidad = excluded.modalidad,
-                    estado = excluded.estado,
-                    notas = excluded.notas,
-                    link_reunion = excluded.link_reunion,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    user_id,
-                    aid,
-                    str(data["pacienteID"]).upper(),
-                    str(data["nombrePaciente"]).strip(),
-                    fecha,
-                    max(15, int(data.get("duracion", 60))),
-                    modalidad,
-                    estado,
-                    str(data.get("notas", "")),
-                    str(data.get("linkReunion", "")).strip(),
-                    created_at,
-                    now,
-                ),
-            )
-            saved = self._fetchone(conn, "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?", (user_id, aid))
-            assert saved is not None
-            return self._row_to_appointment(saved)
+        created_at = float(existing["created_at"]) if existing else now
+        fecha = normalize_iso(data.get("fecha") or (existing["fecha"] if existing else None))
+        self._exec(
+            conn,
+            """
+            INSERT INTO web_appointments (
+                user_id, id, paciente_id, nombre_paciente, fecha, duracion,
+                modalidad, estado, notas, link_reunion, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, id) DO UPDATE SET
+                paciente_id = excluded.paciente_id,
+                nombre_paciente = excluded.nombre_paciente,
+                fecha = excluded.fecha,
+                duracion = excluded.duracion,
+                modalidad = excluded.modalidad,
+                estado = excluded.estado,
+                notas = excluded.notas,
+                link_reunion = excluded.link_reunion,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                aid,
+                str(data.get("pacienteID") or (existing["paciente_id"] if existing else "")).upper(),
+                str(data.get("nombrePaciente") or (existing["nombre_paciente"] if existing else "")).strip(),
+                fecha,
+                max(15, int(data.get("duracion", 60))),
+                modalidad,
+                estado,
+                str(data.get("notas", "")),
+                str(data.get("linkReunion", "")).strip(),
+                created_at,
+                now,
+            ),
+        )
+        self._clear_tombstone_tx(conn, user_id, "appointment", aid)
+        saved = self._fetchone(conn, "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?", (user_id, aid))
+        assert saved is not None
+        return self._row_to_appointment(saved)
+
+    def upsert_appointment(self, user_id: str, data: dict[str, Any], appointment_id: Optional[str] = None) -> dict[str, Any]:
+        now = time.time()
+        with self._tx() as conn:
+            return self._upsert_appointment_tx(conn, user_id, data, appointment_id, now)
 
     def delete_appointment(self, user_id: str, appointment_id: str) -> bool:
+        now = time.time()
         with self._tx() as conn:
-            cur = self._exec(conn, "DELETE FROM web_appointments WHERE user_id = ? AND id = ?", (user_id, appointment_id))
-            return getattr(cur, "rowcount", 0) > 0
+            return self._delete_entity_tx(
+                conn,
+                user_id=user_id,
+                table="web_appointments",
+                entity_type="appointment",
+                entity_id=appointment_id,
+                deleted_at=now,
+            )
 
     def _row_to_block(self, row: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -880,6 +1224,7 @@ class WebStore:
             "duracionMinutos": int(row["duracion_minutos"]),
             "motivo": row["motivo"],
             "nota": row["nota"],
+            "updatedAt": float(row["updated_at"]),
         }
 
     def list_blocks(self, user_id: str) -> list[dict[str, Any]]:
@@ -891,37 +1236,57 @@ class WebStore:
             )
             return [self._row_to_block(r) for r in rows]
 
+    def _upsert_block_tx(
+        self,
+        conn: Any,
+        user_id: str,
+        data: dict[str, Any],
+        block_id: Optional[str],
+        now: float,
+        existing: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        bid = (block_id or str(data.get("id") or uuid.uuid4())).upper()
+        motivo = str(data.get("motivo") or "Espacio no disponible").strip() or "Espacio no disponible"
+        if existing is None:
+            existing = self._fetchone(conn, "SELECT * FROM web_agenda_blocks WHERE user_id = ? AND id = ?", (user_id, bid))
+        created_at = float(existing["created_at"]) if existing else now
+        fecha = normalize_iso(data.get("fechaInicio") or (existing["fecha_inicio"] if existing else None))
+        self._exec(
+            conn,
+            """
+            INSERT INTO web_agenda_blocks (
+                user_id, id, fecha_inicio, duracion_minutos, motivo, nota, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, id) DO UPDATE SET
+                fecha_inicio = excluded.fecha_inicio,
+                duracion_minutos = excluded.duracion_minutos,
+                motivo = excluded.motivo,
+                nota = excluded.nota,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, bid, fecha, max(15, int(data.get("duracionMinutos", 60))), motivo, str(data.get("nota", "")), created_at, now),
+        )
+        self._clear_tombstone_tx(conn, user_id, "block", bid)
+        saved = self._fetchone(conn, "SELECT * FROM web_agenda_blocks WHERE user_id = ? AND id = ?", (user_id, bid))
+        assert saved is not None
+        return self._row_to_block(saved)
+
     def upsert_block(self, user_id: str, data: dict[str, Any], block_id: Optional[str] = None) -> dict[str, Any]:
         now = time.time()
-        bid = block_id or str(data.get("id") or uuid.uuid4()).upper()
-        motivo = str(data.get("motivo") or "Espacio no disponible").strip() or "Espacio no disponible"
         with self._tx() as conn:
-            existing = self._fetchone(conn, "SELECT * FROM web_agenda_blocks WHERE user_id = ? AND id = ?", (user_id, bid))
-            created_at = existing["created_at"] if existing else now
-            fecha = normalize_iso(data.get("fechaInicio") or (existing["fecha_inicio"] if existing else None))
-            self._exec(
-                conn,
-                """
-                INSERT INTO web_agenda_blocks (
-                    user_id, id, fecha_inicio, duracion_minutos, motivo, nota, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, id) DO UPDATE SET
-                    fecha_inicio = excluded.fecha_inicio,
-                    duracion_minutos = excluded.duracion_minutos,
-                    motivo = excluded.motivo,
-                    nota = excluded.nota,
-                    updated_at = excluded.updated_at
-                """,
-                (user_id, bid, fecha, max(15, int(data.get("duracionMinutos", 60))), motivo, str(data.get("nota", "")), created_at, now),
-            )
-            saved = self._fetchone(conn, "SELECT * FROM web_agenda_blocks WHERE user_id = ? AND id = ?", (user_id, bid))
-            assert saved is not None
-            return self._row_to_block(saved)
+            return self._upsert_block_tx(conn, user_id, data, block_id, now)
 
     def delete_block(self, user_id: str, block_id: str) -> bool:
+        now = time.time()
         with self._tx() as conn:
-            cur = self._exec(conn, "DELETE FROM web_agenda_blocks WHERE user_id = ? AND id = ?", (user_id, block_id))
-            return getattr(cur, "rowcount", 0) > 0
+            return self._delete_entity_tx(
+                conn,
+                user_id=user_id,
+                table="web_agenda_blocks",
+                entity_type="block",
+                entity_id=block_id,
+                deleted_at=now,
+            )
 
     # --- Pagos y Boletas SII ---
     def _row_to_payment(self, row: dict[str, Any], include_pdf: bool = False) -> dict[str, Any]:
@@ -940,6 +1305,7 @@ class WebStore:
             "retencionSII": int(row["retencion_sii"]),
             "montoBruto": int(row["monto_bruto"]),
             "tienePdfGuardado": bool(row.get("pdf_base64")),
+            "updatedAt": float(row["updated_at"]),
         }
         if include_pdf and row.get("pdf_base64"):
             item["pdfBase64"] = row["pdf_base64"]
@@ -968,67 +1334,88 @@ class WebStore:
             )
             return int(float(row["updated_at"]) * 1000) if row else 0
 
+    def _upsert_payment_tx(
+        self,
+        conn: Any,
+        user_id: str,
+        data: dict[str, Any],
+        payment_id: Optional[str],
+        now: float,
+        existing: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        pay_id = (payment_id or str(data.get("id") or uuid.uuid4())).upper()
+        if existing is None:
+            existing = self._fetchone(conn, "SELECT * FROM web_payments WHERE user_id = ? AND id = ?", (user_id, pay_id))
+        created_at = float(existing["created_at"]) if existing else now
+        fecha = normalize_iso(data.get("fecha") or (existing["fecha"] if existing else None))
+        cita_raw = data.get("citaID")
+        cita_id = str(cita_raw).upper() if cita_raw else None
+        folio_val = data.get("folioBoleta")
+        self._exec(
+            conn,
+            """
+            INSERT INTO web_payments (
+                user_id, id, paciente_id, nombre_paciente, cita_id, fecha, monto, medio,
+                observacion, boleta_emitida, folio_boleta, url_pdf_boleta, retencion_sii,
+                monto_bruto, pdf_base64, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, id) DO UPDATE SET
+                paciente_id = excluded.paciente_id,
+                nombre_paciente = excluded.nombre_paciente,
+                cita_id = excluded.cita_id,
+                fecha = excluded.fecha,
+                monto = excluded.monto,
+                medio = excluded.medio,
+                observacion = excluded.observacion,
+                boleta_emitida = excluded.boleta_emitida,
+                folio_boleta = excluded.folio_boleta,
+                url_pdf_boleta = excluded.url_pdf_boleta,
+                retencion_sii = excluded.retencion_sii,
+                monto_bruto = excluded.monto_bruto,
+                pdf_base64 = COALESCE(NULLIF(excluded.pdf_base64, ''), web_payments.pdf_base64),
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                pay_id,
+                str(data.get("pacienteID") or (existing["paciente_id"] if existing else "")).upper(),
+                str(data.get("nombrePaciente") or (existing["nombre_paciente"] if existing else "")).strip(),
+                cita_id,
+                fecha,
+                max(0, int(data.get("monto", existing["monto"] if existing else 0))),
+                str(data.get("medio", "Transferencia bancaria")).strip(),
+                str(data.get("observacion", "")),
+                1 if data.get("boletaEmitida", False) else 0,
+                int(folio_val) if folio_val is not None else None,
+                str(data.get("urlPdfBoleta", "")),
+                max(0, int(data.get("retencionSII", 0))),
+                max(0, int(data.get("montoBruto", 0))),
+                str(data.get("pdfBase64", existing["pdf_base64"] if existing else "")),
+                created_at,
+                now,
+            ),
+        )
+        self._clear_tombstone_tx(conn, user_id, "payment", pay_id)
+        saved = self._fetchone(conn, "SELECT * FROM web_payments WHERE user_id = ? AND id = ?", (user_id, pay_id))
+        assert saved is not None
+        return self._row_to_payment(saved)
+
     def upsert_payment(self, user_id: str, data: dict[str, Any], payment_id: Optional[str] = None) -> dict[str, Any]:
         now = time.time()
-        pay_id = payment_id or str(data.get("id") or uuid.uuid4()).upper()
         with self._tx() as conn:
-            existing = self._fetchone(conn, "SELECT * FROM web_payments WHERE user_id = ? AND id = ?", (user_id, pay_id))
-            created_at = existing["created_at"] if existing else now
-            fecha = normalize_iso(data.get("fecha") or (existing["fecha"] if existing else None))
-            cita_raw = data.get("citaID")
-            cita_id = str(cita_raw).upper() if cita_raw else None
-            self._exec(
-                conn,
-                """
-                INSERT INTO web_payments (
-                    user_id, id, paciente_id, nombre_paciente, cita_id, fecha, monto, medio,
-                    observacion, boleta_emitida, folio_boleta, url_pdf_boleta, retencion_sii,
-                    monto_bruto, pdf_base64, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, id) DO UPDATE SET
-                    paciente_id = excluded.paciente_id,
-                    nombre_paciente = excluded.nombre_paciente,
-                    cita_id = excluded.cita_id,
-                    fecha = excluded.fecha,
-                    monto = excluded.monto,
-                    medio = excluded.medio,
-                    observacion = excluded.observacion,
-                    boleta_emitida = excluded.boleta_emitida,
-                    folio_boleta = excluded.folio_boleta,
-                    url_pdf_boleta = excluded.url_pdf_boleta,
-                    retencion_sii = excluded.retencion_sii,
-                    monto_bruto = excluded.monto_bruto,
-                    pdf_base64 = COALESCE(NULLIF(excluded.pdf_base64, ''), web_payments.pdf_base64),
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    user_id,
-                    pay_id,
-                    str(data["pacienteID"]).upper(),
-                    str(data["nombrePaciente"]).strip(),
-                    cita_id,
-                    fecha,
-                    max(0, int(data["monto"])),
-                    str(data.get("medio", "Transferencia bancaria")).strip(),
-                    str(data.get("observacion", "")),
-                    1 if data.get("boletaEmitida", False) else 0,
-                    int(data["folioBoleta"]) if data.get("folioBoleta") is not None else None,
-                    str(data.get("urlPdfBoleta", "")),
-                    max(0, int(data.get("retencionSII", 0))),
-                    max(0, int(data.get("montoBruto", 0))),
-                    str(data.get("pdfBase64", existing["pdf_base64"] if existing else "")),
-                    created_at,
-                    now,
-                ),
-            )
-            saved = self._fetchone(conn, "SELECT * FROM web_payments WHERE user_id = ? AND id = ?", (user_id, pay_id))
-            assert saved is not None
-            return self._row_to_payment(saved)
+            return self._upsert_payment_tx(conn, user_id, data, payment_id, now)
 
     def delete_payment(self, user_id: str, payment_id: str) -> bool:
+        now = time.time()
         with self._tx() as conn:
-            cur = self._exec(conn, "DELETE FROM web_payments WHERE user_id = ? AND id = ?", (user_id, payment_id))
-            return getattr(cur, "rowcount", 0) > 0
+            return self._delete_entity_tx(
+                conn,
+                user_id=user_id,
+                table="web_payments",
+                entity_type="payment",
+                entity_id=payment_id,
+                deleted_at=now,
+            )
 
     def get_patient(self, user_id: str, patient_id: str) -> Optional[dict[str, Any]]:
         with self._tx() as conn:
@@ -1040,11 +1427,12 @@ class WebStore:
             row = self._fetchone(conn, "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?", (user_id, appointment_id))
             return self._row_to_appointment(row) if row else None
 
-    # --- Portabilidad JSON 100% compatible con Sincronía iOS ---
+    # --- Portabilidad JSON y Sincronización Bidireccional (iOS <-> Web) ---
     def export_ios_backup(self, user_id: str) -> dict[str, Any]:
         prof_bundle = self.get_profile(user_id)
         patients = self.list_patients(user_id)
         appts = self.list_appointments(user_id)
+        blocks = self.list_blocks(user_id)
         payments = []
         for p in self.list_payments(user_id):
             clean = dict(p)
@@ -1060,6 +1448,7 @@ class WebStore:
             "plantillasMensajes": prof_bundle["plantillasMensajes"],
             "pacientes": patients,
             "citas": appts,
+            "bloqueos": blocks,
             "pagos": payments,
         }
 
@@ -1087,9 +1476,10 @@ class WebStore:
 
         existing_p = {p["id"] for p in self.list_patients(user_id)}
         existing_c = {c["id"] for c in self.list_appointments(user_id)}
+        existing_b = {b["id"] for b in self.list_blocks(user_id)}
         existing_pag = {p["id"] for p in self.list_payments(user_id)}
 
-        p_new = c_new = pag_new = 0
+        p_new = c_new = b_new = pag_new = 0
         for item in payload.get("pacientes") or []:
             pid = str(item.get("id") or "").upper()
             if pid and pid not in existing_p:
@@ -1104,6 +1494,13 @@ class WebStore:
                 existing_c.add(cid)
                 c_new += 1
 
+        for item in payload.get("bloqueos") or []:
+            bid = str(item.get("id") or "").upper()
+            if bid and bid not in existing_b:
+                self.upsert_block(user_id, item, block_id=bid)
+                existing_b.add(bid)
+                b_new += 1
+
         for item in payload.get("pagos") or []:
             pay_id = str(item.get("id") or "").upper()
             if pay_id and pay_id not in existing_pag:
@@ -1114,6 +1511,7 @@ class WebStore:
         return {
             "pacientesNuevos": p_new,
             "citasNuevas": c_new,
+            "bloqueosNuevos": b_new,
             "pagosNuevos": pag_new,
             "configuracionActualizada": config_actualizada,
             "mensajeResumen": (
@@ -1121,6 +1519,260 @@ class WebStore:
                 + (" También se completaron campos vacíos de tu perfil profesional." if config_actualizada else "")
             ),
         }
+
+    def _sync_collection_tx(
+        self,
+        *,
+        conn: Any,
+        user_id: str,
+        entity_type: str,
+        table: str,
+        incoming_upserts: list[dict[str, Any]],
+        incoming_deletions: list[dict[str, Any]],
+        tombstones: dict[str, float],
+        is_initial: bool,
+        now: float,
+        upsert_fn: Any,
+        protect_existing: Any = None,
+    ) -> dict[str, dict[str, Any]]:
+        rows = self._fetchall(conn, f"SELECT * FROM {table} WHERE user_id = ?", (user_id,))
+        by_id: dict[str, dict[str, Any]] = {str(r["id"]).upper(): r for r in rows}
+
+        # 1. Aplicar eliminaciones reportadas por el cliente si son más recientes que el servidor
+        for del_entry in incoming_deletions:
+            eid = str(del_entry.get("id") or "").strip().upper()
+            if not eid:
+                continue
+            try:
+                del_ts = min(float(del_entry.get("deletedAt") or now), now + 30.0)
+            except (TypeError, ValueError):
+                del_ts = now
+            existing = by_id.get(eid)
+            if existing is None or del_ts >= float(existing["updated_at"]) - 1.0:
+                self._delete_entity_tx(
+                    conn,
+                    user_id=user_id,
+                    table=table,
+                    entity_type=entity_type,
+                    entity_id=eid,
+                    deleted_at=del_ts,
+                )
+                by_id.pop(eid, None)
+                prev_t = tombstones.get(eid)
+                if prev_t is None or del_ts > prev_t:
+                    tombstones[eid] = del_ts
+
+        # 2. Aplicar altas/actualizaciones del cliente según timestamp y tombstones
+        for item in incoming_upserts:
+            eid = str(item.get("id") or "").strip().upper()
+            if not eid:
+                continue
+            try:
+                raw_ts = item.get("updatedAt")
+                item_ts = min(float(raw_ts), now + 30.0) if raw_ts is not None else now
+            except (TypeError, ValueError):
+                item_ts = now
+
+            tomb_ts = tombstones.get(eid)
+            if tomb_ts is not None and tomb_ts >= item_ts:
+                continue
+
+            existing = by_id.get(eid)
+            if existing is not None:
+                if protect_existing is not None and protect_existing(existing, item, is_initial):
+                    continue
+                if item_ts <= float(existing["updated_at"]) + 0.001:
+                    continue
+
+            upsert_fn(conn, user_id, item, eid, item_ts, existing=existing)
+            tombstones.pop(eid, None)
+
+        refreshed = self._fetchall(conn, f"SELECT * FROM {table} WHERE user_id = ?", (user_id,))
+        return {str(r["id"]).upper(): r for r in refreshed}
+
+    def sync_workspace(
+        self,
+        user_id: str,
+        payload: dict[str, Any],
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Sincronización bidireccional (iOS <-> Web) con timestamps y tombstones de borrado."""
+        now = now_ts if now_ts is not None else time.time()
+        last_sync_raw = payload.get("lastSyncAt")
+        last_sync_at = float(last_sync_raw) if last_sync_raw else 0.0
+        is_initial = bool(payload.get("isInitialSync")) or last_sync_at <= 0.0
+
+        with self._tx() as conn:
+            # --- Perfil, glosas y plantillas ---
+            prof_row = self._ensure_profile_row(conn, user_id, now=now)
+            cur_prof = {**DEFAULT_PERFIL_PROFESIONAL, **json.loads(prof_row["profile_json"])}
+            cur_glosas = {**DEFAULT_GLOSAS_BOLETA, **json.loads(prof_row["glosas_json"])}
+            cur_tpls = {**DEFAULT_PLANTILLAS_MENSAJES, **json.loads(prof_row["plantillas_json"])}
+            srv_prof_ts = float(prof_row["updated_at"])
+
+            incoming_bundle = payload.get("profile") or {}
+            inc_prof = incoming_bundle.get("profesional") or {}
+            inc_glosas = incoming_bundle.get("glosasBoleta") or {}
+            inc_tpls = incoming_bundle.get("plantillasMensajes") or {}
+            profile_changed = bool(payload.get("profileChanged", True)) and bool(incoming_bundle)
+            try:
+                raw_p_ts = incoming_bundle.get("updatedAt")
+                client_prof_ts = min(float(raw_p_ts), now + 30.0) if raw_p_ts is not None else now
+            except (TypeError, ValueError):
+                client_prof_ts = now
+
+            merged_prof_changed = False
+            if profile_changed:
+                overwrite_prof = (not is_initial and client_prof_ts >= srv_prof_ts - 1.0) or (
+                    is_initial and client_prof_ts > srv_prof_ts + 0.001
+                )
+                for key in DEFAULT_PERFIL_PROFESIONAL:
+                    if key not in inc_prof or inc_prof[key] is None:
+                        continue
+                    inc_val = str(inc_prof[key]).strip()
+                    cur_val = str(cur_prof.get(key, "")).strip()
+                    if (not cur_val and inc_val) or (overwrite_prof and (not is_initial or inc_val) and inc_val != cur_val):
+                        cur_prof[key] = inc_val
+                        merged_prof_changed = True
+
+                for key in DEFAULT_GLOSAS_BOLETA:
+                    if key not in inc_glosas or inc_glosas[key] is None:
+                        continue
+                    inc_v = bool(inc_glosas[key]) if key == "incluirModalidadAutomatica" else str(inc_glosas[key])
+                    cur_v = cur_glosas.get(key)
+                    if key == "incluirModalidadAutomatica":
+                        if overwrite_prof and inc_v != cur_v:
+                            cur_glosas[key] = inc_v
+                            merged_prof_changed = True
+                    else:
+                        if (not str(cur_v).strip() and str(inc_v).strip()) or (
+                            overwrite_prof and (not is_initial or str(inc_v).strip()) and inc_v != cur_v
+                        ):
+                            cur_glosas[key] = inc_v
+                            merged_prof_changed = True
+
+                for key, default_val in DEFAULT_PLANTILLAS_MENSAJES.items():
+                    if key not in inc_tpls or inc_tpls[key] is None:
+                        continue
+                    inc_txt = str(inc_tpls[key])
+                    cur_txt = str(cur_tpls.get(key, ""))
+                    if (cur_txt == default_val and inc_txt != default_val and inc_txt.strip()) or (
+                        overwrite_prof and inc_txt.strip() and inc_txt != cur_txt
+                    ):
+                        cur_tpls[key] = inc_txt
+                        merged_prof_changed = True
+
+            if merged_prof_changed:
+                new_prof_ts = max(srv_prof_ts, min(client_prof_ts, now)) if not is_initial else now
+                rut_sii = cur_prof.get("rutSII", "")
+                self._exec(
+                    conn,
+                    """
+                    UPDATE web_profiles
+                    SET rut_sii = ?, profile_json = ?, glosas_json = ?, plantillas_json = ?, updated_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (rut_sii, json.dumps(cur_prof), json.dumps(cur_glosas), json.dumps(cur_tpls), new_prof_ts, user_id),
+                )
+                srv_prof_ts = new_prof_ts
+
+            # --- Tombstones existentes en el servidor ---
+            tomb_rows = self._fetchall(conn, "SELECT * FROM web_sync_tombstones WHERE user_id = ?", (user_id,))
+            tombs: dict[str, dict[str, float]] = {"patient": {}, "appointment": {}, "block": {}, "payment": {}}
+            for tr in tomb_rows:
+                et = str(tr["entity_type"])
+                if et in tombs:
+                    tombs[et][str(tr["entity_id"]).upper()] = float(tr["deleted_at"])
+
+            deletions_in = payload.get("deletions") or {}
+
+            patients_rows = self._sync_collection_tx(
+                conn=conn,
+                user_id=user_id,
+                entity_type="patient",
+                table="web_patients",
+                incoming_upserts=list(payload.get("patients") or []),
+                incoming_deletions=list(deletions_in.get("patients") or []),
+                tombstones=tombs["patient"],
+                is_initial=is_initial,
+                now=now,
+                upsert_fn=self._upsert_patient_tx,
+            )
+
+            appts_rows = self._sync_collection_tx(
+                conn=conn,
+                user_id=user_id,
+                entity_type="appointment",
+                table="web_appointments",
+                incoming_upserts=list(payload.get("appointments") or []),
+                incoming_deletions=list(deletions_in.get("appointments") or []),
+                tombstones=tombs["appointment"],
+                is_initial=is_initial,
+                now=now,
+                upsert_fn=self._upsert_appointment_tx,
+            )
+
+            blocks_rows = self._sync_collection_tx(
+                conn=conn,
+                user_id=user_id,
+                entity_type="block",
+                table="web_agenda_blocks",
+                incoming_upserts=list(payload.get("blocks") or []),
+                incoming_deletions=list(deletions_in.get("blocks") or []),
+                tombstones=tombs["block"],
+                is_initial=is_initial,
+                now=now,
+                upsert_fn=self._upsert_block_tx,
+            )
+
+            def _protect_emitted_payment(existing: dict[str, Any], incoming: dict[str, Any], initial_flag: bool) -> bool:
+                return bool(initial_flag and int(existing.get("boleta_emitida") or 0) == 1 and not bool(incoming.get("boletaEmitida")))
+
+            payments_rows = self._sync_collection_tx(
+                conn=conn,
+                user_id=user_id,
+                entity_type="payment",
+                table="web_payments",
+                incoming_upserts=list(payload.get("payments") or []),
+                incoming_deletions=list(deletions_in.get("payments") or []),
+                tombstones=tombs["payment"],
+                is_initial=is_initial,
+                now=now,
+                upsert_fn=self._upsert_payment_tx,
+                protect_existing=_protect_emitted_payment,
+            )
+
+            def _serialize_tombstones(map_ids: dict[str, float]) -> list[dict[str, Any]]:
+                out = []
+                for eid, dts in map_ids.items():
+                    if last_sync_at <= 0.0 or dts >= last_sync_at - 5.0:
+                        out.append({"id": eid, "deletedAt": dts})
+                return out
+
+            patients_out = sorted([self._row_to_patient(r) for r in patients_rows.values()], key=lambda x: x["nombre"].lower())
+            appts_out = sorted([self._row_to_appointment(r) for r in appts_rows.values()], key=lambda x: x["fecha"], reverse=True)
+            blocks_out = sorted([self._row_to_block(r) for r in blocks_rows.values()], key=lambda x: x["fechaInicio"], reverse=True)
+            payments_out = sorted([self._row_to_payment(r) for r in payments_rows.values()], key=lambda x: x["fecha"], reverse=True)
+
+            return {
+                "serverTime": now,
+                "profile": {
+                    "profesional": cur_prof,
+                    "glosasBoleta": cur_glosas,
+                    "plantillasMensajes": cur_tpls,
+                    "updatedAt": srv_prof_ts,
+                },
+                "patients": patients_out,
+                "appointments": appts_out,
+                "blocks": blocks_out,
+                "payments": payments_out,
+                "deletions": {
+                    "patients": _serialize_tombstones(tombs["patient"]),
+                    "appointments": _serialize_tombstones(tombs["appointment"]),
+                    "blocks": _serialize_tombstones(tombs["block"]),
+                    "payments": _serialize_tombstones(tombs["payment"]),
+                },
+            }
 
     # --- Códigos promocionales Web ---
     def _serialize_promo(self, row: dict[str, Any]) -> dict[str, Any]:

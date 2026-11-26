@@ -436,3 +436,56 @@ async def enviar_consulta_soporte(
     if ok:
         return True, "Consulta enviada a Soporte."
     return False, detail
+
+
+async def enviar_codigo_acceso_email(
+    destinatario: str,
+    codigo: str,
+    expiracion_minutos: int = 15,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Envía un código OTP de 6 dígitos para iniciar sesión o vincular cuenta entre iOS y Web."""
+    dest_limpio = _sanitizar_linea(destinatario)
+    codigo_limpio = _sanitizar_linea(codigo)
+    if not dest_limpio or not codigo_limpio:
+        return False, "Destinatario o código de acceso inválido."
+
+    esc = html.escape
+    asunto = f"Tu código de acceso a Sincronía: {codigo_limpio}"
+    cuerpo_texto = (
+        f"Hola,\n\n"
+        f"Usa este código de 6 dígitos para iniciar sesión en Sincronía (iPhone, Web o Android):\n\n"
+        f"  {codigo_limpio}\n\n"
+        f"Este código vence en {expiracion_minutos} minutos. Si no solicitaste este acceso, ignora este correo.\n\n"
+        f"Equipo Sincronía"
+    )
+    cuerpo_html = (
+        "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8FAFC;padding:24px;'>"
+        "<div style='max-width:520px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;overflow:hidden;'>"
+        "<div style='background:linear-gradient(135deg,#8525DE,#D94690);padding:20px 24px;color:#FFFFFF;'>"
+        "<div style='font-size:12px;text-transform:uppercase;letter-spacing:0.8px;opacity:0.9;'>Sincronía • Acceso Multiplataforma</div>"
+        "<div style='font-size:20px;font-weight:700;margin-top:4px;'>Tu código de verificación</div>"
+        "</div>"
+        "<div style='padding:24px;font-size:14px;line-height:1.6;'>"
+        "<p style='margin:0 0 14px;'>Ingresa este código en Sincronía (iPhone, Web o Android) para iniciar sesión y sincronizar tu consulta:</p>"
+        f"<div style='text-align:center;margin:18px 0;padding:16px;background:#F5F3FF;border:1px solid #DDD6FE;border-radius:12px;font-size:30px;font-weight:800;letter-spacing:6px;color:#6D28D9;'>{esc(codigo_limpio)}</div>"
+        f"<p style='margin:0 0 8px;color:#475569;font-size:13px;'>Válido por <strong>{expiracion_minutos} minutos</strong> y de un solo uso.</p>"
+        "<p style='margin:0;color:#64748B;font-size:12px;'>Nunca compartas este código. Si no lo pediste, puedes ignorar este mensaje con tranquilidad.</p>"
+        "</div></div></body></html>"
+    )
+
+    ok, detail = await _despachar_correo_simple(
+        destinatario=dest_limpio,
+        asunto=asunto,
+        cuerpo_texto=cuerpo_texto,
+        cuerpo_html=cuerpo_html,
+        sender_name="Sincronía",
+        metadata_extra={
+            "tipo": "auth_otp",
+            "codigo": codigo_limpio,
+        },
+        client=client,
+    )
+    if ok:
+        return True, "Código de acceso enviado al correo."
+    return False, detail
