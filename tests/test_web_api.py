@@ -1262,6 +1262,88 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertNotIn("Paciente Privado Secreto", serialized)
             self.assertNotIn(self.env["ADMIN_API_KEY"], serialized)
 
+    def test_carga_masiva_pacientes_bulk_xlsx_y_undo(self):
+        import io
+        import zipfile
+
+        with patch.dict(os.environ, self.env, clear=False):
+            tok = self._register("masiva@consulta.cl", "Ps. Diego").json()["access_token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            # Crea un paciente previo para probar omisión de duplicados
+            self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Paciente Previo", "rut": "16.890.421-5", "valorSesion": 35000},
+            )
+
+            # 1. Construye un .xlsx mínimo válido en memoria
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "xl/sharedStrings.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">'
+                    '<si><t>Nombre</t></si><si><t>RUT</t></si><si><t>Valor Sesion</t></si><si><t>Camila Excel</t></si>'
+                    '</sst>',
+                )
+                zf.writestr(
+                    "xl/worksheets/sheet1.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                    '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>'
+                    '<row r="2"><c r="A2" t="s"><v>3</v></c><c r="B2" t="inlineStr"><is><t>17.845.210-K</t></is></c><c r="C2"><v>42000</v></c></row>'
+                    '</sheetData></worksheet>',
+                )
+
+            xlsx_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            parsed = self.client.post(
+                "/api/v1/web/patients/parse-xlsx",
+                headers=headers,
+                json={"fileBase64": xlsx_b64},
+            )
+            self.assertEqual(parsed.status_code, 200, parsed.text)
+            rows = parsed.json()["rows"]
+            self.assertEqual(rows, [["Nombre", "RUT", "Valor Sesion"], ["Camila Excel", "17.845.210-K", "42000"]])
+
+            # 2. Carga masiva omite duplicado y rechaza RUT inválido
+            bad_bulk = self.client.post(
+                "/api/v1/web/patients/bulk",
+                headers=headers,
+                json={"patients": [{"nombre": "RUT Malo", "rut": "11.111.111-9", "valorSesion": 35000}]},
+            )
+            self.assertEqual(bad_bulk.status_code, 422)
+
+            bulk_res = self.client.post(
+                "/api/v1/web/patients/bulk",
+                headers=headers,
+                json={
+                    "patients": [
+                        {"nombre": "Paciente Previo", "rut": "16.890.421-5", "valorSesion": 35000},
+                        {"nombre": "Camila Excel", "rut": "17.845.210-K", "valorSesion": 42000, "modalidad": "Online"},
+                        {"nombre": "Matías Segundo", "rut": "", "valorSesion": 38000, "modalidad": "Presencial"},
+                    ]
+                },
+            )
+            self.assertEqual(bulk_res.status_code, 200, bulk_res.text)
+            body = bulk_res.json()
+            self.assertEqual(body["createdCount"], 2)
+            self.assertEqual(body["skippedDuplicates"], 1)
+            created_ids = [p["id"] for p in body["created"]]
+            self.assertEqual(len(created_ids), 2)
+
+            # 3. Deshacer última importación elimina en lote y crea tombstones
+            undo_res = self.client.post(
+                "/api/v1/web/patients/bulk-delete",
+                headers=headers,
+                json={"patientIds": created_ids},
+            )
+            self.assertEqual(undo_res.status_code, 200, undo_res.text)
+            self.assertEqual(undo_res.json()["deletedCount"], 2)
+            remaining = self.client.get("/api/v1/web/patients", headers=headers).json()["items"]
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0]["nombre"], "Paciente Previo")
+
 
 if __name__ == "__main__":
     unittest.main()

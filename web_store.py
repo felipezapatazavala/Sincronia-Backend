@@ -1091,6 +1091,54 @@ class WebStore:
                 deleted_at=now,
             )
 
+    def bulk_create_patients(self, user_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Inserta hasta 1000 pacientes en una sola transacción omitiendo nombres duplicados."""
+        now = time.time()
+        created: list[dict[str, Any]] = []
+        skipped_duplicates = 0
+        with self._tx() as conn:
+            existing_rows = self._fetchall(
+                conn,
+                "SELECT nombre FROM web_patients WHERE user_id = ?",
+                (user_id,),
+            )
+            seen_names = {str(r.get("nombre") or "").strip().lower() for r in existing_rows if str(r.get("nombre") or "").strip()}
+            for item in items[:1000]:
+                nombre_val = str(item.get("nombre") or "").strip()
+                norm_name = nombre_val.lower()
+                if len(nombre_val) < 2 or norm_name in seen_names:
+                    if norm_name in seen_names:
+                        skipped_duplicates += 1
+                    continue
+                saved = self._upsert_patient_tx(conn, user_id, item, None, now)
+                seen_names.add(norm_name)
+                created.append(saved)
+        return {
+            "created": created,
+            "createdCount": len(created),
+            "skippedDuplicates": skipped_duplicates,
+        }
+
+    def bulk_delete_patients(self, user_id: str, patient_ids: list[str]) -> int:
+        """Elimina en lote pacientes especificados y registra tombstones para iOS/Web."""
+        now = time.time()
+        deleted = 0
+        with self._tx() as conn:
+            for pid in patient_ids[:1000]:
+                clean_id = str(pid or "").strip()
+                if not clean_id:
+                    continue
+                if self._delete_entity_tx(
+                    conn,
+                    user_id=user_id,
+                    table="web_patients",
+                    entity_type="patient",
+                    entity_id=clean_id,
+                    deleted_at=now,
+                ):
+                    deleted += 1
+        return deleted
+
     # --- Agenda: Citas y Bloqueos ---
     def _row_to_appointment(self, row: dict[str, Any]) -> dict[str, Any]:
         return {

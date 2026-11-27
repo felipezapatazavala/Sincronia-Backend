@@ -1,10 +1,14 @@
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
+import re
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Optional
 
@@ -180,6 +184,18 @@ class PatientPayload(BaseModel):
     nombreBoleta: str = Field(default="", max_length=200)
     rutBoleta: str = Field(default="", max_length=32)
     correoBoleta: str = Field(default="", max_length=254)
+
+
+class PatientBulkCreateRequest(BaseModel):
+    patients: list[PatientPayload] = Field(min_length=1, max_length=1000)
+
+
+class PatientBulkDeleteRequest(BaseModel):
+    patientIds: list[str] = Field(min_length=1, max_length=1000)
+
+
+class PatientXlsxParseRequest(BaseModel):
+    fileBase64: str = Field(min_length=8, max_length=8_000_000)
 
 
 class AppointmentPayload(BaseModel):
@@ -695,6 +711,97 @@ def build_web_router(
         )
 
     # --- Pacientes ---
+    def _validate_patient_payload(req: PatientPayload) -> None:
+        if req.rut.strip() and not es_rut_valido(req.rut):
+            raise HTTPException(status_code=422, detail=f"El RUT del paciente ({req.nombre}) no es válido (Módulo 11).")
+        if req.rutBoleta.strip() and not es_rut_valido(req.rutBoleta):
+            raise HTTPException(status_code=422, detail=f"El RUT del receptor/apoderado ({req.nombre}) no es válido (Módulo 11).")
+        validar_email_opcional(req.correo, "correo")
+        validar_email_opcional(req.correoBoleta, "correoBoleta")
+
+    def _extract_rows_from_xlsx_bytes(data: bytes) -> list[list[str]]:
+        if len(data) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="El archivo Excel excede el tamaño máximo permitido (5 MB).")
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(data))
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(status_code=422, detail="El archivo no es un Excel .xlsx válido.") from exc
+
+        with zf:
+            infos = zf.infolist()
+            if len(infos) > 512 or sum(i.file_size for i in infos) > 30 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="El archivo Excel excede el límite permitido de contenido.")
+            names = set(zf.namelist())
+            sheet_candidates = sorted(
+                (n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")),
+                key=lambda s: (0 if s == "xl/worksheets/sheet1.xml" else 1, s),
+            )
+            if not sheet_candidates:
+                raise HTTPException(status_code=422, detail="No se encontró ninguna hoja de cálculo dentro del .xlsx.")
+
+            def _read_xml_limited(entry_name: str) -> ET.Element:
+                info = zf.getinfo(entry_name)
+                if info.file_size > 15 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="El contenido XML del archivo Excel es demasiado grande.")
+                raw_xml = zf.read(entry_name)
+                return ET.fromstring(raw_xml)
+
+            shared_strings: list[str] = []
+            if "xl/sharedStrings.xml" in names:
+                sst_root = _read_xml_limited("xl/sharedStrings.xml")
+                for si in sst_root.iter():
+                    if si.tag.endswith("}si") or si.tag == "si":
+                        chunks = [t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t"]
+                        shared_strings.append("".join(chunks))
+
+            sheet_root = _read_xml_limited(sheet_candidates[0])
+            rows_out: list[list[str]] = []
+            for row_el in sheet_root.iter():
+                if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                    continue
+                if len(rows_out) >= 1500:
+                    break
+                cells_map: dict[int, str] = {}
+                max_col = -1
+                seq_col = 0
+                for c_el in row_el:
+                    if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                        continue
+                    ref = str(c_el.attrib.get("r") or "").strip()
+                    col_match = re.match(r"([A-Za-z]+)", ref)
+                    if col_match:
+                        col_idx = 0
+                        for ch in col_match.group(1).upper():
+                            col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
+                        col_idx -= 1
+                    else:
+                        col_idx = seq_col
+                    seq_col = col_idx + 1
+                    cell_type = c_el.attrib.get("t", "")
+                    val_text = ""
+                    if cell_type == "inlineStr":
+                        val_text = "".join(
+                            t.text or "" for t in c_el.iter() if t.tag.endswith("}t") or t.tag == "t"
+                        )
+                    else:
+                        v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                        raw_v = (v_el.text or "").strip() if v_el is not None else ""
+                        if cell_type == "s" and raw_v.isdigit():
+                            idx_ss = int(raw_v)
+                            val_text = shared_strings[idx_ss] if 0 <= idx_ss < len(shared_strings) else ""
+                        elif cell_type == "b":
+                            val_text = "Si" if raw_v == "1" else "No"
+                        else:
+                            val_text = raw_v
+                    cells_map[col_idx] = val_text.strip()
+                    if col_idx > max_col:
+                        max_col = col_idx
+                if max_col >= 0:
+                    row_list = [cells_map.get(i, "") for i in range(max_col + 1)]
+                    if any(cell for cell in row_list):
+                        rows_out.append(row_list)
+            return rows_out
+
     @router.get("/patients")
     async def list_web_patients(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
         _, account = _require_web_user(request, response, authorization)
@@ -708,13 +815,49 @@ def build_web_router(
         authorization: Optional[str] = Header(default=None),
     ):
         _, account = _require_web_user(request, response, authorization)
-        if req.rut.strip() and not es_rut_valido(req.rut):
-            raise HTTPException(status_code=422, detail="El RUT del paciente no es válido (Módulo 11).")
-        if req.rutBoleta.strip() and not es_rut_valido(req.rutBoleta):
-            raise HTTPException(status_code=422, detail="El RUT del receptor/apoderado no es válido (Módulo 11).")
-        validar_email_opcional(req.correo, "correo")
-        validar_email_opcional(req.correoBoleta, "correoBoleta")
+        _validate_patient_payload(req)
         return get_web_store().upsert_patient(account.user_id, req.model_dump())
+
+    @router.post("/patients/parse-xlsx")
+    async def parse_web_patients_xlsx(
+        req: PatientXlsxParseRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _require_web_user(request, response, authorization)
+        try:
+            raw_bytes = base64.b64decode(req.fileBase64.strip(), validate=True)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail="El archivo Excel enviado no es válido.") from exc
+        return {"rows": _extract_rows_from_xlsx_bytes(raw_bytes)}
+
+    @router.post("/patients/bulk")
+    async def bulk_create_web_patients(
+        req: PatientBulkCreateRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        for p in req.patients:
+            _validate_patient_payload(p)
+        result = get_web_store().bulk_create_patients(
+            account.user_id,
+            [p.model_dump() for p in req.patients],
+        )
+        return {"ok": True, **result}
+
+    @router.post("/patients/bulk-delete")
+    async def bulk_delete_web_patients(
+        req: PatientBulkDeleteRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        deleted_count = get_web_store().bulk_delete_patients(account.user_id, req.patientIds)
+        return {"ok": True, "deletedCount": deleted_count}
 
     @router.put("/patients/{patient_id}")
     async def update_web_patient(
@@ -725,12 +868,7 @@ def build_web_router(
         authorization: Optional[str] = Header(default=None),
     ):
         _, account = _require_web_user(request, response, authorization)
-        if req.rut.strip() and not es_rut_valido(req.rut):
-            raise HTTPException(status_code=422, detail="El RUT del paciente no es válido (Módulo 11).")
-        if req.rutBoleta.strip() and not es_rut_valido(req.rutBoleta):
-            raise HTTPException(status_code=422, detail="El RUT del receptor/apoderado no es válido (Módulo 11).")
-        validar_email_opcional(req.correo, "correo")
-        validar_email_opcional(req.correoBoleta, "correoBoleta")
+        _validate_patient_payload(req)
         return get_web_store().upsert_patient(account.user_id, req.model_dump(), patient_id=patient_id)
 
     @router.delete("/patients/{patient_id}")
