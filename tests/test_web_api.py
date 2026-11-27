@@ -1509,6 +1509,179 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertEqual(ok_clear.json()["deletedCount"], 1)
             self.assertEqual(self.client.get("/api/v1/web/patients", headers=headers).json()["items"], [])
 
+    def test_rut_empresa_sociedad_y_eboleta_sin_rut_y_correo(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            token = self._register("clinica@sincronia.cl", "Dr. Director").json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+
+            # RUT representante inválido rechazado (422)
+            bad_rep = self.client.put(
+                "/api/v1/web/profile",
+                headers=headers,
+                json={"profesional": {"rutSII": "76.192.340-4", "rutRepresentanteSII": "11.111.111-9"}},
+            )
+            self.assertEqual(bad_rep.status_code, 422)
+
+            # Guardar perfil de Empresa 1ª Categoría con Representante Legal
+            ok_prof = self.client.put(
+                "/api/v1/web/profile",
+                headers=headers,
+                json={
+                    "profesional": {
+                        "nombre": "Dr. Director",
+                        "profesion": "Centro de Salud",
+                        "rutSII": "76192340-4",
+                        "rutRepresentanteSII": "16890421-5",
+                        "razonSocialSII": "Clínica Sincronía SpA",
+                        "tipoContribuyenteSII": "empresa_primera_cat",
+                        "regimenBoletaSII": "eboleta_exenta",
+                    }
+                },
+            )
+            self.assertEqual(ok_prof.status_code, 200, ok_prof.text)
+            prof_out = ok_prof.json()["profesional"]
+            self.assertEqual(prof_out["rutSII"], "76192340-4")
+            self.assertEqual(prof_out["rutRepresentanteSII"], "16890421-5")
+            self.assertEqual(prof_out["tipoContribuyenteSII"], "empresa_primera_cat")
+            self.assertEqual(prof_out["regimenBoletaSII"], "eboleta_exenta")
+
+            # Paciente SIN RUT válido puede emitir e-Boleta Exenta
+            pac = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Paciente Extranjero", "rut": "", "correo": "paciente@extranjero.cl", "valorSesion": 50000},
+            ).json()
+            cita = self.client.post(
+                "/api/v1/web/appointments",
+                headers=headers,
+                json={
+                    "pacienteID": pac["id"],
+                    "nombrePaciente": pac["nombre"],
+                    "fecha": "2026-12-02T15:00:00Z",
+                    "estado": "Realizada",
+                },
+            ).json()
+            pago = self.client.post(
+                "/api/v1/web/payments",
+                headers=headers,
+                json={
+                    "pacienteID": pac["id"],
+                    "nombrePaciente": pac["nombre"],
+                    "citaID": cita["id"],
+                    "fecha": "2026-12-02T15:00:00Z",
+                    "monto": 50000,
+                    "medio": "Transferencia",
+                },
+            ).json()
+
+            # Si intenta emitir BHE sin RUT receptor -> 422
+            bad_bhe = self.client.post(
+                f"/api/v1/web/payments/{pago['id']}/emitir-bhe",
+                headers=headers,
+                json={"claveTributaria": "clave123", "tipoDocumento": "bhe"},
+            )
+            self.assertEqual(bad_bhe.status_code, 422)
+
+            # Emitir e-Boleta Exenta usando Representante Legal sin RUT paciente -> OK
+            mock_eb = AsyncMock(
+                return_value=ResultadoEmisionSII(
+                    ok=True,
+                    estado="emitida",
+                    mensaje="Boleta Exenta N° 8801 emitida exitosamente.",
+                    folio=8801,
+                    pdf_bytes=b"",
+                    pdf_es_oficial_sii=False,
+                    url_final="https://eboleta.sii.cl/ok",
+                )
+            )
+            with patch("main.ejecutar_emision_eboleta_sii", mock_eb):
+                r_eb = self.client.post(
+                    f"/api/v1/web/payments/{pago['id']}/emitir-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "modoBorrador": False, "enviarCorreo": False},
+                )
+            self.assertEqual(r_eb.status_code, 200, r_eb.text)
+            body_eb = r_eb.json()
+            self.assertEqual(body_eb["payment"]["boletaEmitida"], True)
+            self.assertEqual(body_eb["payment"]["tipoDocumento"], "eboleta_exenta")
+            self.assertEqual(body_eb["payment"]["retencionSII"], 0)
+            self.assertEqual(mock_eb.call_args.kwargs["rut_login"], "16890421-5")
+            self.assertEqual(mock_eb.call_args.kwargs["tipo_eboleta"], "eboleta_exenta")
+
+            # Verificar que fallback PDF y correo NO aplican retención 15,25%
+            pdf_eb = self.client.get(f"/api/v1/web/payments/{pago['id']}/pdf?fallback=1", headers=headers)
+            self.assertEqual(pdf_eb.status_code, 200)
+            self.assertIn(b"EXENTA ELECTRONICA", pdf_eb.content)
+            self.assertNotIn(b"15.25%", pdf_eb.content)
+
+            captured_mail = {}
+            async def _fake_mail(**kwargs):
+                captured_mail.update(kwargs)
+                return True, "OK"
+
+            with patch("web_routes.enviar_boleta_por_correo", side_effect=_fake_mail):
+                mail_res = self.client.post(
+                    f"/api/v1/web/payments/{pago['id']}/enviar-correo-boleta",
+                    headers=headers,
+                    json={},
+                )
+                self.assertEqual(mail_res.status_code, 200, mail_res.text)
+            self.assertEqual(captured_mail["tipo_documento"], "eboleta_exenta")
+            self.assertEqual(captured_mail["retencion_sii"], 0)
+
+            # Anulación despacha a Nota de Crédito Electrónica con rut_login
+            mock_nc = AsyncMock(
+                return_value=ResultadoAnulacionSII(
+                    ok=True,
+                    estado="anulada",
+                    mensaje="Nota de Crédito emitida",
+                    folio=8801,
+                    motivo="error_digitacion",
+                )
+            )
+            with patch("main.ejecutar_anulacion_eboleta_sii", mock_nc):
+                ann_res = self.client.post(
+                    f"/api/v1/web/payments/{pago['id']}/anular-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "motivo": "error_digitacion"},
+                )
+            self.assertEqual(ann_res.status_code, 200, ann_res.text)
+            self.assertEqual(mock_nc.call_args.kwargs["rut_login"], "16890421-5")
+
+            # Sociedad de Profesionales BHE sin retención preserva retencionSII = 0
+            mock_soc = AsyncMock(
+                return_value=ResultadoEmisionSII(
+                    ok=True,
+                    estado="emitida",
+                    mensaje="BHE N° 902 emitida",
+                    folio=902,
+                    pdf_bytes=b"",
+                    pdf_es_oficial_sii=False,
+                )
+            )
+            pac2 = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Paciente Con RUT", "rut": "12345678-5", "valorSesion": 60000},
+            ).json()
+            pago2 = self.client.post(
+                "/api/v1/web/payments",
+                headers=headers,
+                json={"pacienteID": pac2["id"], "nombrePaciente": pac2["nombre"], "citaID": cita["id"], "fecha": "2026-12-03T15:00:00Z", "monto": 60000},
+            ).json()
+            with patch("main.ejecutar_emision_sii", mock_soc):
+                r_soc = self.client.post(
+                    f"/api/v1/web/payments/{pago2['id']}/emitir-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "tipoDocumento": "bhe", "tipoRetencion": "sin_retencion", "enviarCorreo": False},
+                )
+            self.assertEqual(r_soc.status_code, 200, r_soc.text)
+            self.assertEqual(r_soc.json()["payment"]["retencionSII"], 0)
+            self.assertEqual(r_soc.json()["payment"]["tipoRetencion"], "sin_retencion")
+            pdf_soc = self.client.get(f"/api/v1/web/payments/{pago2['id']}/pdf?fallback=1", headers=headers)
+            self.assertIn(b"Sociedad de Profesionales", pdf_soc.content)
+            self.assertNotIn(b"15.25%", pdf_soc.content)
+
 
 if __name__ == "__main__":
     unittest.main()

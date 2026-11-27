@@ -26,7 +26,7 @@ from rate_limiter import (
     extraer_ip_cliente,
     headers_rate_limit,
 )
-from rut_utils import calcular_montos_bhe, es_rut_valido, formatear_rut_api
+from rut_utils import calcular_montos_bhe, calcular_montos_tributarios, es_rut_valido, formatear_rut_api
 from security import (
     AuthenticatedPrincipal,
     autenticar_admin,
@@ -36,7 +36,12 @@ from security import (
     validar_email_opcional,
     verificar_handshake_app,
 )
-from sii_automator import ejecutar_anulacion_sii, ejecutar_emision_sii
+from sii_automator import (
+    ejecutar_anulacion_eboleta_sii,
+    ejecutar_anulacion_sii,
+    ejecutar_emision_eboleta_sii,
+    ejecutar_emision_sii,
+)
 from storekit_verifier import seleccionar_mejor_entitlement
 from tenant_store import QuotaStatus, TenantStore, periodo_actual_chile
 from web_routes import build_web_router, is_launch_promo_active
@@ -335,12 +340,22 @@ class BHEEmitirRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     rut_emisor: str = Field(validation_alias=AliasChoices("rut_emisor", "rutEmisor"))
+    rut_login: str = Field(
+        default="",
+        max_length=32,
+        validation_alias=AliasChoices("rut_login", "rutLogin", "rut_representante", "rutRepresentante", "rutRepresentanteSII"),
+    )
+    razon_social_emisor: str = Field(
+        default="",
+        max_length=200,
+        validation_alias=AliasChoices("razon_social_emisor", "razonSocialEmisor", "razonSocialSII", "razonSocial"),
+    )
     clave_tributaria: str = Field(
         min_length=1,
         max_length=128,
         validation_alias=AliasChoices("clave_tributaria", "claveTributaria", "clave"),
     )
-    rut_receptor: str = Field(validation_alias=AliasChoices("rut_receptor", "rutReceptor"))
+    rut_receptor: str = Field(default="", validation_alias=AliasChoices("rut_receptor", "rutReceptor"))
     nombre_receptor: str = Field(
         default="",
         max_length=200,
@@ -371,7 +386,11 @@ class BHEEmitirRequest(BaseModel):
         default="bruto",
         validation_alias=AliasChoices("tipo_monto", "tipoMonto"),
     )
-    tipo_retencion: Literal["emisor", "receptor"] = Field(
+    tipo_documento: Literal["bhe", "eboleta_exenta", "eboleta_afecta"] = Field(
+        default="bhe",
+        validation_alias=AliasChoices("tipo_documento", "tipoDocumento"),
+    )
+    tipo_retencion: Literal["emisor", "receptor", "sin_retencion"] = Field(
         default="emisor",
         validation_alias=AliasChoices("tipo_retencion", "tipoRetencion"),
     )
@@ -421,10 +440,15 @@ class BHEEmitirResponse(BaseModel):
     estado: str
     mensaje: str
     folio: Optional[int] = None
+    tipo_documento: str = "bhe"
+    tipo_retencion: str = "emisor"
     monto_bruto: int = 0
     retencion_sii: int = 0
     monto_liquido: int = 0
     tasa_retencion: float = 0.1525
+    monto_neto: int = 0
+    monto_iva: int = 0
+    tasa_iva: float = 0.0
     pdf_base64: Optional[str] = None
     pdf_es_oficial_sii: bool = False
     codigo_verificacion: str = ""
@@ -455,6 +479,20 @@ class BHEAnularRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     rut_emisor: str = Field(validation_alias=AliasChoices("rut_emisor", "rutEmisor"))
+    rut_login: str = Field(
+        default="",
+        max_length=32,
+        validation_alias=AliasChoices("rut_login", "rutLogin", "rut_representante", "rutRepresentante", "rutRepresentanteSII"),
+    )
+    razon_social_emisor: str = Field(
+        default="",
+        max_length=200,
+        validation_alias=AliasChoices("razon_social_emisor", "razonSocialEmisor", "razonSocialSII", "razonSocial"),
+    )
+    tipo_documento: Literal["bhe", "eboleta_exenta", "eboleta_afecta"] = Field(
+        default="bhe",
+        validation_alias=AliasChoices("tipo_documento", "tipoDocumento"),
+    )
     clave_tributaria: str = Field(
         min_length=1,
         max_length=128,
@@ -515,12 +553,28 @@ def _resolver_correos(req: BHEEmitirRequest) -> tuple[str, str]:
     return correo_rec, correo_prof
 
 
-def _validar_ruts_request(req: BHEEmitirRequest) -> tuple[str, str]:
+def _validar_ruts_request(req: BHEEmitirRequest) -> tuple[str, str, str]:
     if not es_rut_valido(req.rut_emisor):
-        raise HTTPException(status_code=422, detail="El RUT del profesional emisor no es válido (Módulo 11).")
-    if not es_rut_valido(req.rut_receptor):
-        raise HTTPException(status_code=422, detail="El RUT del receptor no es válido (Módulo 11).")
-    return formatear_rut_api(req.rut_emisor), formatear_rut_api(req.rut_receptor)
+        raise HTTPException(status_code=422, detail="El RUT del contribuyente emisor no es válido (Módulo 11).")
+    rut_login_fmt = ""
+    if req.rut_login.strip():
+        if not es_rut_valido(req.rut_login):
+            raise HTTPException(status_code=422, detail="El RUT del representante legal SII no es válido (Módulo 11).")
+        rut_login_fmt = formatear_rut_api(req.rut_login)
+
+    if req.tipo_documento == "bhe":
+        if not es_rut_valido(req.rut_receptor):
+            raise HTTPException(status_code=422, detail="El RUT del receptor no es válido (Módulo 11).")
+        rut_receptor_fmt = formatear_rut_api(req.rut_receptor)
+    else:
+        if req.rut_receptor.strip():
+            if not es_rut_valido(req.rut_receptor):
+                raise HTTPException(status_code=422, detail="El RUT del receptor no es válido (Módulo 11).")
+            rut_receptor_fmt = formatear_rut_api(req.rut_receptor)
+        else:
+            rut_receptor_fmt = ""
+
+    return formatear_rut_api(req.rut_emisor), rut_receptor_fmt, rut_login_fmt
 
 
 def _validar_rut_emisor_str(rut_raw: str) -> str:
@@ -531,6 +585,7 @@ def _validar_rut_emisor_str(rut_raw: str) -> str:
 
 def _sanitizar_campos_emision(req: BHEEmitirRequest) -> None:
     limpiar_y_validar_texto_linea(req.glosa, "glosa")
+    limpiar_y_validar_texto_linea(req.razon_social_emisor, "razon_social_emisor")
     limpiar_y_validar_texto_linea(req.nombre_receptor, "nombre_receptor")
     limpiar_y_validar_texto_linea(req.nombre_paciente, "nombre_paciente")
     limpiar_y_validar_texto_linea(req.nombre_profesional, "nombre_profesional")
@@ -745,9 +800,10 @@ async def _procesar_emision(
 ) -> BHEEmitirResponse:
     store = get_store()
     _sanitizar_campos_emision(req)
-    rut_emisor_fmt, rut_receptor_fmt = _validar_ruts_request(req)
+    rut_emisor_fmt, rut_receptor_fmt, rut_login_fmt = _validar_ruts_request(req)
     correo_rec, correo_prof = _resolver_correos(req)
-    _verificar_bloqueo_sii(rut_emisor_fmt)
+    rut_auth_lock = rut_login_fmt or rut_emisor_fmt
+    _verificar_bloqueo_sii(rut_auth_lock)
 
     tenant_scope = principal.tenant_scope(rut_emisor_fmt)
     if idempotency_key:
@@ -765,11 +821,23 @@ async def _procesar_emision(
             return res.model_copy(update={"desde_cache_idempotencia": True})
 
     tasa = _tasa_retencion_actual()
-    monto_bruto, retencion_sii, monto_liquido = calcular_montos_bhe(
+    montos = calcular_montos_tributarios(
         monto=req.monto,
+        tipo_documento=req.tipo_documento,
+        tipo_retencion=req.tipo_retencion,
         tipo_monto=req.tipo_monto,
         tasa_retencion=tasa,
     )
+    monto_bruto = int(montos["monto_bruto"])
+    retencion_sii = int(montos["retencion_sii"])
+    monto_liquido = int(montos["monto_liquido"])
+    tasa_efectiva = float(montos["tasa_retencion"])
+    monto_neto = int(montos["monto_neto"])
+    monto_iva = int(montos["monto_iva"])
+    tasa_iva = float(montos["tasa_iva"])
+    tipo_doc = str(montos["tipo_documento"])
+    tipo_ret = str(montos["tipo_retencion"])
+
     incluir_shot = req.incluir_screenshot if req.incluir_screenshot is not None else req.modo_borrador
 
     inflight_future: Optional[asyncio.Future] = None
@@ -782,22 +850,39 @@ async def _procesar_emision(
 
     try:
         async with _admitir_navegador():
-            resultado = await ejecutar_emision_sii(
-                rut_emisor=rut_emisor_fmt,
-                clave_tributaria=req.clave_tributaria,
-                rut_receptor=rut_receptor_fmt,
-                nombre_receptor=req.nombre_receptor,
-                direccion_receptor=req.direccion_receptor,
-                region_receptor=req.region_receptor,
-                comuna_receptor=req.comuna_receptor,
-                monto_bruto=monto_bruto,
-                glosa=req.glosa,
-                tipo_retencion=req.tipo_retencion,
-                modo_borrador=req.modo_borrador,
-                incluir_screenshot=incluir_shot,
-            )
+            if tipo_doc in ("eboleta_exenta", "eboleta_afecta"):
+                resultado = await ejecutar_emision_eboleta_sii(
+                    rut_emisor=rut_emisor_fmt,
+                    clave_tributaria=req.clave_tributaria,
+                    monto_total=monto_bruto,
+                    glosa=req.glosa,
+                    tipo_eboleta="eboleta_exenta" if tipo_doc == "eboleta_exenta" else "eboleta_afecta",
+                    rut_receptor=rut_receptor_fmt,
+                    nombre_receptor=req.nombre_receptor or req.nombre_paciente,
+                    rut_login=rut_login_fmt,
+                    razon_social_emisor=req.razon_social_emisor or req.nombre_profesional,
+                    modo_borrador=req.modo_borrador,
+                    incluir_screenshot=incluir_shot,
+                )
+            else:
+                resultado = await ejecutar_emision_sii(
+                    rut_emisor=rut_emisor_fmt,
+                    clave_tributaria=req.clave_tributaria,
+                    rut_receptor=rut_receptor_fmt,
+                    nombre_receptor=req.nombre_receptor,
+                    direccion_receptor=req.direccion_receptor,
+                    region_receptor=req.region_receptor,
+                    comuna_receptor=req.comuna_receptor,
+                    monto_bruto=monto_bruto,
+                    glosa=req.glosa,
+                    tipo_retencion=tipo_ret,  # type: ignore[arg-type]
+                    rut_login=rut_login_fmt,
+                    razon_social_emisor=req.razon_social_emisor or req.nombre_profesional,
+                    modo_borrador=req.modo_borrador,
+                    incluir_screenshot=incluir_shot,
+                )
 
-        _registrar_resultado_auth_sii(rut_emisor_fmt, resultado.estado)
+        _registrar_resultado_auth_sii(rut_auth_lock, resultado.estado)
         emision_confirmada = bool(resultado.ok and resultado.estado == "emitida")
 
         if reserva is not None and emision_confirmada:
@@ -821,16 +906,20 @@ async def _procesar_emision(
                     cc_profesional=correo_prof,
                     folio=resultado.folio or 0,
                     nombre_paciente=req.nombre_paciente or req.nombre_receptor,
-                    nombre_receptor=req.nombre_receptor,
+                    nombre_receptor=req.nombre_receptor or req.nombre_paciente,
                     rut_receptor=rut_receptor_fmt,
                     monto_bruto=monto_bruto,
                     retencion_sii=retencion_sii,
                     monto_liquido=monto_liquido,
-                    tasa_retencion=tasa,
+                    tasa_retencion=tasa_efectiva,
                     glosa=req.glosa,
-                    nombre_profesional=req.nombre_profesional,
+                    nombre_profesional=req.razon_social_emisor or req.nombre_profesional,
                     profesion_profesional=req.profesion_profesional,
                     pdf_bytes=resultado.pdf_bytes,
+                    tipo_documento=tipo_doc,
+                    tipo_retencion=tipo_ret,
+                    monto_neto=monto_neto,
+                    monto_iva=monto_iva,
                 )
             else:
                 detalle_correo = "Correo del receptor no proporcionado; envío omitido."
@@ -840,10 +929,15 @@ async def _procesar_emision(
             estado=resultado.estado,
             mensaje=resultado.mensaje,
             folio=resultado.folio,
+            tipo_documento=tipo_doc,
+            tipo_retencion=tipo_ret,
             monto_bruto=monto_bruto,
             retencion_sii=retencion_sii,
             monto_liquido=monto_liquido,
-            tasa_retencion=tasa,
+            tasa_retencion=tasa_efectiva,
+            monto_neto=monto_neto,
+            monto_iva=monto_iva,
+            tasa_iva=tasa_iva,
             pdf_base64=pdf_b64,
             pdf_es_oficial_sii=resultado.pdf_es_oficial_sii,
             codigo_verificacion=resultado.codigo_verificacion,
@@ -1357,13 +1451,13 @@ async def emitir_bhe_async(
         web_store=get_web_store(),
     )
     _sanitizar_campos_emision(req)
-    rut_emisor_fmt, _ = _validar_ruts_request(req)
+    rut_emisor_fmt, _, rut_login_fmt = _validar_ruts_request(req)
     _resolver_correos(req)
     rate_res = _exigir_rate_limit_usuario_y_bhe(principal, extraer_ip_cliente(request), rut_emisor_fmt)
     for k, v in headers_rate_limit(rate_res).items():
         response.headers[k] = v
 
-    _verificar_bloqueo_sii(rut_emisor_fmt)
+    _verificar_bloqueo_sii(rut_login_fmt or rut_emisor_fmt)
 
     max_pending = _env_int("MAX_PENDING_JOBS_PER_USER", 3)
     if not principal.is_admin and store.count_pending_jobs(principal.user_id) >= max_pending:
@@ -1483,6 +1577,45 @@ async def probar_resend(
     return {"ok": ok, "detalle": detalle}
 
 
+async def _ejecutar_anulacion_unificada(
+    *,
+    rut_emisor: str,
+    clave_tributaria: str,
+    folio: int,
+    motivo: Literal["error_digitacion", "no_pago", "no_prestacion"] = "error_digitacion",
+    tipo_documento: str = "bhe",
+    rut_login: str = "",
+    razon_social_emisor: str = "",
+    modo_borrador: bool = False,
+    incluir_screenshot: bool = False,
+    **kwargs,
+):
+    doc_kind = (tipo_documento or "bhe").strip().lower()
+    if doc_kind in ("eboleta_exenta", "eboleta_afecta"):
+        return await ejecutar_anulacion_eboleta_sii(
+            rut_emisor=rut_emisor,
+            clave_tributaria=clave_tributaria,
+            folio=folio,
+            motivo=motivo,
+            rut_login=rut_login,
+            razon_social_emisor=razon_social_emisor,
+            modo_borrador=modo_borrador,
+            incluir_screenshot=incluir_screenshot,
+            **kwargs,
+        )
+    return await ejecutar_anulacion_sii(
+        rut_emisor=rut_emisor,
+        clave_tributaria=clave_tributaria,
+        folio=folio,
+        motivo=motivo,
+        rut_login=rut_login,
+        razon_social_emisor=razon_social_emisor,
+        modo_borrador=modo_borrador,
+        incluir_screenshot=incluir_screenshot,
+        **kwargs,
+    )
+
+
 @app.post("/api/v1/bhe/anular", response_model=BHEAnularResponse)
 async def anular_bhe(
     req: BHEAnularRequest,
@@ -1501,27 +1634,37 @@ async def anular_bhe(
         web_store=get_web_store(),
     )
     rut_emisor_fmt = _validar_rut_emisor_str(req.rut_emisor)
+    rut_login_fmt = ""
+    if req.rut_login.strip():
+        if not es_rut_valido(req.rut_login):
+            raise HTTPException(status_code=422, detail="El RUT del representante legal SII no es válido (Módulo 11).")
+        rut_login_fmt = formatear_rut_api(req.rut_login)
+    rut_auth_lock = rut_login_fmt or rut_emisor_fmt
+
     rate_res = _exigir_rate_limit_usuario_y_bhe(principal, extraer_ip_cliente(request), rut_emisor_fmt)
     for k, v in headers_rate_limit(rate_res).items():
         response.headers[k] = v
 
-    _verificar_bloqueo_sii(rut_emisor_fmt)
+    _verificar_bloqueo_sii(rut_auth_lock)
     reserva = _verificar_y_reservar_anulacion(store, principal, rut_emisor_fmt, req.modo_borrador)
 
     incluir_shot = req.incluir_screenshot if req.incluir_screenshot is not None else req.modo_borrador
     anulacion_aceptada_sii = False
     try:
         async with _admitir_navegador():
-            resultado = await ejecutar_anulacion_sii(
+            resultado = await _ejecutar_anulacion_unificada(
                 rut_emisor=rut_emisor_fmt,
                 clave_tributaria=req.clave_tributaria,
                 folio=req.folio,
                 motivo=req.motivo,
+                tipo_documento=req.tipo_documento,
+                rut_login=rut_login_fmt,
+                razon_social_emisor=req.razon_social_emisor,
                 modo_borrador=req.modo_borrador,
                 incluir_screenshot=incluir_shot,
             )
 
-        _registrar_resultado_auth_sii(rut_emisor_fmt, resultado.estado)
+        _registrar_resultado_auth_sii(rut_auth_lock, resultado.estado)
         anulacion_aceptada_sii = bool(resultado.ok)
         if reserva is not None and not anulacion_aceptada_sii:
             store.release_annulment_slot(principal.device_id, reserva[1], reserva[0])
@@ -1555,7 +1698,7 @@ app.include_router(
         get_store=get_store,
         get_web_store=get_web_store,
         process_emission=_procesar_emision,
-        run_annulment=lambda **kwargs: ejecutar_anulacion_sii(**kwargs),
+        run_annulment=_ejecutar_anulacion_unificada,
         admit_browser=_admitir_navegador,
         check_sii_lockout=_verificar_bloqueo_sii,
         record_sii_result=_registrar_resultado_auth_sii,

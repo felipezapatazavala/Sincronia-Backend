@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from email_service import enviar_boleta_por_correo, enviar_codigo_acceso_email, enviar_mensaje_paciente_email
 from google_play_billing import GooglePlayBillingError, verify_and_acknowledge_subscription
 from rate_limiter import SlidingWindowRateLimiter, exigir_rate_limit, extraer_ip_cliente, headers_rate_limit
-from rut_utils import calcular_montos_bhe, es_rut_valido, formatear_rut_api
+from rut_utils import calcular_montos_bhe, calcular_montos_tributarios, es_rut_valido, formatear_rut_api
 from security import (
     AuthenticatedPrincipal,
     autenticar_admin,
@@ -37,6 +37,7 @@ from web_export import (
     build_report_pdf_bytes,
     build_xlsx_bytes,
     build_zip_bytes,
+    calcular_totales_pago_export,
 )
 from web_store import AuthCodeError, PromoCodeError, WebAccountRecord, WebStore
 
@@ -277,18 +278,24 @@ class PaymentPayload(BaseModel):
     monto: int = Field(gt=0, le=500_000_000)
     medio: str = Field(default="Transferencia bancaria", max_length=100)
     observacion: str = Field(default="", max_length=1000)
+    tipoDocumento: Optional[Literal["bhe", "eboleta_exenta", "eboleta_afecta"]] = None
+    tipoRetencion: Optional[Literal["emisor", "receptor", "sin_retencion"]] = None
 
 
 class EmitWebBHERequest(BaseModel):
     claveTributaria: str = Field(min_length=1, max_length=128)
     modoBorrador: bool = False
     enviarCorreo: bool = True
+    tipoDocumento: Optional[Literal["bhe", "eboleta_exenta", "eboleta_afecta"]] = None
+    tipoRetencion: Optional[Literal["emisor", "receptor", "sin_retencion"]] = None
+    rutLogin: Optional[str] = Field(default=None, max_length=32)
 
 
 class AnnulWebBHERequest(BaseModel):
     claveTributaria: str = Field(default="", max_length=128)
     motivo: Literal["error_digitacion", "no_pago", "no_prestacion"] = "error_digitacion"
     soloRegistroLocal: bool = False
+    rutLogin: Optional[str] = Field(default=None, max_length=32)
 
 
 class MercadoPagoCheckoutRequest(BaseModel):
@@ -751,7 +758,7 @@ def build_web_router(
             foto_raw = str(req.profesional.get("fotoDataBase64") or "")
             if len(foto_raw) > 650_000:
                 raise HTTPException(status_code=422, detail="La foto de perfil excede el tamaño máximo permitido (450 KB).")
-            for rut_field in ("rutSII", "rutBanco"):
+            for rut_field in ("rutSII", "rutBanco", "rutRepresentanteSII"):
                 val = str(req.profesional.get(rut_field) or "").strip()
                 if val and not es_rut_valido(val):
                     raise HTTPException(status_code=422, detail=f"El {rut_field} ingresado no es válido (Módulo 11).")
@@ -1130,6 +1137,41 @@ def build_web_router(
             raise HTTPException(status_code=404, detail="Pago no encontrado.")
         return {"ok": True}
 
+    def _resolver_regimen_emision(
+        prof: dict[str, Any],
+        payment: Optional[dict[str, Any]] = None,
+        override_doc: Optional[str] = None,
+        override_ret: Optional[str] = None,
+    ) -> tuple[str, str]:
+        if override_doc:
+            doc = override_doc.strip().lower()
+        elif payment and payment.get("boletaEmitida") and payment.get("tipoDocumento"):
+            doc = str(payment["tipoDocumento"]).strip().lower()
+        else:
+            reg_prof = str(prof.get("regimenBoletaSII") or "").strip().lower()
+            contrib = str(prof.get("tipoContribuyenteSII") or "persona_natural").strip().lower()
+            if reg_prof in {"eboleta_exenta", "eboleta_afecta"}:
+                doc = reg_prof
+            elif contrib == "empresa_primera_cat":
+                doc = "eboleta_exenta"
+            else:
+                doc = "bhe"
+
+        if doc not in {"bhe", "eboleta_exenta", "eboleta_afecta"}:
+            doc = "bhe"
+
+        if doc in {"eboleta_exenta", "eboleta_afecta"}:
+            return doc, "sin_retencion"
+
+        if override_ret and override_ret in {"emisor", "receptor", "sin_retencion"}:
+            return "bhe", override_ret
+        if payment and payment.get("boletaEmitida") and payment.get("tipoRetencion") in {"emisor", "receptor", "sin_retencion"}:
+            return "bhe", str(payment["tipoRetencion"])
+        reg_prof = str(prof.get("regimenBoletaSII") or "emisor").strip().lower()
+        if reg_prof in {"emisor", "receptor", "sin_retencion"}:
+            return "bhe", reg_prof
+        return "bhe", "emisor"
+
     def _resolve_bhe_pdf_context(
         web_store: WebStore,
         account: WebAccountRecord,
@@ -1159,21 +1201,32 @@ def build_web_router(
         if not allow_fallback:
             raise HTTPException(status_code=404, detail="No hay PDF oficial SII guardado para este cobro.")
 
-        bruto = int(payment.get("montoBruto") or payment.get("monto") or 0)
-        ret = int(payment.get("retencionSII") or 0)
-        if ret == 0 and bruto > 0:
-            _, ret, _ = calcular_montos_bhe(bruto)
-        liq = max(0, bruto - ret)
+        tipo_doc, tipo_ret = _resolver_regimen_emision(prof, payment if payment.get("boletaEmitida") else None)
+        if payment.get("boletaEmitida"):
+            bruto, ret, liq, tipo_doc = calcular_totales_pago_export(payment)
+            montos = (
+                calcular_montos_tributarios(max(1, bruto), tipo_documento=tipo_doc, tipo_retencion=tipo_ret)
+                if bruto > 0
+                else {"monto_neto": 0, "monto_iva": 0}
+            )
+        else:
+            raw_monto = max(1, int(payment.get("montoBruto") or payment.get("monto") or 0))
+            montos = calcular_montos_tributarios(raw_monto, tipo_documento=tipo_doc, tipo_retencion=tipo_ret)
+            bruto = int(montos["monto_bruto"])
+            ret = int(montos["retencion_sii"])
+            liq = int(montos["monto_liquido"])
+
         try:
             raw_fecha = str(payment.get("fecha") or "").replace("Z", "+00:00")
             fecha_em = datetime.fromisoformat(raw_fecha) if raw_fecha else datetime.now(timezone.utc)
         except ValueError:
             fecha_em = datetime.now(timezone.utc)
 
+        emisor_nombre_doc = prof.get("razonSocialSII") or prof.get("nombre") or account.full_name or "Profesional"
         pdf_bytes = build_bhe_sii_pdf_bytes(
             folio=payment.get("folioBoleta"),
             fecha_emision=fecha_em,
-            emisor_nombre=prof.get("nombre") or account.full_name or "Profesional",
+            emisor_nombre=emisor_nombre_doc,
             emisor_rut=prof.get("rutSII") or prof.get("rutBanco") or "",
             emisor_giro=prof.get("profesion") or "SERVICIOS PROFESIONALES",
             emisor_direccion=prof.get("direccionConsulta") or "Santiago, Chile",
@@ -1185,6 +1238,10 @@ def build_web_router(
             retencion_sii=ret,
             monto_liquido=liq,
             es_borrador=borrador,
+            tipo_documento=tipo_doc,
+            tipo_retencion=tipo_ret,
+            monto_neto=int(montos["monto_neto"]),
+            monto_iva=int(montos["monto_iva"]),
         )
         return pdf_bytes, prof, patient, receptor, glosa
 
@@ -1242,9 +1299,13 @@ def build_web_router(
         if not destino:
             raise HTTPException(status_code=422, detail="El paciente no tiene correo electrónico registrado.")
 
-        bruto = int(payment.get("montoBruto") or payment.get("monto") or 0)
-        ret = int(payment.get("retencionSII") or 0) or (calcular_montos_bhe(bruto)[1] if bruto > 0 else 0)
-        liq = max(0, bruto - ret)
+        tipo_doc, tipo_ret = _resolver_regimen_emision(prof, payment)
+        bruto, ret, liq, tipo_doc = calcular_totales_pago_export(payment)
+        montos = (
+            calcular_montos_tributarios(max(1, bruto), tipo_documento=tipo_doc, tipo_retencion=tipo_ret)
+            if bruto > 0
+            else {"monto_neto": 0, "monto_iva": 0, "tasa_retencion": 0.0}
+        )
         ok, msg = await enviar_boleta_por_correo(
             destinatario=destino,
             cc_profesional=prof.get("correo") or account.email,
@@ -1255,11 +1316,15 @@ def build_web_router(
             monto_bruto=bruto,
             retencion_sii=ret,
             monto_liquido=liq,
-            tasa_retencion=0.1525,
+            tasa_retencion=float(montos["tasa_retencion"]),
             glosa=glosa,
-            nombre_profesional=prof.get("nombre") or account.full_name or "Profesional Sincronía",
+            nombre_profesional=prof.get("razonSocialSII") or prof.get("nombre") or account.full_name or "Profesional Sincronía",
             profesion_profesional=prof.get("profesion") or "",
             pdf_bytes=pdf_bytes,
+            tipo_documento=tipo_doc,
+            tipo_retencion=tipo_ret,
+            monto_neto=int(montos["monto_neto"]),
+            monto_iva=int(montos["monto_iva"]),
         )
         if not ok:
             raise HTTPException(status_code=503, detail=msg)
@@ -1301,9 +1366,33 @@ def build_web_router(
         if not es_rut_valido(rut_emisor):
             raise HTTPException(status_code=422, detail="Configura un RUT Emisor SII válido en Mi Consulta antes de emitir.")
 
+        tipo_doc, tipo_ret = _resolver_regimen_emision(
+            prof,
+            payment,
+            override_doc=req.tipoDocumento,
+            override_ret=req.tipoRetencion,
+        )
+
+        rut_login_raw = (req.rutLogin or "").strip() or str(prof.get("rutRepresentanteSII") or "").strip()
+        rut_login_fmt = ""
+        if rut_login_raw:
+            if not es_rut_valido(rut_login_raw):
+                raise HTTPException(status_code=422, detail="El RUT del representante legal SII no es válido.")
+            rut_login_fmt = formatear_rut_api(rut_login_raw)
+
         receptor = _resolver_receptor_fiscal(patient)
-        if not es_rut_valido(receptor["rut"]):
-            raise HTTPException(status_code=422, detail="El RUT del paciente o apoderado receptor no es válido.")
+        rut_rec_raw = str(receptor.get("rut") or "").strip()
+        if tipo_doc == "bhe":
+            if not es_rut_valido(rut_rec_raw):
+                raise HTTPException(status_code=422, detail="El RUT del paciente o apoderado receptor no es válido.")
+            rut_rec_fmt = formatear_rut_api(rut_rec_raw)
+        else:
+            if rut_rec_raw:
+                if not es_rut_valido(rut_rec_raw):
+                    raise HTTPException(status_code=422, detail="El RUT del paciente o apoderado receptor no es válido.")
+                rut_rec_fmt = formatear_rut_api(rut_rec_raw)
+            else:
+                rut_rec_fmt = ""
 
         rut_emisor_fmt = formatear_rut_api(rut_emisor)
         rate_res = enforce_bhe_rate_limit(principal, extraer_ip_cliente(request), rut_emisor_fmt)
@@ -1313,19 +1402,23 @@ def build_web_router(
         glosa = _construir_glosa(profile_bundle, cita.get("modalidad", patient.get("modalidad", "Presencial")), cita["fecha"])
         idem_ver = web_store.get_payment_idem_version(account.user_id, payment["id"])
         idem_key = (x_idempotency_key or "").strip()[:128] or f"webpay-{payment['id']}-{idem_ver}"
+        razon_social = str(prof.get("razonSocialSII") or "").strip()
         emit_req = emit_request_model(
             rut_emisor=rut_emisor_fmt,
+            rut_login=rut_login_fmt,
+            razon_social_emisor=razon_social,
             clave_tributaria=req.claveTributaria,
-            rut_receptor=formatear_rut_api(receptor["rut"]),
+            rut_receptor=rut_rec_fmt,
             nombre_receptor=receptor["nombre"],
             direccion_receptor=receptor["direccion"],
             correo_receptor=receptor["correo"],
             monto=payment["monto"],
             tipo_monto="bruto",
-            tipo_retencion="emisor",
+            tipo_documento=tipo_doc,
+            tipo_retencion=tipo_ret,
             glosa=glosa,
             nombre_paciente=patient["nombre"],
-            nombre_profesional=prof.get("nombre") or "Profesional de la Salud",
+            nombre_profesional=razon_social or prof.get("nombre") or "Profesional de la Salud",
             profesion_profesional=prof.get("profesion") or "Profesional de la Salud",
             correo_profesional=prof.get("correo") or account.email,
             modo_borrador=req.modoBorrador,
@@ -1342,6 +1435,8 @@ def build_web_router(
                     "folioBoleta": res.folio,
                     "montoBruto": res.monto_bruto,
                     "retencionSII": res.retencion_sii,
+                    "tipoDocumento": tipo_doc,
+                    "tipoRetencion": tipo_ret,
                     "urlPdfBoleta": res.url_final or "",
                     "pdfBase64": res.pdf_base64 or "",
                 },
@@ -1392,6 +1487,8 @@ def build_web_router(
                     "folioBoleta": None,
                     "montoBruto": 0,
                     "retencionSII": 0,
+                    "tipoDocumento": "bhe",
+                    "tipoRetencion": "",
                     "urlPdfBoleta": "",
                     "pdfBase64": "",
                 },
@@ -1410,11 +1507,20 @@ def build_web_router(
         if not es_rut_valido(rut_emisor):
             raise HTTPException(status_code=422, detail="Configura tu RUT Emisor SII válido en Mi Consulta.")
         rut_emisor_fmt = formatear_rut_api(rut_emisor)
+        rut_login_raw = (req.rutLogin or "").strip() or str(prof.get("rutRepresentanteSII") or "").strip()
+        rut_login_fmt = ""
+        if rut_login_raw:
+            if not es_rut_valido(rut_login_raw):
+                raise HTTPException(status_code=422, detail="El RUT del representante legal SII no es válido.")
+            rut_login_fmt = formatear_rut_api(rut_login_raw)
+        rut_auth_lock = rut_login_fmt or rut_emisor_fmt
+        tipo_doc = str(payment.get("tipoDocumento") or "bhe").strip().lower()
+        razon_social = str(prof.get("razonSocialSII") or "").strip()
 
         rate_res = enforce_bhe_rate_limit(principal, extraer_ip_cliente(request), rut_emisor_fmt)
         for k, v in headers_rate_limit(rate_res).items():
             response.headers[k] = v
-        check_sii_lockout(rut_emisor_fmt)
+        check_sii_lockout(rut_auth_lock)
 
         free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
         free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit)
@@ -1455,10 +1561,13 @@ def build_web_router(
                     clave_tributaria=req.claveTributaria,
                     folio=folio,
                     motivo=req.motivo,
+                    tipo_documento=tipo_doc,
+                    rut_login=rut_login_fmt,
+                    razon_social_emisor=razon_social,
                     modo_borrador=False,
                     incluir_screenshot=False,
                 )
-            record_sii_result(rut_emisor_fmt, resultado.estado)
+            record_sii_result(rut_auth_lock, resultado.estado)
             anulacion_aceptada_sii = bool(resultado.ok or resultado.estado == "ya_anulada")
             if reserva_periodo is not None and not anulacion_aceptada_sii:
                 store.release_annulment_slot(principal.device_id, rut_emisor_fmt, reserva_periodo)
@@ -1480,6 +1589,8 @@ def build_web_router(
                 "folioBoleta": None,
                 "montoBruto": 0,
                 "retencionSII": 0,
+                "tipoDocumento": "bhe",
+                "tipoRetencion": "",
                 "urlPdfBoleta": "",
                 "pdfBase64": "",
             },
@@ -1564,21 +1675,19 @@ def build_web_router(
             return ("Contactos", headers, rows)
 
         def _payments_sheet(pay_list: list[dict[str, Any]]) -> tuple[str, list[str], list[list[Any]]]:
-            headers = ["Fecha", "Paciente", "RUT", "Medio", "Bruto", "Retención SII", "Líquido", "Boleta SII", "Folio"]
+            headers = ["Fecha", "Paciente", "RUT", "Medio", "Documento", "Bruto", "Retención SII", "Líquido", "Boleta SII", "Folio"]
             rows = []
             for pay in sorted(pay_list, key=lambda x: str(x.get("fecha") or ""), reverse=True):
                 pac = pat_map.get(str(pay.get("pacienteID"))) or {}
-                bruto = int(pay.get("montoBruto") or pay.get("monto") or 0)
-                ret = int(pay.get("retencionSII") or 0)
-                if pay.get("boletaEmitida") and ret == 0 and bruto > 0:
-                    _, ret, _ = calcular_montos_bhe(bruto)
-                liq = max(0, bruto - ret)
+                bruto, ret, liq, tipo_doc = calcular_totales_pago_export(pay)
+                doc_label = "e-Boleta Exenta" if tipo_doc == "eboleta_exenta" else ("e-Boleta Afecta" if tipo_doc == "eboleta_afecta" else "BHE")
                 rows.append(
                     [
                         str(pay.get("fecha") or "")[:10],
                         pay.get("nombrePaciente", ""),
                         pac.get("rut", ""),
                         pay.get("medio", ""),
+                        doc_label,
                         bruto,
                         ret,
                         liq,
@@ -1628,11 +1737,7 @@ def build_web_router(
             media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         elif req.kind == "contactos_pagos_pdf":
             total_bruto = sum(int(p.get("montoBruto") or p.get("monto") or 0) for p in payments)
-            total_ret = sum(
-                int(p.get("retencionSII") or 0)
-                or (calcular_montos_bhe(int(p.get("monto") or 0))[1] if p.get("boletaEmitida") and int(p.get("monto") or 0) > 0 else 0)
-                for p in payments
-            )
+            total_ret = sum(calcular_totales_pago_export(p)[1] for p in payments)
             _, p_headers, p_rows = _patients_sheet()
             _, pay_headers, pay_rows = _payments_sheet(payments)
             content = build_report_pdf_bytes(

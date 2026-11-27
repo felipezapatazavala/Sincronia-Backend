@@ -52,6 +52,10 @@ DEFAULT_PERFIL_PROFESIONAL = {
     "tipoCuenta": "Cuenta Corriente",
     "numeroCuenta": "",
     "rutSII": "",
+    "tipoContribuyenteSII": "persona_natural",
+    "razonSocialSII": "",
+    "rutRepresentanteSII": "",
+    "regimenBoletaSII": "emisor",
     "fotoDataBase64": "",
 }
 
@@ -419,6 +423,8 @@ class WebStore:
                 url_pdf_boleta TEXT NOT NULL DEFAULT '',
                 retencion_sii INTEGER NOT NULL DEFAULT 0,
                 monto_bruto INTEGER NOT NULL DEFAULT 0,
+                tipo_documento TEXT NOT NULL DEFAULT 'bhe',
+                tipo_retencion TEXT NOT NULL DEFAULT '',
                 pdf_base64 TEXT NOT NULL DEFAULT '',
                 created_at DOUBLE PRECISION NOT NULL,
                 updated_at DOUBLE PRECISION NOT NULL,
@@ -456,6 +462,14 @@ class WebStore:
                     conn,
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS apple_original_tx_id TEXT NOT NULL DEFAULT ''",
                 )
+                self._exec(
+                    conn,
+                    "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_documento TEXT NOT NULL DEFAULT 'bhe'",
+                )
+                self._exec(
+                    conn,
+                    "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_retencion TEXT NOT NULL DEFAULT ''",
+                )
             else:
                 cols = self._fetchall(conn, "PRAGMA table_info(web_accounts)")
                 col_names = {c.get("name") for c in cols}
@@ -463,6 +477,17 @@ class WebStore:
                     self._exec(
                         conn,
                         "ALTER TABLE web_accounts ADD COLUMN apple_original_tx_id TEXT NOT NULL DEFAULT ''",
+                    )
+                pay_cols = {c.get("name") for c in self._fetchall(conn, "PRAGMA table_info(web_payments)")}
+                if "tipo_documento" not in pay_cols:
+                    self._exec(
+                        conn,
+                        "ALTER TABLE web_payments ADD COLUMN tipo_documento TEXT NOT NULL DEFAULT 'bhe'",
+                    )
+                if "tipo_retencion" not in pay_cols:
+                    self._exec(
+                        conn,
+                        "ALTER TABLE web_payments ADD COLUMN tipo_retencion TEXT NOT NULL DEFAULT ''",
                     )
 
     def reset_for_tests(self) -> None:
@@ -1399,6 +1424,8 @@ class WebStore:
             "urlPdfBoleta": row["url_pdf_boleta"],
             "retencionSII": int(row["retencion_sii"]),
             "montoBruto": int(row["monto_bruto"]),
+            "tipoDocumento": str(row.get("tipo_documento") or "bhe"),
+            "tipoRetencion": str(row.get("tipo_retencion") or ""),
             "tienePdfGuardado": bool(row.get("pdf_base64")),
             "updatedAt": float(row["updated_at"]),
         }
@@ -1446,14 +1473,18 @@ class WebStore:
         cita_raw = data.get("citaID")
         cita_id = str(cita_raw).upper() if cita_raw else None
         folio_val = data.get("folioBoleta")
+        tipo_doc_raw = str(data.get("tipoDocumento") or (existing.get("tipo_documento") if existing else "bhe") or "bhe").strip().lower()
+        tipo_documento = tipo_doc_raw if tipo_doc_raw in {"bhe", "eboleta_exenta", "eboleta_afecta"} else "bhe"
+        tipo_ret_raw = str(data.get("tipoRetencion") if "tipoRetencion" in data else (existing.get("tipo_retencion") if existing else "") or "").strip().lower()
+        tipo_retencion = tipo_ret_raw if tipo_ret_raw in {"emisor", "receptor", "sin_retencion"} else ""
         self._exec(
             conn,
             """
             INSERT INTO web_payments (
                 user_id, id, paciente_id, nombre_paciente, cita_id, fecha, monto, medio,
                 observacion, boleta_emitida, folio_boleta, url_pdf_boleta, retencion_sii,
-                monto_bruto, pdf_base64, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                monto_bruto, tipo_documento, tipo_retencion, pdf_base64, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, id) DO UPDATE SET
                 paciente_id = excluded.paciente_id,
                 nombre_paciente = excluded.nombre_paciente,
@@ -1467,6 +1498,8 @@ class WebStore:
                 url_pdf_boleta = excluded.url_pdf_boleta,
                 retencion_sii = excluded.retencion_sii,
                 monto_bruto = excluded.monto_bruto,
+                tipo_documento = excluded.tipo_documento,
+                tipo_retencion = excluded.tipo_retencion,
                 pdf_base64 = COALESCE(NULLIF(excluded.pdf_base64, ''), web_payments.pdf_base64),
                 updated_at = excluded.updated_at
             """,
@@ -1485,6 +1518,8 @@ class WebStore:
                 str(data.get("urlPdfBoleta", "")),
                 max(0, int(data.get("retencionSII", 0))),
                 max(0, int(data.get("montoBruto", 0))),
+                tipo_documento,
+                tipo_retencion,
                 str(data.get("pdfBase64", existing["pdf_base64"] if existing else "")),
                 created_at,
                 now,
@@ -1724,6 +1759,8 @@ class WebStore:
                 ios_initial_defaults = {
                     "nombreBanco": {"", "Banco Estado"},
                     "tipoCuenta": {"", "Cuenta Corriente"},
+                    "tipoContribuyenteSII": {"", "persona_natural"},
+                    "regimenBoletaSII": {"", "emisor"},
                 }
                 for key in DEFAULT_PERFIL_PROFESIONAL:
                     if key not in inc_prof or inc_prof[key] is None:

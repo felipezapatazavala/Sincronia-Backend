@@ -6,7 +6,32 @@ import zipfile
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from rut_utils import calcular_montos_bhe, formatear_rut_visual
+from rut_utils import calcular_montos_bhe, calcular_montos_tributarios, formatear_rut_visual
+
+
+def calcular_totales_pago_export(pay: dict[str, Any]) -> tuple[int, int, int, str]:
+    """Resuelve (monto_bruto, retencion_sii, monto_liquido, tipo_documento) sin inflar 0% en e-Boleta/Sociedades."""
+    tipo_doc = str(pay.get("tipoDocumento") or "bhe").strip().lower()
+    if tipo_doc not in {"bhe", "eboleta_exenta", "eboleta_afecta"}:
+        tipo_doc = "bhe"
+    tipo_ret = str(pay.get("tipoRetencion") or "").strip().lower()
+    bruto = int(pay.get("montoBruto") or pay.get("monto") or 0)
+    ret = int(pay.get("retencionSII") or 0)
+    if tipo_doc in {"eboleta_exenta", "eboleta_afecta"} or tipo_ret == "sin_retencion":
+        ret = 0
+    elif pay.get("boletaEmitida") and ret == 0 and bruto > 0 and tipo_ret == "":
+        _, ret, _ = calcular_montos_bhe(bruto)
+    liq = max(0, bruto - ret)
+    return bruto, ret, liq, tipo_doc
+
+
+def etiqueta_documento_sii(tipo_documento: str) -> str:
+    doc = (tipo_documento or "bhe").strip().lower()
+    if doc == "eboleta_exenta":
+        return "e-Boleta Exenta (DTE 41)"
+    if doc == "eboleta_afecta":
+        return "e-Boleta Afecta IVA (DTE 39)"
+    return "Boleta Honorarios (BHE)"
 
 
 def _fmt_clp(valor: int) -> str:
@@ -286,28 +311,26 @@ def build_payments_csv_bytes(payments: list[dict[str, Any]], patients: list[dict
         "Paciente",
         "RUT Paciente",
         "Medio de Pago",
+        "Tipo Documento SII",
         "Monto Bruto",
         "Retención SII",
         "Monto Líquido",
         "Boleta SII",
-        "Folio BHE",
+        "Folio",
         "Observación",
         "ID",
     ]
     rows: list[list[Any]] = []
     for pay in sorted(payments, key=lambda x: str(x.get("fecha") or ""), reverse=True):
         pac = pat_map.get(str(pay.get("pacienteID"))) or {}
-        bruto = int(pay.get("montoBruto") or pay.get("monto") or 0)
-        ret = int(pay.get("retencionSII") or 0)
-        if pay.get("boletaEmitida") and ret == 0 and bruto > 0:
-            _, ret, _ = calcular_montos_bhe(bruto)
-        liq = max(0, bruto - ret)
+        bruto, ret, liq, tipo_doc = calcular_totales_pago_export(pay)
         rows.append(
             [
                 str(pay.get("fecha") or "")[:10],
                 pay.get("nombrePaciente", ""),
                 pac.get("rut", ""),
                 pay.get("medio", ""),
+                etiqueta_documento_sii(tipo_doc),
                 bruto,
                 ret,
                 liq,
@@ -473,37 +496,65 @@ def build_bhe_sii_pdf_bytes(
     retencion_sii: int,
     monto_liquido: int,
     es_borrador: bool = False,
+    tipo_documento: str = "bhe",
+    tipo_retencion: str = "emisor",
+    monto_neto: int = 0,
+    monto_iva: int = 0,
 ) -> bytes:
-    """Genera PDF de respaldo formato oficial 1:1 Boleta de Honorarios Electrónica SII Chile."""
+    """Genera PDF de respaldo formato oficial 1:1 BHE (2ª Cat.) o e-Boleta (1ª Cat.) SII Chile."""
+    doc_kind = (tipo_documento or "bhe").strip().lower()
+    if doc_kind not in {"bhe", "eboleta_exenta", "eboleta_afecta"}:
+        doc_kind = "bhe"
+    es_eboleta = doc_kind in {"eboleta_exenta", "eboleta_afecta"}
+
+    if doc_kind == "eboleta_afecta" and (monto_neto <= 0 or monto_neto + monto_iva != monto_bruto):
+        calc = calcular_montos_tributarios(max(1, monto_bruto), tipo_documento="eboleta_afecta")
+        neto_val = int(calc["monto_neto"])
+        iva_val = int(calc["monto_iva"])
+    elif doc_kind == "eboleta_exenta":
+        neto_val = monto_bruto
+        iva_val = 0
+    else:
+        neto_val = monto_neto or monto_bruto
+        iva_val = monto_iva
+
     doc = _SimplePdfDoc(595.0, 792.0)
     box_x = 80.0
     box_w = 435.0
     box_top = 68.0
-    tiene_retencion = retencion_sii > 0
-    box_h = 392.0 if tiene_retencion else 362.0
+    tiene_retencion = (not es_eboleta) and (retencion_sii > 0)
+    num_tot_rows = 3 if (tiene_retencion or doc_kind == "eboleta_afecta") else (2 if doc_kind == "eboleta_exenta" else 1)
+    box_h = 392.0 if num_tot_rows == 3 else (377.0 if num_tot_rows == 2 else 362.0)
 
     # Marco exterior
     doc.rect_stroke(box_x, box_top, box_w, box_h, line_w=1.0)
 
     # Recuadro superior derecho con doble marco
-    r_w = 132.0
+    r_w = 138.0
     r_x = box_x + box_w - r_w
-    r_h = 56.0
+    r_h = 58.0
     doc.rect_stroke(r_x, box_top, r_w, r_h, line_w=1.0)
     doc.rect_stroke(r_x + 2.2, box_top + 2.2, r_w - 4.4, r_h - 4.4, line_w=0.6)
-    doc.line(r_x, box_top + 35.0, r_x + r_w, box_top + 35.0, line_w=0.8)
+    doc.line(r_x, box_top + 37.0, r_x + r_w, box_top + 37.0, line_w=0.8)
 
-    doc.text("BOLETA DE HONORARIOS", r_x, box_top + 8, size=8.5, bold=True, align="center", width=r_w)
-    doc.text("ELECTRONICA", r_x, box_top + 19, size=8.5, bold=True, align="center", width=r_w)
+    if doc_kind == "eboleta_exenta":
+        doc.text("BOLETA NO AFECTA O", r_x, box_top + 8, size=8.0, bold=True, align="center", width=r_w)
+        doc.text("EXENTA ELECTRONICA", r_x, box_top + 19, size=8.0, bold=True, align="center", width=r_w)
+    elif doc_kind == "eboleta_afecta":
+        doc.text("BOLETA DE VENTAS", r_x, box_top + 8, size=8.0, bold=True, align="center", width=r_w)
+        doc.text("ELECTRONICA", r_x, box_top + 19, size=8.5, bold=True, align="center", width=r_w)
+    else:
+        doc.text("BOLETA DE HONORARIOS", r_x, box_top + 8, size=8.2, bold=True, align="center", width=r_w)
+        doc.text("ELECTRONICA", r_x, box_top + 19, size=8.5, bold=True, align="center", width=r_w)
     folio_txt = "BORRADOR PREVIO" if es_borrador else f"N° {folio or 'S/N'}"
-    doc.text(folio_txt, r_x, box_top + 40, size=9.0, bold=True, align="center", width=r_w)
+    doc.text(folio_txt, r_x, box_top + 42, size=9.0, bold=True, align="center", width=r_w)
 
     # Emisor
     emisor_x = box_x + 8
     emisor_w = r_x - emisor_x - 8
-    doc.text((emisor_nombre or "PROFESIONAL").upper()[:44], emisor_x, box_top + 16, size=10.5, bold=True, align="center", width=emisor_w)
+    doc.text((emisor_nombre or "EMISOR").upper()[:44], emisor_x, box_top + 16, size=10.5, bold=True, align="center", width=emisor_w)
     doc.text(f"RUT: {formatear_rut_visual(emisor_rut) or emisor_rut}", emisor_x, box_top + 38, size=9.0, bold=True, align="center", width=emisor_w)
-    giro_clean = (emisor_giro or "SERVICIOS PROFESIONALES").upper()[:54]
+    giro_clean = (emisor_giro or "SERVICIOS DE SALUD").upper()[:54]
     doc.text(f"GIRO: {giro_clean}", emisor_x, box_top + 54, size=8.0, align="center", width=emisor_w)
     dir_clean = (emisor_direccion or "SANTIAGO, CHILE").upper()[:56]
     doc.text(dir_clean, emisor_x, box_top + 70, size=8.0, align="center", width=emisor_w)
@@ -521,18 +572,20 @@ def build_bhe_sii_pdf_bytes(
     y_rec = box_top + 136
     doc.text("Señor(es):", box_x + 8, y_rec, size=8.5, bold=True)
     doc.text((receptor_nombre or "PACIENTE").upper()[:40], box_x + 66, y_rec, size=8.5)
+    rut_vis = formatear_rut_visual(receptor_rut) if (receptor_rut or "").strip() else "No informado"
     doc.text("Rut:", r_x + 2, y_rec, size=8.5, bold=True)
-    doc.text(formatear_rut_visual(receptor_rut) or receptor_rut, r_x + 30, y_rec, size=8.5)
+    doc.text(rut_vis, r_x + 26, y_rec, size=8.5)
     doc.text("Domicilio:", box_x + 8, y_rec + 14, size=8.5, bold=True)
     doc.text((receptor_direccion or "SANTIAGO").upper()[:54], box_x + 66, y_rec + 14, size=8.5)
 
     # Detalle
     y_tbl_title = box_top + 178
-    doc.text("Por atención profesional:", box_x + 8, y_tbl_title, size=8.5)
+    detalle_titulo = "Por prestación / servicio:" if es_eboleta else "Por atención profesional:"
+    doc.text(detalle_titulo, box_x + 8, y_tbl_title, size=8.5)
     y_tbl = y_tbl_title + 13
     tbl_h = 34.0
     row_h = 15.0
-    tot_h = row_h * 3 if tiene_retencion else row_h
+    tot_h = row_h * num_tot_rows
 
     doc.rect_stroke(box_x, y_tbl, box_w, tbl_h, line_w=0.8)
     doc.rect_stroke(box_x, y_tbl + tbl_h, box_w, tot_h, line_w=0.8)
@@ -544,25 +597,44 @@ def build_bhe_sii_pdf_bytes(
     doc.text(_fmt_clp(monto_bruto), r_x + 4, y_tbl + 8, size=8.8, align="right", width=r_w - 10)
 
     y_f1 = y_tbl + tbl_h
-    doc.text("Total Honorarios: $:", box_x + 4, y_f1 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
-    doc.text(_fmt_clp(monto_bruto), r_x + 4, y_f1 + 3, size=8.5, align="right", width=r_w - 10)
-
-    if tiene_retencion:
+    if doc_kind == "eboleta_exenta":
+        doc.text("Monto Exento: $:", box_x + 4, y_f1 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
+        doc.text(_fmt_clp(monto_bruto), r_x + 4, y_f1 + 3, size=8.5, align="right", width=r_w - 10)
         doc.line(box_x, y_f1 + row_h, box_x + box_w, y_f1 + row_h, line_w=0.5)
         y_f2 = y_f1 + row_h
-        doc.text("15.25% Impuesto Retenido: $:", box_x + 4, y_f2 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
-        doc.text(_fmt_clp(retencion_sii), r_x + 4, y_f2 + 3, size=8.5, align="right", width=r_w - 10)
+        doc.text("TOTAL: $:", box_x + 4, y_f2 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
+        doc.text(_fmt_clp(monto_bruto), r_x + 4, y_f2 + 3, size=8.5, bold=True, align="right", width=r_w - 10)
+    elif doc_kind == "eboleta_afecta":
+        doc.text("Monto Neto: $:", box_x + 4, y_f1 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
+        doc.text(_fmt_clp(neto_val), r_x + 4, y_f1 + 3, size=8.5, align="right", width=r_w - 10)
+        doc.line(box_x, y_f1 + row_h, box_x + box_w, y_f1 + row_h, line_w=0.5)
+        y_f2 = y_f1 + row_h
+        doc.text("I.V.A. (19%): $:", box_x + 4, y_f2 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
+        doc.text(_fmt_clp(iva_val), r_x + 4, y_f2 + 3, size=8.5, align="right", width=r_w - 10)
         doc.line(box_x, y_f2 + row_h, box_x + box_w, y_f2 + row_h, line_w=0.5)
         y_f3 = y_f2 + row_h
-        doc.text("Total Líquido: $:", box_x + 4, y_f3 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
-        doc.text(_fmt_clp(monto_liquido), r_x + 4, y_f3 + 3, size=8.5, bold=True, align="right", width=r_w - 10)
+        doc.text("TOTAL: $:", box_x + 4, y_f3 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
+        doc.text(_fmt_clp(monto_bruto), r_x + 4, y_f3 + 3, size=8.5, bold=True, align="right", width=r_w - 10)
+    else:
+        doc.text("Total Honorarios: $:", box_x + 4, y_f1 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
+        doc.text(_fmt_clp(monto_bruto), r_x + 4, y_f1 + 3, size=8.5, align="right", width=r_w - 10)
+        if tiene_retencion:
+            doc.line(box_x, y_f1 + row_h, box_x + box_w, y_f1 + row_h, line_w=0.5)
+            y_f2 = y_f1 + row_h
+            doc.text("15.25% Impuesto Retenido: $:", box_x + 4, y_f2 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
+            doc.text(_fmt_clp(retencion_sii), r_x + 4, y_f2 + 3, size=8.5, align="right", width=r_w - 10)
+            doc.line(box_x, y_f2 + row_h, box_x + box_w, y_f2 + row_h, line_w=0.5)
+            y_f3 = y_f2 + row_h
+            doc.text("Total Líquido: $:", box_x + 4, y_f3 + 3, size=8.5, bold=True, align="right", width=r_x - box_x - 10)
+            doc.text(_fmt_clp(monto_liquido), r_x + 4, y_f3 + 3, size=8.5, bold=True, align="right", width=r_w - 10)
 
     # Código de barras simulado determinístico + timbre
     y_timbre = y_tbl + tbl_h + tot_h + 14
     doc.text(f"Fecha / Hora Emisión: {fecha_emision.strftime('%d/%m/%Y %H:%M')}", box_x, y_timbre, size=8.2, align="center", width=box_w)
 
     rut_digits = re.sub(r"\D", "", emisor_rut or "0")
-    timbre_code = f"{rut_digits}{int(folio or 0):05d}{'BORR' if es_borrador else 'SII26'}"
+    timbre_prefix = "EBO" if es_eboleta else "SII"
+    timbre_code = f"{rut_digits}{int(folio or 0):05d}{'BORR' if es_borrador else timbre_prefix}"
     bar_x = box_x + (box_w - 200.0) / 2.0
     bar_y = y_timbre + 15.0
     for idx_ch, ch in enumerate(timbre_code[:32]):
@@ -573,19 +645,32 @@ def build_bhe_sii_pdf_bytes(
 
     y_tt = y_timbre + 44
     doc.text(timbre_code, box_x, y_tt, size=8.0, align="center", width=box_w)
-    doc.text("Res. Ex. N° 83 de 30/08/2004", box_x, y_tt + 11, size=8.0, align="center", width=box_w)
+    res_txt = (
+        "Res. Ex. SII N° 74 / e-Boleta Primera Categoría"
+        if es_eboleta
+        else "Res. Ex. N° 83 de 30/08/2004"
+    )
+    doc.text(res_txt, box_x, y_tt + 11, size=8.0, align="center", width=box_w)
     doc.text("Documento respaldo formato SII · www.sii.cl", box_x, y_tt + 22, size=8.0, align="center", width=box_w)
 
     y_legal = box_top + box_h - 15
     doc.line(box_x, y_legal, box_x + box_w, y_legal, line_w=0.5)
-    legal_txt = (
-        "El contribuyente receptor debe retener y enterar el porcentaje legal vigente."
-        if tiene_retencion
-        else "El contribuyente emisor debe declarar y enterar el PPM de Segunda Categoría."
-    )
+    if doc_kind == "eboleta_exenta":
+        legal_txt = "Boleta de Ventas y Servicios No Afecta o Exenta de IVA (DTE 41)."
+    elif doc_kind == "eboleta_afecta":
+        legal_txt = f"El IVA de esta boleta es de {_fmt_clp(iva_val)} (incluido en el total · DTE 39)."
+    elif (tipo_retencion or "").lower() == "sin_retencion" or not tiene_retencion:
+        legal_txt = "Sociedad de Profesionales / Emisor sin retención (Art. 42 N° 2 LIR)."
+    elif (tipo_retencion or "").lower() == "receptor":
+        legal_txt = "El contribuyente receptor debe retener y enterar el porcentaje legal vigente."
+    else:
+        legal_txt = "El contribuyente emisor debe declarar y enterar el PPM de Segunda Categoría."
     doc.text(legal_txt, box_x + 6, y_legal + 4, size=6.0)
     doc.text(fecha_emision.strftime("%m%Y%m%d%H%M"), box_x + box_w - 85, y_legal + 4, size=6.0, align="right", width=79)
     return doc.build_bytes()
+
+
+build_boleta_sii_pdf_bytes = build_bhe_sii_pdf_bytes
 
 
 def build_report_pdf_bytes(

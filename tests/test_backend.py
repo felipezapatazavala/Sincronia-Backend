@@ -19,9 +19,22 @@ from playwright.async_api import Route, async_playwright
 
 import main
 from email_service import enviar_boleta_por_correo, enviar_consulta_soporte, formatear_clp
-from rut_utils import calcular_montos_bhe, es_rut_valido, formatear_rut_api, formatear_rut_visual
+from rut_utils import (
+    calcular_montos_bhe,
+    calcular_montos_tributarios,
+    es_rut_valido,
+    formatear_rut_api,
+    formatear_rut_visual,
+)
 from security import calcular_hmac_handshake
-from sii_automator import ResultadoAnulacionSII, ResultadoEmisionSII, ejecutar_anulacion_sii, ejecutar_emision_sii
+from sii_automator import (
+    ResultadoAnulacionSII,
+    ResultadoEmisionSII,
+    ejecutar_anulacion_eboleta_sii,
+    ejecutar_anulacion_sii,
+    ejecutar_emision_eboleta_sii,
+    ejecutar_emision_sii,
+)
 from storekit_verifier import StoreKitVerificationError, verificar_transaccion_storekit
 
 SAMPLE_PDF = (
@@ -283,6 +296,121 @@ async def _mock_sii_route(route: Route) -> None:
         )
         return
 
+    if "/rep-selector" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h2>Selecciona la Empresa a Representar</h2>
+            <form action="https://mock-sii.local/eboleta-home" method="get">
+              <select name="rut_empresa">
+                <option value="">Seleccione empresa</option>
+                <option value="76192340-4">76.192.340-4 - Centro Médico Sincronía SpA</option>
+              </select>
+              <button type="submit">Continuar</button>
+            </form>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-soc-menu" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h1>Boletas de Honorarios Sociedades</h1>
+            <a href="https://mock-sii.local/bhe-soc-retencion">Por contribuyente</a>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-soc-retencion" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <form action="https://mock-sii.local/bhe-form" method="get">
+              <label><input type="radio" name="ret" value="1"> Receptor retiene</label>
+              <label><input type="radio" name="ret" value="2"> El contribuyente emisor será quien retenga PPM</label>
+              <label><input type="radio" name="ret" value="3"> Sociedad de Profesionales sin retención</label>
+              <button type="submit">Continuar</button>
+            </form>
+            </body></html>""",
+        )
+        return
+
+    if "/eboleta-home" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h1>e-Boleta SII · Primera Categoría</h1>
+            <a href="https://mock-sii.local/eboleta-emitir">Emitir Boleta</a>
+            <a href="https://mock-sii.local/eboleta-nc">Emisión de Nota de Crédito Electrónica</a>
+            </body></html>""",
+        )
+        return
+
+    if "/eboleta-emitir" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h2>Emitir Boleta Electrónica</h2>
+            <form action="https://mock-sii.local/eboleta-emitida" method="get">
+              <label><input type="radio" name="tipo_doc" value="afecta" checked /> Boleta Afecta (19% IVA)</label>
+              <label><input type="radio" name="tipo_doc" value="exenta" /> Boleta No Afecta o Exenta</label>
+              <input name="monto_total" placeholder="Monto total" />
+              <div id="detalles_rec">
+                <input name="rut_rec" placeholder="RUT receptor opcional" />
+                <input name="nombre_rec" placeholder="Nombre receptor opcional" />
+                <input name="glosa_det" placeholder="Detalle prestación" />
+              </div>
+              <button type="submit">Emitir Boleta</button>
+            </form>
+            </body></html>""",
+        )
+        return
+
+    if "/eboleta-emitida" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h1>Boleta Electrónica Folio N° 9102</h1>
+            <p>Emitida correctamente ante el SII.</p>
+            <a href="https://mock-sii.local/bhe-pdf">Descargar PDF</a>
+            </body></html>""",
+        )
+        return
+
+    if "/eboleta-nc-ok" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h2>Nota de Crédito Electrónica Emitida</h2>
+            <p>Documento anulado mediante Nota de Crédito Folio N° 510.</p>
+            </body></html>""",
+        )
+        return
+
+    if "/eboleta-nc" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h2>Emisión de Nota de Crédito Electrónica</h2>
+            <form action="https://mock-sii.local/eboleta-nc-ok" method="get">
+              <input name="folio_ref" placeholder="Folio boleta" />
+              <input name="razon_ref" placeholder="Razón de referencia" />
+              <input name="rut_rec" placeholder="RUT receptor" />
+              <button type="submit">Emitir Nota de Crédito</button>
+            </form>
+            </body></html>""",
+        )
+        return
+
     if "/bhe-pdf" in url:
         await route.fulfill(
             status=200,
@@ -339,6 +467,23 @@ class TestRutUtils(unittest.TestCase):
         self.assertEqual(bruto2, 100000)
         self.assertEqual(ret2, 15250)
         self.assertEqual(liq2, 84750)
+
+        m_sin = calcular_montos_tributarios(50000, tipo_documento="bhe", tipo_retencion="sin_retencion")
+        self.assertEqual(m_sin["monto_bruto"], 50000)
+        self.assertEqual(m_sin["retencion_sii"], 0)
+        self.assertEqual(m_sin["monto_liquido"], 50000)
+        self.assertEqual(m_sin["tasa_retencion"], 0.0)
+
+        m_ex = calcular_montos_tributarios(50000, tipo_documento="eboleta_exenta")
+        self.assertEqual(m_ex["retencion_sii"], 0)
+        self.assertEqual(m_ex["monto_neto"], 50000)
+        self.assertEqual(m_ex["monto_iva"], 0)
+
+        m_af = calcular_montos_tributarios(50000, tipo_documento="eboleta_afecta")
+        self.assertEqual(m_af["retencion_sii"], 0)
+        self.assertEqual(m_af["monto_neto"], 42017)
+        self.assertEqual(m_af["monto_iva"], 7983)
+        self.assertEqual(int(m_af["monto_neto"]) + int(m_af["monto_iva"]), 50000)
 
 
 class TestEmailService(unittest.IsolatedAsyncioTestCase):
@@ -687,6 +832,86 @@ class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(res_ya.ok)
             self.assertEqual(res_ya.estado, "ya_anulada")
+
+    async def test_empresa_rep_legal_sin_retencion_y_eboleta_mocked(self):
+        with patch("sii_automator.async_playwright", _patched_async_playwright):
+            # 1) BHE Sociedad de Profesionales sin retención + Representante Legal
+            res_bhe_soc = await ejecutar_emision_sii(
+                rut_emisor="76192340-4",
+                clave_tributaria="secret123",
+                rut_receptor="12345678-5",
+                nombre_receptor="Ana Morales",
+                direccion_receptor="Las Condes 450",
+                monto_bruto=60000,
+                glosa="1x SESION DE PSICOLOGIA",
+                tipo_retencion="sin_retencion",
+                rut_login="11111111-1",
+                razon_social_emisor="Centro Médico Sincronía SpA",
+                modo_borrador=True,
+                sii_login_url=f"{self.base_url}/login",
+                sii_bhe_url=f"{self.base_url}/bhe-soc-menu",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_bhe_soc.ok, res_bhe_soc.mensaje)
+            self.assertTrue(any("sin retención" in p.lower() for p in res_bhe_soc.pasos_ejecutados))
+
+            # 2) e-Boleta Exenta vía Representante Legal seleccionando empresa en /rep-selector y sin RUT paciente
+            res_eb_borr = await ejecutar_emision_eboleta_sii(
+                rut_emisor="76192340-4",
+                clave_tributaria="secret123",
+                monto_total=50000,
+                glosa="Consulta médica exenta",
+                tipo_eboleta="eboleta_exenta",
+                rut_receptor="",
+                nombre_receptor="Paciente Sin RUT",
+                rut_login="11111111-1",
+                razon_social_emisor="Centro Médico Sincronía SpA",
+                modo_borrador=True,
+                incluir_screenshot=True,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/rep-selector",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_eb_borr.ok, res_eb_borr.mensaje)
+            self.assertEqual(res_eb_borr.estado, "borrador_listo")
+            self.assertTrue(any("Empresa representada seleccionada" in p for p in res_eb_borr.pasos_ejecutados))
+            self.assertIsNotNone(res_eb_borr.screenshot_base64)
+
+            # 3) Emisión real e-Boleta Afecta + descarga PDF oficial + folio 9102
+            res_eb_ok = await ejecutar_emision_eboleta_sii(
+                rut_emisor="76192340-4",
+                clave_tributaria="secret123",
+                monto_total=50000,
+                glosa="Evaluación afecta IVA",
+                tipo_eboleta="eboleta_afecta",
+                rut_login="11111111-1",
+                razon_social_emisor="Centro Médico Sincronía SpA",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/eboleta-home",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_eb_ok.ok, res_eb_ok.mensaje)
+            self.assertEqual(res_eb_ok.estado, "emitida")
+            self.assertEqual(res_eb_ok.folio, 9102)
+            self.assertTrue(res_eb_ok.pdf_es_oficial_sii)
+            self.assertEqual(res_eb_ok.pdf_bytes, SAMPLE_PDF)
+
+            # 4) Nota de Crédito Electrónica para anular e-Boleta 9102
+            res_nc = await ejecutar_anulacion_eboleta_sii(
+                rut_emisor="76192340-4",
+                clave_tributaria="secret123",
+                folio=9102,
+                motivo="error_digitacion",
+                rut_login="11111111-1",
+                razon_social_emisor="Centro Médico Sincronía SpA",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/eboleta-home",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_nc.ok, res_nc.mensaje)
+            self.assertEqual(res_nc.estado, "anulada")
 
 
 class TestApiEndpoints(unittest.TestCase):
