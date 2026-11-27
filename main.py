@@ -919,7 +919,7 @@ async def pwa_app_index():
         _APP_WEB_DIR,
         "index.html",
         media_type="text/html; charset=utf-8",
-        cache_control="no-cache",
+        cache_control="no-store, no-cache, must-revalidate, max-age=0",
     )
 
 
@@ -933,7 +933,7 @@ async def pwa_app_static(subpath: str):
         raise HTTPException(status_code=404, detail="Recurso no encontrado.")
     if target.is_file():
         is_immutable_asset = cleaned.startswith("assets/")
-        cache_ctrl = "public, max-age=86400" if is_immutable_asset else "no-cache"
+        cache_ctrl = "public, max-age=86400" if is_immutable_asset else "no-store, no-cache, must-revalidate, max-age=0"
         return _serve_directory_file(_APP_WEB_DIR, cleaned, cache_control=cache_ctrl)
     # Solo hace fallback SPA para rutas de navegación sin extensión
     if "." in Path(cleaned).name:
