@@ -16,6 +16,8 @@ DEFAULT_SII_LOGIN_URL = (
     "?https://misiir.sii.cl/cgi_misii/siihome.cgi"
 )
 DEFAULT_SII_BHE_URL = "https://www.sii.cl/servicios_online/1039-1180.html"
+DEFAULT_SII_EBOLETA_URL = "https://eboleta.sii.cl/"
+DEFAULT_SII_EBOLETA_LANDING_URL = "https://www.sii.cl/servicios_online/3716-3717.html"
 DEFAULT_SII_PORTAL_URL = "https://www.sii.cl"
 
 _SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
@@ -331,6 +333,97 @@ async def _autenticar_en_sii(
     return True, "ok"
 
 
+async def _seleccionar_empresa_representada(
+    page: Page,
+    rut_empresa: str,
+    razon_social: str,
+    pasos: list[str],
+) -> Page:
+    """Si SII presenta selector de empresa / representado para operar con RUT empresa, elige el target."""
+    cuerpo, dv = limpiar_rut(rut_empresa)
+    if not cuerpo or not dv:
+        return page
+
+    cuerpo_clean = str(int(cuerpo))
+    variantes = [f"{cuerpo_clean}-{dv.lower()}", f"{cuerpo_clean}{dv.lower()}", cuerpo_clean]
+    razon_norm = (razon_social or "").strip().lower()
+
+    for _ in range(2):
+        page = await _sincronizar_pagina_activa(page)
+        for frame in [page.main_frame, *page.frames]:
+            try:
+                seleccionada = await frame.evaluate(
+                    """([variantes, razon]) => {
+                        const norm = (s) => (s || '').toLowerCase().replace(/\\./g, '').trim();
+                        const bodyTxt = norm(document.body?.innerText || '');
+                        const matchTexto = (raw) => {
+                            const t = norm(raw);
+                            if (!t) return false;
+                            if (variantes.some(v => t.includes(v))) return true;
+                            if (razon && razon.length >= 4 && t.includes(norm(razon))) return true;
+                            return false;
+                        };
+
+                        // 1) Dropdown (<select>) de contribuyente / empresa
+                        for (const sel of document.querySelectorAll('select')) {
+                            for (const opt of sel.options) {
+                                if (!opt.value && opt.index === 0) continue;
+                                if (matchTexto(opt.text) || matchTexto(opt.value)) {
+                                    sel.value = opt.value;
+                                    sel.dispatchEvent(new Event('change', { bubbles: true }));
+                                    return 'select';
+                                }
+                            }
+                        }
+
+                        // 2) Selector explícito (radios, botones o filas) cuando SII pregunta empresa
+                        const pareceSelectorEmpresa = (
+                            bodyTxt.includes('seleccion')
+                            || bodyTxt.includes('empresa')
+                            || bodyTxt.includes('represent')
+                            || bodyTxt.includes('contribuyente')
+                        );
+                        if (!pareceSelectorEmpresa) return '';
+
+                        for (const rd of document.querySelectorAll('input[type="radio"]')) {
+                            const lbl = rd.closest('label')?.innerText || rd.closest('tr, li, div')?.innerText || rd.value || '';
+                            if (matchTexto(lbl) || matchTexto(rd.value)) {
+                                rd.checked = true;
+                                rd.click();
+                                rd.dispatchEvent(new Event('change', { bubbles: true }));
+                                return 'radio';
+                            }
+                        }
+
+                        for (const el of document.querySelectorAll('a, button, [role="button"], li, tr')) {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width === 0 && rect.height === 0) continue;
+                            const txt = el.innerText || el.value || '';
+                            if (txt.length > 160) continue;
+                            if (matchTexto(txt)) {
+                                el.click();
+                                return 'click';
+                            }
+                        }
+                        return '';
+                    }""",
+                    [variantes, razon_norm],
+                )
+                if seleccionada:
+                    pasos.append(f"Empresa representada seleccionada en SII ({cuerpo_clean}-{dv})")
+                    if seleccionada in ("select", "radio"):
+                        await _buscar_y_clicar_en_frames(
+                            page,
+                            ["continuar", "aceptar", "seleccionar", "ingresar", "confirmar"],
+                        )
+                    await page.wait_for_timeout(900)
+                    return await _sincronizar_pagina_activa(page)
+            except Exception:
+                continue
+        await page.wait_for_timeout(350)
+    return page
+
+
 async def _abrir_portada_bhe_si_necesario(
     page: Page,
     pasos: list[str],
@@ -386,9 +479,13 @@ async def _navegar_a_emision_bhe(
     bhe_url: str,
     portal_url: str,
     timeout_ms: int,
+    rut_emisor: str = "",
+    razon_social_emisor: str = "",
 ) -> Page:
     """Navega desde la sesión autenticada hasta el formulario de Emisión por Contribuyente."""
     page = await _abrir_portada_bhe_si_necesario(page, pasos, bhe_url, portal_url, timeout_ms)
+    if rut_emisor:
+        page = await _seleccionar_empresa_representada(page, rut_emisor, razon_social_emisor, pasos)
 
     deadline = asyncio.get_running_loop().time() + min(18.0, timeout_ms / 1000.0)
     while asyncio.get_running_loop().time() < deadline:
@@ -400,6 +497,9 @@ async def _navegar_a_emision_bhe(
         hay_radios, page = await _esperar_en_frames(page, _JS_TIENE_RADIOS_RETENCION, timeout_s=0.4)
         if hay_radios:
             return page
+
+        if rut_emisor:
+            page = await _seleccionar_empresa_representada(page, rut_emisor, razon_social_emisor, pasos)
 
         if await _buscar_y_clicar_en_frames(page, ["por contribuyente"], href_substrs=["pe_ing_bhe"]):
             pasos.append("Clic en 'Por contribuyente'")
@@ -437,9 +537,13 @@ async def _navegar_a_anulacion_bhe(
     bhe_url: str,
     portal_url: str,
     timeout_ms: int,
+    rut_emisor: str = "",
+    razon_social_emisor: str = "",
 ) -> Page:
     """Navega desde la sesión autenticada hasta el formulario de Anulación de Boletas Emitidas."""
     page = await _abrir_portada_bhe_si_necesario(page, pasos, bhe_url, portal_url, timeout_ms)
+    if rut_emisor:
+        page = await _seleccionar_empresa_representada(page, rut_emisor, razon_social_emisor, pasos)
 
     deadline = asyncio.get_running_loop().time() + min(18.0, timeout_ms / 1000.0)
     while asyncio.get_running_loop().time() < deadline:
@@ -489,14 +593,18 @@ async def _navegar_a_anulacion_bhe(
 
 async def _seleccionar_retencion(
     page: Page,
-    tipo_retencion: Literal["emisor", "receptor"],
+    tipo_retencion: Literal["emisor", "receptor", "sin_retencion"],
     pasos: list[str],
     timeout_ms: int = 15000,
-) -> Page:
-    """Selecciona quién retiene el PPM en el paso inicial de emisión."""
+) -> tuple[Page, bool]:
+    """Selecciona quién retiene el PPM (o Sociedad sin retención) en el paso inicial BHE.
+
+    Retorna `(page, ok)`. Si SII presenta selección de emisor/receptor pero no existe
+    opción compatible con `sin_retencion`, retorna `ok=False` para evitar aplicar 15,25% erróneamente.
+    """
     ya_en_form, page = await _esperar_en_frames(page, _JS_TIENE_FORMULARIO_BHE, timeout_s=0.5)
     if ya_en_form:
-        return page
+        return page, True
 
     hay_radios, page = await _esperar_en_frames(
         page,
@@ -504,16 +612,21 @@ async def _seleccionar_retencion(
         timeout_s=8.0,
     )
     if not hay_radios:
-        return page
+        return page, True
 
     ya_en_form, page = await _esperar_en_frames(page, _JS_TIENE_FORMULARIO_BHE, timeout_s=0.3)
     if ya_en_form:
-        return page
+        return page, True
 
-    target_keywords = (
-        ["emisor", "contribuyente emisor"] if tipo_retencion == "emisor" else ["receptor", "tercero"]
-    )
-    preferred_value = "2" if tipo_retencion == "emisor" else "1"
+    if tipo_retencion == "sin_retencion":
+        target_keywords = ["sin retenci", "no retiene", "no aplica retenci", "sociedad de profesionales"]
+        preferred_value = "__none__"
+    elif tipo_retencion == "emisor":
+        target_keywords = ["emisor", "contribuyente emisor"]
+        preferred_value = "2"
+    else:
+        target_keywords = ["receptor", "tercero"]
+        preferred_value = "1"
 
     for frame in [page.main_frame, *page.frames]:
         try:
@@ -535,18 +648,26 @@ async def _seleccionar_retencion(
                 [target_keywords, preferred_value],
             )
             if marcado:
-                desc = "contribuyente emisor retiene PPM" if tipo_retencion == "emisor" else "receptor retiene PPM"
-                pasos.append(f"Régimen seleccionado: {desc}")
+                desc_map = {
+                    "emisor": "contribuyente emisor retiene PPM",
+                    "receptor": "receptor retiene PPM",
+                    "sin_retencion": "Sociedad sin retención (0%)",
+                }
+                pasos.append(f"Régimen seleccionado: {desc_map.get(tipo_retencion, tipo_retencion)}")
                 await _buscar_y_clicar_en_frames(page, ["continuar", "aceptar", "siguiente"])
                 _, page = await _esperar_en_frames(
                     page,
                     _JS_TIENE_FORMULARIO_BHE,
                     timeout_s=min(15.0, timeout_ms / 1000.0),
                 )
-                return page
+                return page, True
         except Exception:
             continue
-    return page
+
+    if tipo_retencion == "sin_retencion":
+        pasos.append("SII solicitó régimen de retención y no ofreció opción 'Sin retención' para este RUT")
+        return page, False
+    return page, True
 
 
 async def _rellenar_formulario_bhe(
@@ -861,7 +982,7 @@ async def _capturar_pdf_oficial(page: Page, pasos: list[str]) -> tuple[bytes, bo
     try:
         clicked_ver = await _buscar_y_clicar_en_frames(
             page,
-            ["ver boleta", "descargar pdf", "formato pdf", "ver en pdf"],
+            ["ver boleta", "descargar pdf", "formato pdf", "ver en pdf", "descargar", "ver comprobante"],
             excluir=["emitir", "anular"],
         )
         if clicked_ver:
@@ -902,6 +1023,33 @@ async def _capturar_pdf_oficial(page: Page, pasos: list[str]) -> tuple[bytes, bo
                     pasos.append(f"PDF oficial obtenido desde ventana 'Ver boleta' ({len(raw_popup)} bytes)")
                     return raw_popup, True
 
+            for frame in [page.main_frame, *page.frames]:
+                try:
+                    hrefs = await frame.evaluate(
+                        """() => {
+                            const anchors = Array.from(document.querySelectorAll('a[href]'));
+                            return anchors
+                                .filter(a => {
+                                    const txt = (a.innerText || '').toLowerCase();
+                                    const href = (a.getAttribute('href') || '').toLowerCase();
+                                    return a.hasAttribute('download')
+                                        || href.includes('pdf')
+                                        || txt.includes('ver boleta')
+                                        || txt.includes('descargar')
+                                        || txt.includes('ver comprobante');
+                                })
+                                .map(a => a.href)
+                                .filter(Boolean);
+                        }"""
+                    )
+                    for candidate_url in hrefs:
+                        raw_href = await _fetch_pdf_via_page(page, candidate_url)
+                        if raw_href:
+                            pasos.append(f"PDF oficial obtenido vía enlace directo ({len(raw_href)} bytes)")
+                            return raw_href, True
+                except Exception:
+                    continue
+
             target_page = popups[0] if popups else page
             pdf_bytes = await target_page.pdf(format="Letter", print_background=True)
             pasos.append(f"PDF generado desde vista oficial 'Ver boleta' ({len(pdf_bytes)} bytes)")
@@ -927,10 +1075,13 @@ async def _ejecutar_con_sesion_sii(
     incluir_screenshot: bool,
     resultado_error_fn,
     operacion_fn,
+    rut_login: str = "",
+    razon_social_emisor: str = "",
 ):
     """Abre navegador Chromium autenticado en el SII bajo el semáforo global y ejecuta `operacion_fn`."""
     login_url = (sii_login_url or os.getenv("SII_LOGIN_URL") or DEFAULT_SII_LOGIN_URL).strip()
     timeout_ms = max(10, int(os.getenv("SII_TIMEOUT_SECONDS", "45"))) * 1000
+    rut_auth = (rut_login or "").strip() or rut_emisor
 
     semaphore = _get_browser_semaphore()
     async with semaphore:
@@ -971,12 +1122,19 @@ async def _ejecutar_con_sesion_sii(
                 try:
                     autenticado, auth_estado = await _autenticar_en_sii(
                         page=page,
-                        rut_emisor=rut_emisor,
+                        rut_emisor=rut_auth,
                         clave=clave_tributaria,
                         pasos=pasos,
                         login_url=login_url,
                         timeout_ms=timeout_ms,
                     )
+                    if autenticado:
+                        page = await _seleccionar_empresa_representada(
+                            page=page,
+                            rut_empresa=rut_emisor,
+                            razon_social=razon_social_emisor,
+                            pasos=pasos,
+                        )
                     if not autenticado:
                         if auth_estado == "requiere_captcha":
                             return resultado_error_fn(
@@ -1255,7 +1413,9 @@ async def ejecutar_emision_sii(
     direccion_receptor: str = "",
     region_receptor: str = "",
     comuna_receptor: str = "",
-    tipo_retencion: Literal["emisor", "receptor"] = "emisor",
+    tipo_retencion: Literal["emisor", "receptor", "sin_retencion"] = "emisor",
+    rut_login: str = "",
+    razon_social_emisor: str = "",
     modo_borrador: bool = True,
     incluir_screenshot: bool = False,
     sii_login_url: Optional[str] = None,
@@ -1285,18 +1445,43 @@ async def ejecutar_emision_sii(
             bhe_url=bhe_url,
             portal_url=portal_url,
             timeout_ms=timeout_ms,
+            rut_emisor=rut_emisor,
+            razon_social_emisor=razon_social_emisor,
         )
 
         captcha_nav = await _detectar_captcha_o_bloqueo(page)
         if captcha_nav:
             return make_err("requiere_captcha", captcha_nav, page.url, alertas_sii, None)
 
-        page = await _seleccionar_retencion(
+        page, ret_ok = await _seleccionar_retencion(
             page,
             tipo_retencion=tipo_retencion,
             pasos=pasos,
             timeout_ms=timeout_ms,
         )
+        if not ret_ok:
+            resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            return ResultadoEmisionSII(
+                ok=False,
+                estado="regimen_retencion_no_compatible",
+                mensaje=(
+                    "El SII solicitó elegir entre retención de Emisor o Receptor y no habilitó "
+                    "'Sin retención' para este RUT. Cambia la modalidad en Mi Consulta o verifica "
+                    "tu condición de Sociedad de Profesionales en sii.cl."
+                ),
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
 
         rellenado = await _rellenar_formulario_bhe(
             page=page,
@@ -1434,6 +1619,8 @@ async def ejecutar_emision_sii(
         incluir_screenshot=incluir_screenshot,
         resultado_error_fn=make_err,
         operacion_fn=_flujo_emision,
+        rut_login=rut_login,
+        razon_social_emisor=razon_social_emisor,
     )
 
 
@@ -1442,6 +1629,8 @@ async def ejecutar_anulacion_sii(
     clave_tributaria: str,
     folio: int,
     motivo: Literal["error_digitacion", "no_pago", "no_prestacion"] = "error_digitacion",
+    rut_login: str = "",
+    razon_social_emisor: str = "",
     modo_borrador: bool = False,
     incluir_screenshot: bool = False,
     sii_login_url: Optional[str] = None,
@@ -1473,6 +1662,8 @@ async def ejecutar_anulacion_sii(
             bhe_url=bhe_url,
             portal_url=portal_url,
             timeout_ms=timeout_ms,
+            rut_emisor=rut_emisor,
+            razon_social_emisor=razon_social_emisor,
         )
 
         captcha_nav = await _detectar_captcha_o_bloqueo(page)
@@ -1635,4 +1826,642 @@ async def ejecutar_anulacion_sii(
         incluir_screenshot=incluir_screenshot,
         resultado_error_fn=make_err,
         operacion_fn=_flujo_anulacion,
+        rut_login=rut_login,
+        razon_social_emisor=razon_social_emisor,
+    )
+
+
+# --- Portal e-Boleta Primera Categoría (Boleta de Ventas y Servicios Afecta DTE 39 / Exenta DTE 41) ---
+
+_JS_TIENE_FORMULARIO_EBOLETA = """() => {
+    const body = (document.body?.innerText || '').toLowerCase();
+    const hasAmtInput = Array.from(document.querySelectorAll('input')).some(el => {
+        if (el.disabled || el.readOnly) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return false;
+        const key = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+        return key.includes('monto') || key.includes('total') || key.includes('valor') || el.type === 'number';
+    });
+    const hasKeypad = ['1','2','3','4','5','6','7','8','9','0'].every(d =>
+        Array.from(document.querySelectorAll('button')).some(b => (b.innerText || '').trim() === d)
+    );
+    const hasDocToggle = body.includes('exenta') || body.includes('afecta') || body.includes('boleta');
+    return (hasAmtInput || hasKeypad) && hasDocToggle;
+}"""
+
+_JS_TIENE_FORMULARIO_NOTA_CREDITO = """() => {
+    const body = (document.body?.innerText || '').toLowerCase();
+    const hasFolioIn = Array.from(document.querySelectorAll('input')).some(el => {
+        if (el.disabled || el.readOnly) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return false;
+        const key = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '')).toLowerCase();
+        return key.includes('folio') || key.includes('boleta') || key.includes('num') || key.includes('refer');
+    });
+    return hasFolioIn && (body.includes('nota de cr') || body.includes('anular') || body.includes('referencia'));
+}"""
+
+
+async def _abrir_portal_eboleta(
+    page: Page,
+    pasos: list[str],
+    eboleta_url: str,
+    portal_url: str,
+    timeout_ms: int,
+    rut_emisor: str = "",
+    razon_social_emisor: str = "",
+    destino_nota_credito: bool = False,
+) -> Page:
+    """Abre `eboleta.sii.cl` (o navega desde SII Servicios Online si es necesario) y selecciona empresa."""
+    await page.goto(eboleta_url, wait_until="domcontentloaded", timeout=timeout_ms)
+    await page.wait_for_timeout(900)
+    page = await _seleccionar_empresa_representada(page, rut_emisor, razon_social_emisor, pasos)
+
+    body_txt = (await page.inner_text("body")).lower()
+    if any(k in body_txt for k in ("no se encontró", "página no encontrada", "url was rejected")) or (
+        "boleta" not in body_txt and "emitir" not in body_txt and "e-boleta" not in body_txt
+    ):
+        pasos.append("Navegando a e-Boleta desde portal oficial SII")
+        await page.goto(portal_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        if await _buscar_y_clicar_en_frames(page, ["servicios online"]):
+            await page.wait_for_timeout(700)
+        if await _buscar_y_clicar_en_frames(page, ["boleta de ventas y servicios", "boletas de ventas"]):
+            await page.wait_for_timeout(700)
+        target_link = (
+            ["nota de crédito", "nota de credito", "emisión de nota de crédito"]
+            if destino_nota_credito
+            else ["e-boleta", "sistema de emisión de boletas", "emitir boleta electrónica", "emitir"]
+        )
+        await _buscar_y_clicar_en_frames(page, target_link)
+        await page.wait_for_load_state("domcontentloaded")
+        await page.wait_for_timeout(900)
+        page = await _seleccionar_empresa_representada(page, rut_emisor, razon_social_emisor, pasos)
+
+    if destino_nota_credito:
+        await _buscar_y_clicar_en_frames(
+            page,
+            ["emisión de nota de crédito", "emitir nota de crédito", "nota de crédito", "nota de credito", "anular"],
+        )
+        await page.wait_for_timeout(800)
+        page = await _seleccionar_empresa_representada(page, rut_emisor, razon_social_emisor, pasos)
+    else:
+        hay_form, page = await _esperar_en_frames(page, _JS_TIENE_FORMULARIO_EBOLETA, timeout_s=1.0)
+        if not hay_form:
+            if await _buscar_y_clicar_en_frames(page, ["emitir boleta", "emitir"], excluir=["nota de cr"]):
+                pasos.append("Ingresando al emisor e-Boleta")
+                await page.wait_for_timeout(800)
+                page = await _seleccionar_empresa_representada(page, rut_emisor, razon_social_emisor, pasos)
+    return page
+
+
+async def _rellenar_formulario_eboleta(
+    page: Page,
+    monto_total: int,
+    tipo_eboleta: Literal["eboleta_exenta", "eboleta_afecta"],
+    rut_receptor: str,
+    nombre_receptor: str,
+    glosa: str,
+    pasos: list[str],
+) -> bool:
+    """Completa monto, tipo Exenta/Afecta y detalles opcionales en e-Boleta SII."""
+    es_exenta = tipo_eboleta == "eboleta_exenta"
+    cuerpo_rec, dv_rec = limpiar_rut(rut_receptor) if (rut_receptor or "").strip() else ("", "")
+    rut_fmt = f"{int(cuerpo_rec)}-{dv_rec}" if cuerpo_rec and dv_rec else ""
+
+    for frame in [page.main_frame, *page.frames]:
+        try:
+            # 1) Tipo de documento (Exenta vs Afecta)
+            await frame.evaluate(
+                """(esExenta) => {
+                    const norm = s => (s || '').toLowerCase();
+                    const prefer = esExenta ? ['exenta', 'no afecta'] : ['afecta'];
+                    const avoid = esExenta ? ['afecta y no'] : ['no afecta', 'exenta'];
+
+                    for (const rd of document.querySelectorAll('input[type="radio"], input[type="checkbox"]')) {
+                        const lbl = norm(rd.closest('label')?.innerText || rd.parentElement?.innerText || rd.value || '');
+                        if (!lbl) continue;
+                        if (prefer.some(k => lbl.includes(k)) && (esExenta || !lbl.includes('no afecta'))) {
+                            rd.checked = true;
+                            rd.click();
+                            rd.dispatchEvent(new Event('change', { bubbles: true }));
+                            return true;
+                        }
+                    }
+
+                    for (const sel of document.querySelectorAll('select')) {
+                        for (const opt of sel.options) {
+                            const t = norm(opt.text);
+                            if (prefer.some(k => t.includes(k)) && (esExenta || !t.includes('no afecta'))) {
+                                sel.value = opt.value;
+                                sel.dispatchEvent(new Event('change', { bubbles: true }));
+                                return true;
+                            }
+                        }
+                    }
+
+                    for (const btn of document.querySelectorAll('button, a, [role="tab"], [role="button"], label')) {
+                        const rect = btn.getBoundingClientRect();
+                        if (rect.width === 0 && rect.height === 0) continue;
+                        const t = norm(btn.innerText || btn.value || '');
+                        if (t.length > 60) continue;
+                        if (prefer.some(k => t.includes(k)) && !avoid.some(a => t.includes(a) && !esExenta)) {
+                            btn.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }""",
+                es_exenta,
+            )
+
+            # 2) Ingresar monto total (input directo o teclado calculadora)
+            monto_ok = await frame.evaluate(
+                """(montoStr) => {
+                    const setVal = (el, val) => {
+                        el.focus();
+                        el.value = String(val);
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.dispatchEvent(new Event('blur', { bubbles: true }));
+                        return true;
+                    };
+                    const inputs = Array.from(document.querySelectorAll('input')).filter(el => {
+                        if (el.disabled || el.readOnly) return false;
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width === 0 && rect.height === 0) return false;
+                        const t = (el.type || 'text').toLowerCase();
+                        return ['text', 'number', 'tel', 'search', ''].includes(t);
+                    });
+                    const montoIn = inputs.find(el => {
+                        const key = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                        return key.includes('monto') || key.includes('total') || key.includes('valor') || el.type === 'number';
+                    }) || inputs[0];
+                    if (montoIn) {
+                        return setVal(montoIn, montoStr);
+                    }
+                    // Calculadora numérica estilo app e-Boleta
+                    const btns = Array.from(document.querySelectorAll('button'));
+                    const hasKeypad = ['0','1','2','3','4','5','6','7','8','9'].every(d => btns.some(b => (b.innerText || '').trim() === d));
+                    if (hasKeypad) {
+                        for (const ch of montoStr) {
+                            const b = btns.find(x => (x.innerText || '').trim() === ch);
+                            if (b) b.click();
+                        }
+                        return true;
+                    }
+                    return false;
+                }""",
+                str(int(monto_total)),
+            )
+            if not monto_ok:
+                continue
+
+            # 3) Expandir detalles opcionales si existen y llenar receptor/glosa
+            await _buscar_y_clicar_en_frames(
+                page,
+                ["agregar detalle", "detalles", "datos del receptor", "detalle opcional"],
+                excluir=["emitir"],
+            )
+            await page.wait_for_timeout(300)
+
+            await frame.evaluate(
+                """([rutRec, nombreRec, glosaTxt]) => {
+                    const setVal = (el, val) => {
+                        if (!el || !val) return;
+                        el.focus();
+                        el.value = String(val);
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.dispatchEvent(new Event('blur', { bubbles: true }));
+                    };
+                    const isVisible = el => el && !el.disabled && !el.readOnly && (el.offsetParent !== null || el.getBoundingClientRect().width > 0);
+                    const pick = sel => Array.from(document.querySelectorAll(sel)).filter(isVisible)[0] || null;
+                    if (rutRec) {
+                        setVal(pick('input[name*="rut" i]:not([name*="emisor" i]), input[placeholder*="rut" i]'), rutRec);
+                    }
+                    if (nombreRec) {
+                        setVal(pick('input[name*="nombre" i], input[name*="razon" i], input[placeholder*="nombre" i]'), nombreRec);
+                    }
+                    if (glosaTxt) {
+                        setVal(pick('textarea, input[name*="glosa" i], input[name*="detalle" i], input[name*="desc" i], input[placeholder*="detalle" i]'), glosaTxt);
+                    }
+                }""",
+                [rut_fmt, (nombre_receptor or "").strip(), (glosa or "").strip()],
+            )
+
+            pasos.append(
+                f"Formulario e-Boleta completado ({'Exenta IVA' if es_exenta else 'Afecta 19% IVA'}, monto ${monto_total})"
+            )
+            return True
+        except Exception:
+            continue
+    return False
+
+
+async def ejecutar_emision_eboleta_sii(
+    rut_emisor: str,
+    clave_tributaria: str,
+    monto_total: int,
+    glosa: str = "",
+    tipo_eboleta: Literal["eboleta_exenta", "eboleta_afecta"] = "eboleta_exenta",
+    rut_receptor: str = "",
+    nombre_receptor: str = "",
+    rut_login: str = "",
+    razon_social_emisor: str = "",
+    modo_borrador: bool = True,
+    incluir_screenshot: bool = False,
+    sii_login_url: Optional[str] = None,
+    sii_eboleta_url: Optional[str] = None,
+    sii_portal_url: Optional[str] = None,
+) -> ResultadoEmisionSII:
+    """Emite Boleta de Ventas y Servicios Electrónica (e-Boleta Exenta DTE 41 / Afecta DTE 39) en eboleta.sii.cl."""
+    pasos: list[str] = []
+    eboleta_url = (sii_eboleta_url or os.getenv("SII_EBOLETA_URL") or DEFAULT_SII_EBOLETA_URL).strip()
+    portal_url = (sii_portal_url or os.getenv("SII_PORTAL_URL") or DEFAULT_SII_PORTAL_URL).strip()
+
+    def make_err(estado: str, msg: str, url: str, alertas: list[str], shot: Optional[str]) -> ResultadoEmisionSII:
+        return ResultadoEmisionSII(
+            ok=False,
+            estado=estado,
+            mensaje=msg,
+            url_final=url,
+            alertas_sii=alertas,
+            pasos_ejecutados=pasos,
+            screenshot_base64=shot,
+        )
+
+    async def _flujo_eboleta(page: Page, alertas_sii: list[str], timeout_ms: int) -> ResultadoEmisionSII:
+        page = await _abrir_portal_eboleta(
+            page=page,
+            pasos=pasos,
+            eboleta_url=eboleta_url,
+            portal_url=portal_url,
+            timeout_ms=timeout_ms,
+            rut_emisor=rut_emisor,
+            razon_social_emisor=razon_social_emisor,
+            destino_nota_credito=False,
+        )
+
+        captcha_nav = await _detectar_captcha_o_bloqueo(page)
+        if captcha_nav:
+            return make_err("requiere_captcha", captcha_nav, page.url, alertas_sii, None)
+
+        rellenado = await _rellenar_formulario_eboleta(
+            page=page,
+            monto_total=monto_total,
+            tipo_eboleta=tipo_eboleta,
+            rut_receptor=rut_receptor,
+            nombre_receptor=nombre_receptor,
+            glosa=glosa,
+            pasos=pasos,
+        )
+        if not rellenado:
+            resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            return ResultadoEmisionSII(
+                ok=False,
+                estado="formulario_no_encontrado",
+                mensaje=f"No se encontró el formulario de emisión en eboleta.sii.cl (URL: {page.url}).",
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        # Si existe botón de vista previa / validar distinto de emisión definitiva, avanzamos incluso en borrador.
+        preview_clicked = await _buscar_y_clicar_en_frames(
+            page,
+            ["vista previa", "validar y visualizar", "validar", "continuar"],
+            excluir=["emitir"],
+        )
+        if preview_clicked:
+            await page.wait_for_timeout(700)
+            pasos.append("Vista previa e-Boleta validada")
+
+        resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+        if modo_borrador:
+            png_bytes = await page.screenshot(full_page=True)
+            _guardar_preview_local_si_corresponde(png_bytes)
+            captura = base64.b64encode(png_bytes).decode("ascii") if incluir_screenshot else None
+            return ResultadoEmisionSII(
+                ok=True,
+                estado="borrador_listo",
+                mensaje="Prueba e-Boleta exitosa hasta borrador previo (sin emitir documento real).",
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        alertas_antes = len(alertas_sii)
+        emitido = await _buscar_y_clicar_en_frames(
+            page,
+            ["emitir boleta", "confirmar emisión", "confirmar", "emitir"],
+            excluir=["cancelar", "volver", "nota de cr"],
+        )
+        if not emitido:
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            return ResultadoEmisionSII(
+                ok=False,
+                estado="boton_emitir_no_encontrado",
+                mensaje="No se encontró el botón definitivo de emisión en eboleta.sii.cl.",
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        await page.wait_for_load_state("domcontentloaded")
+        await page.wait_for_timeout(1000)
+
+        # Si tras el primer clic aparece modal de confirmación ("Confirmar emisión" / "Aceptar"), confirmarlo.
+        _, botones_post, _ = await _inspeccionar_vista_sii(page)
+        if any(any(k in b.lower() for k in ("confirmar", "aceptar emisión", "sí, emitir")) for b in botones_post):
+            if await _buscar_y_clicar_en_frames(page, ["confirmar", "aceptar emisión", "sí, emitir"], excluir=["cancelar"]):
+                await page.wait_for_load_state("domcontentloaded")
+                await page.wait_for_timeout(1000)
+
+        nuevas_alertas = alertas_sii[alertas_antes:]
+        if nuevas_alertas:
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            return ResultadoEmisionSII(
+                ok=False,
+                estado="error_validacion_formulario",
+                mensaje=f"Validación e-Boleta SII: {'; '.join(nuevas_alertas)}",
+                url_final=page.url,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        pasos.append("e-Boleta confirmada y emitida ante el SII")
+        folio, codigo_verificacion = await _extraer_folio_y_verificacion(page)
+        captura = (
+            base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+            if incluir_screenshot
+            else None
+        )
+        pdf_bytes, pdf_oficial = await _capturar_pdf_oficial(page, pasos)
+        doc_etiqueta = "Boleta Exenta" if tipo_eboleta == "eboleta_exenta" else "Boleta Electrónica"
+
+        return ResultadoEmisionSII(
+            ok=True,
+            estado="emitida",
+            mensaje=f"{doc_etiqueta} N° {folio or 'S/N'} emitida exitosamente.",
+            folio=folio,
+            pdf_bytes=pdf_bytes,
+            pdf_es_oficial_sii=pdf_oficial,
+            url_final=page.url,
+            codigo_verificacion=codigo_verificacion,
+            pasos_ejecutados=pasos,
+            screenshot_base64=captura,
+        )
+
+    return await _ejecutar_con_sesion_sii(
+        rut_emisor=rut_emisor,
+        clave_tributaria=clave_tributaria,
+        pasos=pasos,
+        sii_login_url=sii_login_url,
+        incluir_screenshot=incluir_screenshot,
+        resultado_error_fn=make_err,
+        operacion_fn=_flujo_eboleta,
+        rut_login=rut_login,
+        razon_social_emisor=razon_social_emisor,
+    )
+
+
+async def ejecutar_anulacion_eboleta_sii(
+    rut_emisor: str,
+    clave_tributaria: str,
+    folio: int,
+    motivo: Literal["error_digitacion", "no_pago", "no_prestacion"] = "error_digitacion",
+    rut_login: str = "",
+    razon_social_emisor: str = "",
+    modo_borrador: bool = False,
+    incluir_screenshot: bool = False,
+    sii_login_url: Optional[str] = None,
+    sii_eboleta_url: Optional[str] = None,
+    sii_portal_url: Optional[str] = None,
+) -> ResultadoAnulacionSII:
+    """Emite Nota de Crédito Electrónica para anular una e-Boleta (Primera Categoría) en SII."""
+    pasos: list[str] = []
+    eboleta_url = (sii_eboleta_url or os.getenv("SII_EBOLETA_URL") or DEFAULT_SII_EBOLETA_URL).strip()
+    portal_url = (sii_portal_url or os.getenv("SII_PORTAL_URL") or DEFAULT_SII_PORTAL_URL).strip()
+
+    def make_err(estado: str, msg: str, url: str, alertas: list[str], shot: Optional[str]) -> ResultadoAnulacionSII:
+        return ResultadoAnulacionSII(
+            ok=False,
+            estado=estado,
+            mensaje=msg,
+            folio=folio,
+            motivo=motivo,
+            url_final=url,
+            alertas_sii=alertas,
+            pasos_ejecutados=pasos,
+            screenshot_base64=shot,
+        )
+
+    motivo_desc = {
+        "error_digitacion": f"Anula Boleta Electrónica N° {folio} por error de digitación",
+        "no_pago": f"Anula Boleta Electrónica N° {folio} por devolución / no pago",
+        "no_prestacion": f"Anula Boleta Electrónica N° {folio} por servicio no prestado",
+    }.get(motivo, f"Anula Boleta Electrónica N° {folio}")
+
+    async def _flujo_nota_credito(page: Page, alertas_sii: list[str], timeout_ms: int) -> ResultadoAnulacionSII:
+        page = await _abrir_portal_eboleta(
+            page=page,
+            pasos=pasos,
+            eboleta_url=eboleta_url,
+            portal_url=portal_url,
+            timeout_ms=timeout_ms,
+            rut_emisor=rut_emisor,
+            razon_social_emisor=razon_social_emisor,
+            destino_nota_credito=True,
+        )
+
+        captcha_nav = await _detectar_captcha_o_bloqueo(page)
+        if captcha_nav:
+            return make_err(
+                "requiere_captcha",
+                "La Nota de Crédito Electrónica en SII solicita CAPTCHA visual. Emítela directamente en sii.cl y luego usa 'Solo restablecer registro local'.",
+                page.url,
+                alertas_sii,
+                None,
+            )
+
+        hay_form, page = await _esperar_en_frames(page, _JS_TIENE_FORMULARIO_NOTA_CREDITO, timeout_s=6.0)
+        if not hay_form:
+            resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            return ResultadoAnulacionSII(
+                ok=False,
+                estado="formulario_no_encontrado",
+                mensaje=(
+                    f"No se encontró el formulario de Nota de Crédito Electrónica en SII para el Folio N° {folio}. "
+                    "Puedes emitir la Nota de Crédito directamente en sii.cl y usar 'Solo restablecer registro local'."
+                ),
+                folio=folio,
+                motivo=motivo,
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        cuerpo_em, dv_em = limpiar_rut(rut_emisor)
+        rut_em_str = f"{int(cuerpo_em)}-{dv_em}" if cuerpo_em and dv_em else ""
+
+        for frame in [page.main_frame, *page.frames]:
+            try:
+                await frame.evaluate(
+                    """([folioStr, razonTxt, rutFallback]) => {
+                        const setVal = (el, val) => {
+                            if (!el || !val) return false;
+                            el.focus();
+                            el.value = String(val);
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                            el.dispatchEvent(new Event('blur', { bubbles: true }));
+                            return true;
+                        };
+                        const isVis = el => el && !el.disabled && !el.readOnly && (el.offsetParent !== null || el.getBoundingClientRect().width > 0);
+                        const pick = sel => Array.from(document.querySelectorAll(sel)).filter(isVis)[0] || null;
+                        setVal(pick('input[name*="folio" i], input[name*="boleta" i], input[name*="num" i]'), folioStr);
+                        setVal(pick('input[name*="razon" i], input[name*="glosa" i], textarea'), razonTxt);
+                        const rutIn = pick('input[name*="rut_rec" i], input[name*="receptor" i]');
+                        if (rutIn && !rutIn.value.trim() && rutFallback) setVal(rutIn, rutFallback);
+                        const sel = Array.from(document.querySelectorAll('select')).find(s => Array.from(s.options).some(o => (o.text || '').toLowerCase().includes('anula')));
+                        if (sel) {
+                            const opt = Array.from(sel.options).find(o => (o.text || '').toLowerCase().includes('anula'));
+                            if (opt) { sel.value = opt.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+                        }
+                    }""",
+                    [str(folio), motivo_desc, rut_em_str],
+                )
+            except Exception:
+                continue
+
+        pasos.append(f"Datos de Nota de Crédito completados para e-Boleta N° {folio}")
+
+        if await _buscar_y_clicar_en_frames(page, ["validar y visualizar", "buscar", "validar", "continuar"], excluir=["volver", "cancelar"]):
+            await page.wait_for_timeout(800)
+
+        captcha_post = await _detectar_captcha_o_bloqueo(page)
+        if captcha_post:
+            return make_err(
+                "requiere_captcha",
+                "El SII solicitó ingresar CAPTCHA visual para confirmar la Nota de Crédito Electrónica. Complétala en sii.cl y usa 'Solo restablecer registro local'.",
+                page.url,
+                alertas_sii,
+                None,
+            )
+
+        resumen_pre, botones_pre, campos_pre = await _inspeccionar_vista_sii(page)
+        if modo_borrador:
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            return ResultadoAnulacionSII(
+                ok=True,
+                estado="borrador_listo",
+                mensaje=f"Borrador de Nota de Crédito listo para e-Boleta N° {folio} (sin emitir).",
+                folio=folio,
+                motivo=motivo,
+                url_final=page.url,
+                resumen_sii=resumen_pre,
+                botones_detectados=botones_pre,
+                campos_formulario=campos_pre,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        clicked = await _buscar_y_clicar_en_frames(
+            page,
+            ["emitir nota de cr", "emitir", "confirmar"],
+            excluir=["volver", "cancelar"],
+        )
+        if clicked:
+            await page.wait_for_load_state("domcontentloaded")
+            await page.wait_for_timeout(1000)
+            pasos.append("Nota de Crédito Electrónica emitida ante el SII")
+
+        resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+        captura = (
+            base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+            if incluir_screenshot
+            else None
+        )
+        txt = resumen_sii.lower()
+        if any(kw in txt for kw in ("emitida", "anulada", "nota de crédito", "folio", "exitos")):
+            return ResultadoAnulacionSII(
+                ok=True,
+                estado="anulada",
+                mensaje=f"Nota de Crédito Electrónica emitida para anular e-Boleta N° {folio}.",
+                folio=folio,
+                motivo=motivo,
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        return ResultadoAnulacionSII(
+            ok=False,
+            estado="resultado_indeterminado",
+            mensaje="No se pudo confirmar la emisión de la Nota de Crédito Electrónica en sii.cl.",
+            folio=folio,
+            motivo=motivo,
+            url_final=page.url,
+            resumen_sii=resumen_sii,
+            botones_detectados=botones_sii,
+            campos_formulario=campos_sii,
+            alertas_sii=alertas_sii,
+            pasos_ejecutados=pasos,
+            screenshot_base64=captura,
+        )
+
+    return await _ejecutar_con_sesion_sii(
+        rut_emisor=rut_emisor,
+        clave_tributaria=clave_tributaria,
+        pasos=pasos,
+        sii_login_url=sii_login_url,
+        incluir_screenshot=incluir_screenshot,
+        resultado_error_fn=make_err,
+        operacion_fn=_flujo_nota_credito,
+        rut_login=rut_login,
+        razon_social_emisor=razon_social_emisor,
     )

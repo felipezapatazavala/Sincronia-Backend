@@ -47,31 +47,68 @@ def _construir_cuerpo_texto(
     tasa_pct: str,
     glosa: str,
     app_store_url: str,
+    tipo_documento: str = "bhe",
+    tipo_retencion: str = "emisor",
+    monto_neto: int = 0,
+    monto_iva: int = 0,
 ) -> str:
     folio_txt = f"N° {folio}" if folio > 0 else "(en verificación SII)"
     esp_linea = f"{especialidad}\n" if especialidad else ""
     pie_app = f"Descarga Sincronía en App Store: {app_store_url}\n" if app_store_url else ""
+    doc_kind = (tipo_documento or "bhe").strip().lower()
+    receptor_linea = (
+        f"{receptor_mostrar} (RUT: {rut_receptor_fmt})" if (rut_receptor_fmt or "").strip() else receptor_mostrar
+    )
+
+    if doc_kind == "eboleta_exenta":
+        titulo_doc = "Boleta Electrónica Exenta Oficial"
+        montos_txt = (
+            f"• Monto Exento: {formatear_clp(monto_bruto)}\n"
+            f"• IVA (Exento): $0\n"
+            f"• Total Pagado: {formatear_clp(monto_bruto)}\n"
+        )
+    elif doc_kind == "eboleta_afecta":
+        titulo_doc = "Boleta de Ventas y Servicios Electrónica Oficial"
+        neto_v = monto_neto or round(monto_bruto / 1.19)
+        iva_v = monto_iva if monto_iva > 0 else max(0, monto_bruto - neto_v)
+        montos_txt = (
+            f"• Monto Neto: {formatear_clp(neto_v)}\n"
+            f"• IVA (19%): {formatear_clp(iva_v)}\n"
+            f"• Total Pagado: {formatear_clp(monto_bruto)}\n"
+        )
+    else:
+        titulo_doc = "Boleta de Honorarios Electrónica Oficial"
+        if tipo_retencion == "sin_retencion" or retencion_sii == 0:
+            montos_txt = (
+                f"• Total Honorarios (Bruto): {formatear_clp(monto_bruto)}\n"
+                f"• Retención SII (0% · Sin retención): $0\n"
+                f"• Total Líquido: {formatear_clp(monto_liquido)}\n"
+            )
+        else:
+            montos_txt = (
+                f"• Total Honorarios (Bruto): {formatear_clp(monto_bruto)}\n"
+                f"• Retención SII ({tasa_pct}): {formatear_clp(retencion_sii)}\n"
+                f"• Total Líquido: {formatear_clp(monto_liquido)}\n"
+            )
 
     return (
         f"Estimado(a) {receptor_mostrar},\n\n"
-        f"Junto con saludar, te compartimos adjunta tu Boleta de Honorarios Electrónica Oficial {folio_txt} "
+        f"Junto con saludar, te compartimos adjunta tu {titulo_doc} {folio_txt} "
         f"emitida ante el Servicio de Impuestos Internos (SII), correspondiente a la atención de {nombre_paciente}.\n\n"
         f"--- DETALLE DEL DOCUMENTO ---\n"
         f"• Folio SII: {folio_txt}\n"
-        f"• Profesional: {prof_mostrar}\n"
+        f"• Emisor: {prof_mostrar}\n"
         f"• Paciente: {nombre_paciente}\n"
-        f"• Receptor: {receptor_mostrar} (RUT: {rut_receptor_fmt})\n"
+        f"• Receptor: {receptor_linea}\n"
         f"• Prestación: {glosa}\n"
-        f"• Total Honorarios (Bruto): {formatear_clp(monto_bruto)}\n"
-        f"• Retención SII ({tasa_pct}): {formatear_clp(retencion_sii)}\n"
-        f"• Total Líquido: {formatear_clp(monto_liquido)}\n"
+        f"{montos_txt}"
         f"-----------------------------\n\n"
         f"Este documento adjunto en formato PDF es oficial y válido para reembolso en Isapre, Fonasa o Seguro Complementario de Salud.\n\n"
         f"Atentamente,\n\n"
         f"{prof_mostrar}\n"
         f"{esp_linea}\n"
         f"—\n"
-        f"Sincronía Salud • Gestión Clínica & Emisión BHE\n"
+        f"Sincronía Salud • Gestión Clínica & Emisión SII\n"
         f"{pie_app}"
     )
 
@@ -89,6 +126,10 @@ def _construir_cuerpo_html(
     tasa_pct: str,
     glosa: str,
     app_store_url: str,
+    tipo_documento: str = "bhe",
+    tipo_retencion: str = "emisor",
+    monto_neto: int = 0,
+    monto_iva: int = 0,
 ) -> str:
     esc = html.escape
     folio_txt = f"N° {folio}" if folio > 0 else "Emitida ante SII"
@@ -99,6 +140,38 @@ def _construir_cuerpo_html(
         if app_store_url
         else ""
     )
+    doc_kind = (tipo_documento or "bhe").strip().lower()
+    receptor_html = (
+        f"{esc(receptor_mostrar)} ({esc(rut_receptor_fmt)})" if (rut_receptor_fmt or "").strip() else esc(receptor_mostrar)
+    )
+
+    if doc_kind == "eboleta_exenta":
+        header_label = "Boleta No Afecta o Exenta Electrónica SII"
+        doc_desc = "Boleta Electrónica Exenta Oficial"
+        montos_rows = (
+            f"<tr><td style='padding:5px 0;color:#475569;border-top:1px solid #E2E8F0;'>Monto Exento</td><td align='right' style='padding:5px 0;border-top:1px solid #E2E8F0;'>{esc(formatear_clp(monto_bruto))}</td></tr>"
+            f"<tr><td style='padding:5px 0;color:#475569;'>IVA (Exento)</td><td align='right' style='padding:5px 0;'>$0</td></tr>"
+            f"<tr><td style='padding:8px 0 2px;font-weight:700;color:#0D7A75;border-top:1px solid #CBD5E1;'>Total Pagado</td><td align='right' style='padding:8px 0 2px;font-weight:700;color:#0D7A75;border-top:1px solid #CBD5E1;'>{esc(formatear_clp(monto_bruto))}</td></tr>"
+        )
+    elif doc_kind == "eboleta_afecta":
+        header_label = "Boleta de Ventas y Servicios Electrónica SII"
+        doc_desc = "Boleta de Ventas y Servicios Electrónica Oficial"
+        neto_v = monto_neto or round(monto_bruto / 1.19)
+        iva_v = monto_iva if monto_iva > 0 else max(0, monto_bruto - neto_v)
+        montos_rows = (
+            f"<tr><td style='padding:5px 0;color:#475569;border-top:1px solid #E2E8F0;'>Monto Neto</td><td align='right' style='padding:5px 0;border-top:1px solid #E2E8F0;'>{esc(formatear_clp(neto_v))}</td></tr>"
+            f"<tr><td style='padding:5px 0;color:#475569;'>IVA (19%)</td><td align='right' style='padding:5px 0;'>{esc(formatear_clp(iva_v))}</td></tr>"
+            f"<tr><td style='padding:8px 0 2px;font-weight:700;color:#0D7A75;border-top:1px solid #CBD5E1;'>Total Pagado</td><td align='right' style='padding:8px 0 2px;font-weight:700;color:#0D7A75;border-top:1px solid #CBD5E1;'>{esc(formatear_clp(monto_bruto))}</td></tr>"
+        )
+    else:
+        header_label = "Boleta de Honorarios Electrónica SII"
+        doc_desc = "Boleta de Honorarios Electrónica Oficial"
+        ret_label = "Retención SII (0% · Sin retención)" if (tipo_retencion == "sin_retencion" or retencion_sii == 0) else f"Retención SII ({esc(tasa_pct)})"
+        montos_rows = (
+            f"<tr><td style='padding:5px 0;color:#475569;border-top:1px solid #E2E8F0;'>Total Honorarios (Bruto)</td><td align='right' style='padding:5px 0;border-top:1px solid #E2E8F0;'>{esc(formatear_clp(monto_bruto))}</td></tr>"
+            f"<tr><td style='padding:5px 0;color:#475569;'>{ret_label}</td><td align='right' style='padding:5px 0;'>{esc(formatear_clp(retencion_sii))}</td></tr>"
+            f"<tr><td style='padding:8px 0 2px;font-weight:700;color:#0D7A75;border-top:1px solid #CBD5E1;'>Total Líquido</td><td align='right' style='padding:8px 0 2px;font-weight:700;color:#0D7A75;border-top:1px solid #CBD5E1;'>{esc(formatear_clp(monto_liquido))}</td></tr>"
+        )
 
     return f"""<!DOCTYPE html>
 <html lang="es">
@@ -109,7 +182,7 @@ def _construir_cuerpo_html(
         <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:580px;background:#FFFFFF;border-radius:14px;overflow:hidden;border:1px solid #E2E8F0;">
           <tr>
             <td style="background:linear-gradient(135deg,#0D7A75,#249E8F);padding:22px 28px;color:#FFFFFF;">
-              <div style="font-size:12px;letter-spacing:0.8px;text-transform:uppercase;opacity:0.9;">Boleta de Honorarios Electrónica SII</div>
+              <div style="font-size:12px;letter-spacing:0.8px;text-transform:uppercase;opacity:0.9;">{esc(header_label)}</div>
               <div style="font-size:22px;font-weight:700;margin-top:4px;">Documento Oficial {esc(folio_txt)}</div>
             </td>
           </tr>
@@ -117,17 +190,15 @@ def _construir_cuerpo_html(
             <td style="padding:26px 28px;font-size:15px;line-height:1.6;color:#1E293B;">
               <p style="margin:0 0 14px;">Estimado(a) <strong>{esc(receptor_mostrar)}</strong>,</p>
               <p style="margin:0 0 20px;">
-                Junto con saludar, te compartimos adjunta tu <strong>Boleta de Honorarios Electrónica Oficial ({esc(folio_txt)})</strong>
+                Junto con saludar, te compartimos adjunta tu <strong>{esc(doc_desc)} ({esc(folio_txt)})</strong>
                 emitida ante el Servicio de Impuestos Internos (SII), correspondiente a la atención de <strong>{esc(nombre_paciente)}</strong>.
               </p>
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;padding:14px 16px;font-size:14px;">
-                <tr><td style="padding:5px 0;color:#475569;">Profesional</td><td align="right" style="padding:5px 0;font-weight:600;">{esc(prof_mostrar)}</td></tr>
+                <tr><td style="padding:5px 0;color:#475569;">Emisor</td><td align="right" style="padding:5px 0;font-weight:600;">{esc(prof_mostrar)}</td></tr>
                 <tr><td style="padding:5px 0;color:#475569;">Paciente</td><td align="right" style="padding:5px 0;font-weight:600;">{esc(nombre_paciente)}</td></tr>
-                <tr><td style="padding:5px 0;color:#475569;">Receptor</td><td align="right" style="padding:5px 0;font-weight:600;">{esc(receptor_mostrar)} ({esc(rut_receptor_fmt)})</td></tr>
+                <tr><td style="padding:5px 0;color:#475569;">Receptor</td><td align="right" style="padding:5px 0;font-weight:600;">{receptor_html}</td></tr>
                 <tr><td style="padding:5px 0;color:#475569;">Prestación</td><td align="right" style="padding:5px 0;">{esc(glosa)}</td></tr>
-                <tr><td style="padding:5px 0;color:#475569;border-top:1px solid #E2E8F0;">Total Honorarios (Bruto)</td><td align="right" style="padding:5px 0;border-top:1px solid #E2E8F0;">{esc(formatear_clp(monto_bruto))}</td></tr>
-                <tr><td style="padding:5px 0;color:#475569;">Retención SII ({esc(tasa_pct)})</td><td align="right" style="padding:5px 0;">{esc(formatear_clp(retencion_sii))}</td></tr>
-                <tr><td style="padding:8px 0 2px;font-weight:700;color:#0D7A75;border-top:1px solid #CBD5E1;">Total Líquido</td><td align="right" style="padding:8px 0 2px;font-weight:700;color:#0D7A75;border-top:1px solid #CBD5E1;">{esc(formatear_clp(monto_liquido))}</td></tr>
+                {montos_rows}
               </table>
               <p style="margin:18px 0 0;font-size:13px;color:#475569;">
                 El archivo PDF adjunto es oficial y válido para reembolsos en Isapre, Fonasa o Seguro Complementario de Salud.
@@ -226,6 +297,10 @@ async def enviar_boleta_por_correo(
     profesion_profesional: str,
     pdf_bytes: bytes,
     client: Optional[httpx.AsyncClient] = None,
+    tipo_documento: str = "bhe",
+    tipo_retencion: str = "emisor",
+    monto_neto: int = 0,
+    monto_iva: int = 0,
 ) -> tuple[bool, str]:
     """Envía la boleta oficial en PDF al paciente/apoderado vía Gmail Apps Script (si está configurado) o Resend."""
     gmail_webhook = os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()
@@ -243,11 +318,16 @@ async def enviar_boleta_por_correo(
     paciente_mostrar = _sanitizar_linea(nombre_paciente) or receptor_mostrar
     prof_mostrar = _sanitizar_linea(nombre_profesional) or "Tu Profesional de Salud"
     especialidad = _sanitizar_linea(profesion_profesional)
-    rut_fmt = formatear_rut_visual(rut_receptor)
+    rut_fmt = formatear_rut_visual(rut_receptor) if (rut_receptor or "").strip() else ""
     tasa_pct = f"{tasa_retencion * 100:.2f}%".replace(".", ",")
     folio_asunto = f"N° {folio}" if folio > 0 else "Oficial SII"
-
-    asunto = _sanitizar_linea(f"Boleta de Honorarios Electrónica {folio_asunto} - {prof_mostrar}")
+    doc_kind = (tipo_documento or "bhe").strip().lower()
+    if doc_kind == "eboleta_exenta":
+        asunto = _sanitizar_linea(f"Boleta Electrónica Exenta {folio_asunto} - {prof_mostrar}")
+    elif doc_kind == "eboleta_afecta":
+        asunto = _sanitizar_linea(f"Boleta Electrónica {folio_asunto} - {prof_mostrar}")
+    else:
+        asunto = _sanitizar_linea(f"Boleta de Honorarios Electrónica {folio_asunto} - {prof_mostrar}")
     cuerpo_texto = _construir_cuerpo_texto(
         receptor_mostrar=receptor_mostrar,
         nombre_paciente=paciente_mostrar,
@@ -261,6 +341,10 @@ async def enviar_boleta_por_correo(
         tasa_pct=tasa_pct,
         glosa=glosa,
         app_store_url=app_store_url,
+        tipo_documento=doc_kind,
+        tipo_retencion=tipo_retencion,
+        monto_neto=monto_neto,
+        monto_iva=monto_iva,
     )
     cuerpo_html = _construir_cuerpo_html(
         receptor_mostrar=receptor_mostrar,
@@ -275,6 +359,10 @@ async def enviar_boleta_por_correo(
         tasa_pct=tasa_pct,
         glosa=glosa,
         app_store_url=app_store_url,
+        tipo_documento=doc_kind,
+        tipo_retencion=tipo_retencion,
+        monto_neto=monto_neto,
+        monto_iva=monto_iva,
     )
 
     nombre_archivo = f"Boleta_Oficial_SII_{folio}.pdf" if folio > 0 else "Boleta_Oficial_SII.pdf"
