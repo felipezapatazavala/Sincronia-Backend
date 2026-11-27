@@ -16,10 +16,10 @@ import httpx
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from email_service import enviar_codigo_acceso_email
+from email_service import enviar_boleta_por_correo, enviar_codigo_acceso_email, enviar_mensaje_paciente_email
 from google_play_billing import GooglePlayBillingError, verify_and_acknowledge_subscription
 from rate_limiter import SlidingWindowRateLimiter, exigir_rate_limit, extraer_ip_cliente, headers_rate_limit
-from rut_utils import es_rut_valido, formatear_rut_api
+from rut_utils import calcular_montos_bhe, es_rut_valido, formatear_rut_api
 from security import (
     AuthenticatedPrincipal,
     autenticar_admin,
@@ -29,6 +29,15 @@ from security import (
     validar_email_opcional,
 )
 from storekit_verifier import seleccionar_mejor_entitlement
+from web_export import (
+    build_appointments_csv_bytes,
+    build_bhe_sii_pdf_bytes,
+    build_patients_csv_bytes,
+    build_payments_csv_bytes,
+    build_report_pdf_bytes,
+    build_xlsx_bytes,
+    build_zip_bytes,
+)
 from web_store import AuthCodeError, PromoCodeError, WebAccountRecord, WebStore
 
 PRO_PLANS = {
@@ -196,6 +205,46 @@ class PatientBulkDeleteRequest(BaseModel):
 
 class PatientXlsxParseRequest(BaseModel):
     fileBase64: str = Field(min_length=8, max_length=8_000_000)
+
+
+class PatientClearAllRequest(BaseModel):
+    confirmText: str = Field(min_length=1, max_length=32)
+
+
+class AppointmentBulkCreateRequest(BaseModel):
+    pacienteID: str = Field(min_length=4, max_length=64)
+    nombrePaciente: str = Field(min_length=1, max_length=200)
+    dates: list[str] = Field(min_length=1, max_length=52)
+    duracion: int = Field(default=60, ge=15, le=480)
+    modalidad: Literal["Presencial", "Online"] = "Presencial"
+    estado: Literal["Agendada", "Realizada", "Cancelada"] = "Agendada"
+    notas: str = Field(default="", max_length=4000)
+    linkReunion: str = Field(default="", max_length=500)
+    ignoreConflict: bool = False
+
+
+class EmailNotificationRequest(BaseModel):
+    to: str = Field(min_length=5, max_length=254)
+    subject: str = Field(min_length=1, max_length=200)
+    message: str = Field(min_length=1, max_length=8000)
+
+
+class SendBoletaEmailRequest(BaseModel):
+    correoDestino: Optional[str] = Field(default=None, max_length=254)
+
+
+class ExportDocumentRequest(BaseModel):
+    kind: Literal[
+        "contactos_pagos_xlsx",
+        "contactos_pagos_pdf",
+        "pacientes_xlsx",
+        "citas_xlsx",
+        "pagos_xlsx",
+        "paquete_completo_zip",
+        "analitica_xlsx",
+        "analitica_pdf",
+    ]
+    analytics: Optional[dict[str, Any]] = None
 
 
 class AppointmentPayload(BaseModel):
@@ -699,6 +748,9 @@ def build_web_router(
         if req.profesional:
             if req.profesional.get("correo"):
                 validar_email_opcional(str(req.profesional["correo"]), "correo")
+            foto_raw = str(req.profesional.get("fotoDataBase64") or "")
+            if len(foto_raw) > 650_000:
+                raise HTTPException(status_code=422, detail="La foto de perfil excede el tamaño máximo permitido (450 KB).")
             for rut_field in ("rutSII", "rutBanco"):
                 val = str(req.profesional.get(rut_field) or "").strip()
                 if val and not es_rut_valido(val):
@@ -859,6 +911,19 @@ def build_web_router(
         deleted_count = get_web_store().bulk_delete_patients(account.user_id, req.patientIds)
         return {"ok": True, "deletedCount": deleted_count}
 
+    @router.post("/patients/clear-all")
+    async def clear_all_web_patients(
+        req: PatientClearAllRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        if req.confirmText.strip().upper() != "ELIMINAR":
+            raise HTTPException(status_code=422, detail="Escribe exactamente ELIMINAR para confirmar.")
+        deleted_count = get_web_store().clear_all_patients(account.user_id)
+        return {"ok": True, "deletedCount": deleted_count}
+
     @router.put("/patients/{patient_id}")
     async def update_web_patient(
         patient_id: str,
@@ -908,6 +973,62 @@ def build_web_router(
             if conflict:
                 raise HTTPException(status_code=409, detail=conflict)
         return web_store.upsert_appointment(account.user_id, req.model_dump())
+
+    @router.post("/appointments/bulk")
+    async def bulk_create_web_appointments(
+        req: AppointmentBulkCreateRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        if not req.ignoreConflict and req.estado != "Cancelada":
+            for dt_iso in req.dates:
+                conflict = web_store.find_time_conflict(account.user_id, dt_iso, req.duracion)
+                if conflict:
+                    fecha_lbl = dt_iso[:10]
+                    raise HTTPException(status_code=409, detail=f"{fecha_lbl}: {conflict}")
+        created = web_store.bulk_create_appointments(
+            account.user_id,
+            req.model_dump(exclude={"dates", "ignoreConflict"}),
+            req.dates,
+        )
+        return {"ok": True, "created": created, "createdCount": len(created)}
+
+    @router.post("/notifications/email")
+    async def send_web_notification_email(
+        req: EmailNotificationRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        email_dest = validar_email_opcional(req.to, "to")
+        if not email_dest:
+            raise HTTPException(status_code=422, detail="El paciente no tiene un correo válido configurado.")
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"web_email:{account.user_id}:{client_ip}",
+            limit=_env_int("RATE_LIMIT_WEB_EMAIL_PER_5MIN", 30),
+            window_seconds=300,
+            mensaje="Límite temporal de envío de correos alcanzado. Intenta nuevamente en unos minutos.",
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        prof = get_web_store().get_profile(account.user_id)["profesional"]
+        ok, detail = await enviar_mensaje_paciente_email(
+            destinatario=email_dest,
+            asunto=req.subject,
+            mensaje=req.message,
+            nombre_profesional=prof.get("nombre") or account.full_name or "Sincronía Salud",
+            reply_to=prof.get("correo") or account.email,
+        )
+        if not ok:
+            raise HTTPException(status_code=503, detail=detail)
+        return {"ok": True, "email": email_dest, "mensaje": detail}
 
     @router.put("/appointments/{appointment_id}")
     async def update_web_appointment(
@@ -1009,24 +1130,140 @@ def build_web_router(
             raise HTTPException(status_code=404, detail="Pago no encontrado.")
         return {"ok": True}
 
+    def _resolve_bhe_pdf_context(
+        web_store: WebStore,
+        account: WebAccountRecord,
+        payment: dict[str, Any],
+        *,
+        allow_fallback: bool = True,
+        borrador: bool = False,
+    ) -> tuple[bytes, dict[str, Any], dict[str, Any], dict[str, Any], str]:
+        profile_bundle = web_store.get_profile(account.user_id)
+        prof = profile_bundle["profesional"]
+        patient = web_store.get_patient(account.user_id, payment["pacienteID"]) or {
+            "nombre": payment.get("nombrePaciente") or "Paciente",
+            "rut": "",
+            "direccion": "Santiago",
+            "correo": "",
+            "modalidad": "Presencial",
+        }
+        receptor = _resolver_receptor_fiscal(patient)
+        cita = web_store.get_appointment(account.user_id, payment["citaID"]) if payment.get("citaID") else None
+        modalidad = (cita or {}).get("modalidad") or patient.get("modalidad") or "Presencial"
+        glosa = _construir_glosa(profile_bundle, modalidad, payment.get("fecha") or "")
+
+        if not borrador and payment.get("pdfBase64"):
+            pdf_bytes = base64.b64decode(payment["pdfBase64"])
+            return pdf_bytes, prof, patient, receptor, glosa
+
+        if not allow_fallback:
+            raise HTTPException(status_code=404, detail="No hay PDF oficial SII guardado para este cobro.")
+
+        bruto = int(payment.get("montoBruto") or payment.get("monto") or 0)
+        ret = int(payment.get("retencionSII") or 0)
+        if ret == 0 and bruto > 0:
+            _, ret, _ = calcular_montos_bhe(bruto)
+        liq = max(0, bruto - ret)
+        try:
+            raw_fecha = str(payment.get("fecha") or "").replace("Z", "+00:00")
+            fecha_em = datetime.fromisoformat(raw_fecha) if raw_fecha else datetime.now(timezone.utc)
+        except ValueError:
+            fecha_em = datetime.now(timezone.utc)
+
+        pdf_bytes = build_bhe_sii_pdf_bytes(
+            folio=payment.get("folioBoleta"),
+            fecha_emision=fecha_em,
+            emisor_nombre=prof.get("nombre") or account.full_name or "Profesional",
+            emisor_rut=prof.get("rutSII") or prof.get("rutBanco") or "",
+            emisor_giro=prof.get("profesion") or "SERVICIOS PROFESIONALES",
+            emisor_direccion=prof.get("direccionConsulta") or "Santiago, Chile",
+            receptor_nombre=receptor.get("nombre") or patient.get("nombre") or "Paciente",
+            receptor_rut=receptor.get("rut") or "",
+            receptor_direccion=receptor.get("direccion") or "Santiago",
+            glosa=glosa,
+            monto_bruto=bruto,
+            retencion_sii=ret,
+            monto_liquido=liq,
+            es_borrador=borrador,
+        )
+        return pdf_bytes, prof, patient, receptor, glosa
+
     @router.get("/payments/{payment_id}/pdf")
     async def download_payment_pdf(
         payment_id: str,
         request: Request,
         response: Response,
+        fallback: bool = True,
+        borrador: bool = False,
         authorization: Optional[str] = Header(default=None),
     ):
         _, account = _require_web_user(request, response, authorization)
-        payment = get_web_store().get_payment(account.user_id, payment_id, include_pdf=True)
-        if payment is None or not payment.get("pdfBase64"):
+        web_store = get_web_store()
+        payment = web_store.get_payment(account.user_id, payment_id, include_pdf=True)
+        if payment is None:
+            raise HTTPException(status_code=404, detail="Pago no encontrado.")
+        if not payment.get("pdfBase64") and not borrador and not (fallback and payment.get("boletaEmitida")):
             raise HTTPException(status_code=404, detail="No hay PDF oficial SII guardado para este cobro.")
-        pdf_bytes = base64.b64decode(payment["pdfBase64"])
-        folio = payment.get("folioBoleta") or "SII"
+        pdf_bytes, _, _, _, _ = _resolve_bhe_pdf_context(
+            web_store,
+            account,
+            payment,
+            allow_fallback=fallback or borrador,
+            borrador=borrador,
+        )
+        folio = "Borrador" if borrador else (payment.get("folioBoleta") or "SII")
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
             headers={"Content-Disposition": f'inline; filename="Boleta_SII_{folio}.pdf"'},
         )
+
+    @router.post("/payments/{payment_id}/enviar-correo-boleta")
+    async def send_payment_boleta_email(
+        payment_id: str,
+        req: SendBoletaEmailRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        payment = web_store.get_payment(account.user_id, payment_id, include_pdf=True)
+        if payment is None:
+            raise HTTPException(status_code=404, detail="Pago no encontrado.")
+        if not payment.get("boletaEmitida"):
+            raise HTTPException(status_code=409, detail="Emite primero la Boleta SII antes de enviarla por correo.")
+
+        pdf_bytes, prof, patient, receptor, glosa = _resolve_bhe_pdf_context(
+            web_store, account, payment, allow_fallback=True, borrador=False
+        )
+        destino_raw = (req.correoDestino or "").strip() or str(receptor.get("correo") or "").strip()
+        destino = validar_email_opcional(destino_raw, "correoDestino")
+        if not destino:
+            raise HTTPException(status_code=422, detail="El paciente no tiene correo electrónico registrado.")
+
+        bruto = int(payment.get("montoBruto") or payment.get("monto") or 0)
+        ret = int(payment.get("retencionSII") or 0) or (calcular_montos_bhe(bruto)[1] if bruto > 0 else 0)
+        liq = max(0, bruto - ret)
+        ok, msg = await enviar_boleta_por_correo(
+            destinatario=destino,
+            cc_profesional=prof.get("correo") or account.email,
+            folio=int(payment.get("folioBoleta") or 0),
+            nombre_paciente=patient.get("nombre") or payment.get("nombrePaciente") or "Paciente",
+            nombre_receptor=receptor.get("nombre") or payment.get("nombrePaciente") or "Paciente",
+            rut_receptor=receptor.get("rut") or "",
+            monto_bruto=bruto,
+            retencion_sii=ret,
+            monto_liquido=liq,
+            tasa_retencion=0.1525,
+            glosa=glosa,
+            nombre_profesional=prof.get("nombre") or account.full_name or "Profesional Sincronía",
+            profesion_profesional=prof.get("profesion") or "",
+            pdf_bytes=pdf_bytes,
+        )
+        if not ok:
+            raise HTTPException(status_code=503, detail=msg)
+        return {"ok": True, "email": destino, "mensaje": msg}
 
     @router.post("/payments/{payment_id}/emitir-bhe")
     async def web_emitir_bhe(
@@ -1282,6 +1519,288 @@ def build_web_router(
         if "pacientes" not in payload and "citas" not in payload and "pagos" not in payload:
             raise HTTPException(status_code=422, detail="El archivo JSON no corresponde a un respaldo de Sincronía.")
         return get_web_store().import_ios_backup(account.user_id, payload)
+
+    @router.post("/export/document")
+    async def export_web_document(
+        req: ExportDocumentRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        store = get_store()
+
+        if req.kind in ("analitica_xlsx", "analitica_pdf"):
+            session_info = _serialize_session_payload(account, store, web_store)
+            if session_info["account"]["plan"] != "pro":
+                raise HTTPException(
+                    status_code=402,
+                    detail="Exportar Reportes Analíticos en Excel o PDF es exclusivo de Sincronía PRO.",
+                )
+
+        patients = web_store.list_patients(account.user_id)
+        appointments = web_store.list_appointments(account.user_id)
+        payments = web_store.list_payments(account.user_id)
+        prof = web_store.get_profile(account.user_id)["profesional"]
+        pat_map = {str(p.get("id")): p for p in patients}
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        def _patients_sheet() -> tuple[str, list[str], list[list[Any]]]:
+            headers = ["Nombre", "RUT", "Teléfono", "Correo", "Modalidad", "Valor Sesión", "Estado", "Apoderado"]
+            rows = [
+                [
+                    p.get("nombre", ""),
+                    p.get("rut", ""),
+                    p.get("telefono", ""),
+                    p.get("correo", ""),
+                    p.get("modalidad", "Presencial"),
+                    int(p.get("valorSesion", 35000) or 0),
+                    "Activo" if p.get("esActivo", True) else "Inactivo",
+                    p.get("adultoResponsable", ""),
+                ]
+                for p in sorted(patients, key=lambda x: str(x.get("nombre") or "").lower())
+            ]
+            return ("Contactos", headers, rows)
+
+        def _payments_sheet(pay_list: list[dict[str, Any]]) -> tuple[str, list[str], list[list[Any]]]:
+            headers = ["Fecha", "Paciente", "RUT", "Medio", "Bruto", "Retención SII", "Líquido", "Boleta SII", "Folio"]
+            rows = []
+            for pay in sorted(pay_list, key=lambda x: str(x.get("fecha") or ""), reverse=True):
+                pac = pat_map.get(str(pay.get("pacienteID"))) or {}
+                bruto = int(pay.get("montoBruto") or pay.get("monto") or 0)
+                ret = int(pay.get("retencionSII") or 0)
+                if pay.get("boletaEmitida") and ret == 0 and bruto > 0:
+                    _, ret, _ = calcular_montos_bhe(bruto)
+                liq = max(0, bruto - ret)
+                rows.append(
+                    [
+                        str(pay.get("fecha") or "")[:10],
+                        pay.get("nombrePaciente", ""),
+                        pac.get("rut", ""),
+                        pay.get("medio", ""),
+                        bruto,
+                        ret,
+                        liq,
+                        "Emitida" if pay.get("boletaEmitida") else "Pendiente",
+                        pay.get("folioBoleta") or "",
+                    ]
+                )
+            return ("Pagos y Boletas", headers, rows)
+
+        def _appointments_sheet() -> tuple[str, list[str], list[list[Any]]]:
+            pay_by_cita = {str(pay.get("citaID")): pay for pay in payments if pay.get("citaID")}
+            headers = ["Fecha", "Hora", "Paciente", "Duración", "Modalidad", "Estado", "Pagado", "Folio SII", "Notas"]
+            rows = []
+            for c in sorted(appointments, key=lambda x: str(x.get("fecha") or ""), reverse=True):
+                raw_f = str(c.get("fecha") or "")
+                pay = pay_by_cita.get(str(c.get("id")))
+                rows.append(
+                    [
+                        raw_f[:10],
+                        raw_f[11:16],
+                        c.get("nombrePaciente", ""),
+                        int(c.get("duracion", 60) or 60),
+                        c.get("modalidad", "Presencial"),
+                        c.get("estado", "Agendada"),
+                        "Sí" if pay else "Pendiente",
+                        pay.get("folioBoleta") or "" if pay else "",
+                        c.get("notas", ""),
+                    ]
+                )
+            return ("Agenda y Citas", headers, rows)
+
+        if req.kind == "contactos_pagos_xlsx":
+            content = build_xlsx_bytes([_patients_sheet(), _payments_sheet(payments)])
+            filename = f"Sincronia_Contactos_y_Pagos_{stamp}.xlsx"
+            media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        elif req.kind == "pacientes_xlsx":
+            content = build_xlsx_bytes([_patients_sheet()])
+            filename = f"Sincronia_Pacientes_{stamp}.xlsx"
+            media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        elif req.kind == "citas_xlsx":
+            content = build_xlsx_bytes([_appointments_sheet()])
+            filename = f"Sincronia_Citas_{stamp}.xlsx"
+            media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        elif req.kind == "pagos_xlsx":
+            content = build_xlsx_bytes([_payments_sheet(payments)])
+            filename = f"Sincronia_Pagos_{stamp}.xlsx"
+            media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        elif req.kind == "contactos_pagos_pdf":
+            total_bruto = sum(int(p.get("montoBruto") or p.get("monto") or 0) for p in payments)
+            total_ret = sum(
+                int(p.get("retencionSII") or 0)
+                or (calcular_montos_bhe(int(p.get("monto") or 0))[1] if p.get("boletaEmitida") and int(p.get("monto") or 0) > 0 else 0)
+                for p in payments
+            )
+            _, p_headers, p_rows = _patients_sheet()
+            _, pay_headers, pay_rows = _payments_sheet(payments)
+            content = build_report_pdf_bytes(
+                title="Registro de Contactos y Pagos",
+                subtitle=f"Profesional: {prof.get('nombre') or account.email} · Exportado {stamp}",
+                kpis=[
+                    ("Pacientes", str(len(patients))),
+                    ("Pagos Registrados", str(len(payments))),
+                    ("Total Bruto", f"${total_bruto:,}".replace(",", ".")),
+                    ("Retención SII", f"${total_ret:,}".replace(",", ".")),
+                ],
+                sections=[
+                    ("Directorio de Contactos", p_headers[:5], [r[:5] for r in p_rows]),
+                    ("Historial de Pagos y Boletas SII", [pay_headers[i] for i in (0, 1, 3, 4, 7, 8)], [[r[i] for i in (0, 1, 3, 4, 7, 8)] for r in pay_rows]),
+                ],
+            )
+            filename = f"Sincronia_Contactos_y_Pagos_{stamp}.pdf"
+            media = "application/pdf"
+        elif req.kind == "paquete_completo_zip":
+            backup_doc = json.dumps(web_store.export_ios_backup(account.user_id), indent=2, ensure_ascii=False).encode("utf-8")
+            xlsx_data = build_xlsx_bytes([_patients_sheet(), _appointments_sheet(), _payments_sheet(payments)])
+            content = build_zip_bytes(
+                [
+                    (f"Sincronia_Respaldo_{stamp}.json", backup_doc),
+                    (f"Sincronia_Pacientes_{stamp}.csv", build_patients_csv_bytes(patients)),
+                    (f"Sincronia_Citas_{stamp}.csv", build_appointments_csv_bytes(appointments, payments)),
+                    (f"Sincronia_Cobros_Boletas_{stamp}.csv", build_payments_csv_bytes(payments, patients)),
+                    (f"Sincronia_Libro_Completo_{stamp}.xlsx", xlsx_data),
+                ]
+            )
+            filename = f"Sincronia_Paquete_Completo_{stamp}.zip"
+            media = "application/zip"
+        else:
+            # analitica_xlsx o analitica_pdf
+            a = req.analytics or {}
+            titulo_periodo = str(a.get("tituloPeriodo") or "Reporte Analítico Sincronía")
+            total_bruto = int(a.get("totalBruto") or 0)
+            total_ret = int(a.get("totalRetencion") or 0)
+            total_liq = int(a.get("totalLiquido") or 0)
+            boletas_cnt = int(a.get("boletasEmitidas") or 0)
+            evol_rows = [[str(r.get("etiqueta", "")), int(r.get("monto", 0) or 0), int(r.get("cantidad", 0) or 0)] for r in (a.get("evolucion") or [])]
+            deuda_rows = [
+                [
+                    str(r.get("nombre", "")),
+                    int(r.get("realizadasCount", 0) or 0),
+                    int(r.get("realizadasMonto", 0) or 0),
+                    int(r.get("agendadasCount", 0) or 0),
+                    int(r.get("agendadasMonto", 0) or 0),
+                ]
+                for r in (a.get("deudas") or [])
+            ]
+            mod_rows = [
+                ["Presencial", int(a.get("presenciales") or 0)],
+                ["Online", int(a.get("online") or 0)],
+            ]
+            pay_rows_raw = a.get("pagos") or []
+            filtered_pay_rows = [
+                [
+                    str(p.get("fecha", ""))[:10],
+                    str(p.get("nombrePaciente", "")),
+                    str(p.get("medio", "")),
+                    int(p.get("montoBruto") or p.get("monto") or 0),
+                    int(p.get("retencionSII") or 0),
+                    "Emitida" if p.get("boletaEmitida") else "Pendiente",
+                    p.get("folioBoleta") or "",
+                ]
+                for p in pay_rows_raw
+            ]
+
+            if req.kind == "analitica_xlsx":
+                sheets: list[tuple[str, list[str], list[list[Any]]]] = []
+                if a.get("includeSummary", True):
+                    sheets.append(
+                        (
+                            "Resumen KPIs",
+                            ["Indicador", "Valor"],
+                            [
+                                ["Período", titulo_periodo],
+                                ["Ingresos Brutos (CLP)", total_bruto],
+                                ["Retención SII (CLP)", total_ret],
+                                ["Ingreso Líquido (CLP)", total_liq],
+                                ["Boletas Emitidas", boletas_cnt],
+                            ],
+                        )
+                    )
+                if a.get("includeEvolution", True):
+                    sheets.append(("Evolución Temporal", ["Período", "Ingresos (CLP)", "Pagos"], evol_rows))
+                if a.get("includeDebts", True):
+                    sheets.append(
+                        (
+                            "Deudas Pendientes",
+                            ["Paciente", "Realizadas", "Deuda Realizada", "Agendadas", "Deuda Agendada"],
+                            deuda_rows,
+                        )
+                    )
+                if a.get("includeModalities", True):
+                    sheets.append(("Modalidades", ["Modalidad", "Sesiones"], mod_rows))
+                if a.get("includePayments", True):
+                    sheets.append(
+                        ("Detalle Cobros", ["Fecha", "Paciente", "Medio", "Bruto", "Retención", "Boleta", "Folio"], filtered_pay_rows)
+                    )
+                content = build_xlsx_bytes(sheets)
+                filename = f"Sincronia_Analitica_{stamp}.xlsx"
+                media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            else:
+                pdf_sections: list[tuple[str, list[str], list[list[str]]]] = []
+                if a.get("includeEvolution", True):
+                    pdf_sections.append(
+                        (
+                            "Evolución de Ingresos",
+                            ["Período", "Total CLP", "Pagos"],
+                            [[r[0], f"${r[1]:,}".replace(",", "."), str(r[2])] for r in evol_rows],
+                        )
+                    )
+                if a.get("includeDebts", True):
+                    pdf_sections.append(
+                        (
+                            "Control de Deudas (Realizadas vs Agendadas)",
+                            ["Paciente", "Realiz.", "Monto Realiz.", "Agend.", "Monto Agend."],
+                            [
+                                [r[0], str(r[1]), f"${r[2]:,}".replace(",", "."), str(r[3]), f"${r[4]:,}".replace(",", ".")]
+                                for r in deuda_rows
+                            ],
+                        )
+                    )
+                if a.get("includeModalities", True):
+                    pdf_sections.append(
+                        (
+                            "Distribución por Modalidad",
+                            ["Modalidad", "Sesiones"],
+                            [[r[0], str(r[1])] for r in mod_rows],
+                        )
+                    )
+                if a.get("includePayments", True):
+                    pdf_sections.append(
+                        (
+                            "Detalle de Cobros del Período",
+                            ["Fecha", "Paciente", "Medio", "Bruto", "Boleta"],
+                            [
+                                [r[0], r[1], r[2], f"${int(r[3]):,}".replace(",", "."), f"{r[5]} {r[6]}".strip()]
+                                for r in filtered_pay_rows[:80]
+                            ],
+                        )
+                    )
+                pdf_kpis = (
+                    [
+                        ("Ingresos Brutos", f"${total_bruto:,}".replace(",", ".")),
+                        ("Ingreso Líquido", f"${total_liq:,}".replace(",", ".")),
+                        ("Retención SII", f"${total_ret:,}".replace(",", ".")),
+                        ("Boletas Emitidas", str(boletas_cnt)),
+                    ]
+                    if a.get("includeSummary", True)
+                    else []
+                )
+                content = build_report_pdf_bytes(
+                    title=f"Reporte Analítico · {titulo_periodo}",
+                    subtitle=f"Profesional: {prof.get('nombre') or account.email}",
+                    kpis=pdf_kpis,
+                    sections=pdf_sections,
+                )
+                filename = f"Sincronia_Analitica_{stamp}.pdf"
+                media = "application/pdf"
+
+        return Response(
+            content=content,
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     @router.post("/sync")
     async def sync_web_workspace(

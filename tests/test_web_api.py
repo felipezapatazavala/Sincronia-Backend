@@ -1344,6 +1344,171 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertEqual(len(remaining), 1)
             self.assertEqual(remaining[0]["nombre"], "Paciente Previo")
 
+    def test_paridad_completa_agenda_correo_pdf_exports_y_vaciar(self):
+        import io
+        import zipfile
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock
+
+        with patch.dict(os.environ, self.env, clear=False):
+            tok = self._register("paridad@consulta.cl", "Ps. Camila").json()["access_token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            # 1. Guardar perfil con foto base64 y redes sociales
+            prof_res = self.client.put(
+                "/api/v1/web/profile",
+                headers=headers,
+                json={
+                    "profesional": {
+                        "nombre": "Ps. Camila Test",
+                        "rutSII": "16.890.421-5",
+                        "instagram": "@camila.ps",
+                        "tiktok": "@camilatk",
+                        "facebook": "camila.fb",
+                        "redX": "@camilax",
+                        "fotoDataBase64": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+                    }
+                },
+            )
+            self.assertEqual(prof_res.status_code, 200, prof_res.text)
+            self.assertEqual(prof_res.json()["profesional"]["instagram"], "@camila.ps")
+            self.assertTrue(prof_res.json()["profesional"]["fotoDataBase64"].startswith("data:image/jpeg"))
+
+            # 2. Crear paciente y probar citas periódicas (bulk) + conflicto + sobrecupo
+            pac = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Paciente Recurrente", "rut": "17.845.210-K", "correo": "pac@test.cl", "valorSesion": 40000},
+            ).json()
+
+            dates = [
+                "2026-12-01T15:00:00Z",
+                "2026-12-08T15:00:00Z",
+                "2026-12-15T15:00:00Z",
+                "2026-12-22T15:00:00Z",
+            ]
+            bulk_appts = self.client.post(
+                "/api/v1/web/appointments/bulk",
+                headers=headers,
+                json={
+                    "pacienteID": pac["id"],
+                    "nombrePaciente": pac["nombre"],
+                    "dates": dates,
+                    "duracion": 50,
+                    "modalidad": "Online",
+                    "estado": "Agendada",
+                },
+            )
+            self.assertEqual(bulk_appts.status_code, 200, bulk_appts.text)
+            self.assertEqual(bulk_appts.json()["createdCount"], 4)
+
+            # Intento superpuesto sin ignoreConflict -> 409; con ignoreConflict=True -> 200
+            conflict_res = self.client.post(
+                "/api/v1/web/appointments/bulk",
+                headers=headers,
+                json={
+                    "pacienteID": pac["id"],
+                    "nombrePaciente": pac["nombre"],
+                    "dates": ["2026-12-08T15:00:00Z"],
+                    "duracion": 50,
+                },
+            )
+            self.assertEqual(conflict_res.status_code, 409)
+
+            # 3. Correo directo (recordatorio / confirmación / cobro)
+            with patch("web_routes.enviar_mensaje_paciente_email", new=AsyncMock(return_value=(True, "Enviado OK"))):
+                mail_res = self.client.post(
+                    "/api/v1/web/notifications/email",
+                    headers=headers,
+                    json={"to": "pac@test.cl", "subject": "Recordatorio", "message": "Hola Paciente"},
+                )
+                self.assertEqual(mail_res.status_code, 200, mail_res.text)
+
+            # 4. PDF SII respaldo / borrador y reenvío de boleta emitida por correo
+            cita_id = bulk_appts.json()["created"][0]["id"]
+            pago = self.client.post(
+                "/api/v1/web/payments",
+                headers=headers,
+                json={
+                    "pacienteID": pac["id"],
+                    "nombrePaciente": pac["nombre"],
+                    "citaID": cita_id,
+                    "fecha": "2026-12-01T16:00:00Z",
+                    "monto": 40000,
+                    "medio": "Transferencia",
+                },
+            ).json()
+
+            borr_pdf = self.client.get(f"/api/v1/web/payments/{pago['id']}/pdf?fallback=1&borrador=1", headers=headers)
+            self.assertEqual(borr_pdf.status_code, 200)
+            self.assertTrue(borr_pdf.content.startswith(b"%PDF-1.4"))
+
+            # Simulamos pago con boletaEmitida=True vía backup/import parcial o store directo para testear PDF fallback + email
+            web_store = main.get_web_store()
+            uid = self.client.get("/api/v1/web/auth/me", headers=headers).json()["account"]["userId"]
+            web_store.upsert_payment(
+                uid,
+                {**pago, "boletaEmitida": True, "folioBoleta": 777, "montoBruto": 40000, "retencionSII": 6100},
+                payment_id=pago["id"],
+            )
+
+            fb_pdf = self.client.get(f"/api/v1/web/payments/{pago['id']}/pdf?fallback=1", headers=headers)
+            self.assertEqual(fb_pdf.status_code, 200)
+            self.assertIn(b"777", fb_pdf.content)
+
+            with patch("web_routes.enviar_boleta_por_correo", new=AsyncMock(return_value=(True, "Boleta enviada OK"))):
+                re_mail = self.client.post(
+                    f"/api/v1/web/payments/{pago['id']}/enviar-correo-boleta",
+                    headers=headers,
+                    json={},
+                )
+                self.assertEqual(re_mail.status_code, 200, re_mail.text)
+
+            # 5. Exportación Excel/PDF/ZIP + PRO gate Analítica
+            xlsx_res = self.client.post("/api/v1/web/export/document", headers=headers, json={"kind": "contactos_pagos_xlsx"})
+            self.assertEqual(xlsx_res.status_code, 200)
+            with zipfile.ZipFile(io.BytesIO(xlsx_res.content)) as zf:
+                self.assertIn("xl/worksheets/sheet1.xml", zf.namelist())
+                self.assertIn("xl/worksheets/sheet2.xml", zf.namelist())
+
+            pdf_export = self.client.post("/api/v1/web/export/document", headers=headers, json={"kind": "contactos_pagos_pdf"})
+            self.assertEqual(pdf_export.status_code, 200)
+            self.assertTrue(pdf_export.content.startswith(b"%PDF-1.4"))
+
+            zip_export = self.client.post("/api/v1/web/export/document", headers=headers, json={"kind": "paquete_completo_zip"})
+            self.assertEqual(zip_export.status_code, 200)
+            with zipfile.ZipFile(io.BytesIO(zip_export.content)) as zf:
+                self.assertEqual(len(zf.namelist()), 5)
+
+            ana_free = self.client.post("/api/v1/web/export/document", headers=headers, json={"kind": "analitica_xlsx"})
+            self.assertEqual(ana_free.status_code, 402)
+
+            web_store.set_account_plan(
+                user_id=uid,
+                plan="pro",
+                plan_product_id="com.felipe.consulta360.pro.mensual",
+                plan_source="mercadopago",
+                plan_expires_at=datetime.now(timezone.utc).timestamp() + 86400,
+            )
+            ana_pro = self.client.post(
+                "/api/v1/web/export/document",
+                headers=headers,
+                json={
+                    "kind": "analitica_pdf",
+                    "analytics": {"tituloPeriodo": "2026", "totalBruto": 40000, "totalLiquido": 33900, "totalRetencion": 6100, "boletasEmitidas": 1},
+                },
+            )
+            self.assertEqual(ana_pro.status_code, 200)
+            self.assertTrue(ana_pro.content.startswith(b"%PDF-1.4"))
+
+            # 6. Vaciar directorio de pacientes requiere confirmación ELIMINAR
+            bad_clear = self.client.post("/api/v1/web/patients/clear-all", headers=headers, json={"confirmText": "borrar"})
+            self.assertEqual(bad_clear.status_code, 422)
+            ok_clear = self.client.post("/api/v1/web/patients/clear-all", headers=headers, json={"confirmText": "ELIMINAR"})
+            self.assertEqual(ok_clear.status_code, 200)
+            self.assertEqual(ok_clear.json()["deletedCount"], 1)
+            self.assertEqual(self.client.get("/api/v1/web/patients", headers=headers).json()["items"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,7 @@ DEFAULT_PERFIL_PROFESIONAL = {
     "tipoCuenta": "Cuenta Corriente",
     "numeroCuenta": "",
     "rutSII": "",
+    "fotoDataBase64": "",
 }
 
 DEFAULT_PLANTILLAS_MENSAJES = {
@@ -1139,6 +1140,25 @@ class WebStore:
                     deleted += 1
         return deleted
 
+    def clear_all_patients(self, user_id: str) -> int:
+        """Elimina todos los pacientes del directorio del usuario y registra tombstones de sincronización."""
+        now = time.time()
+        with self._tx() as conn:
+            rows = self._fetchall(conn, "SELECT id FROM web_patients WHERE user_id = ?", (user_id,))
+            deleted = 0
+            for row in rows:
+                pid = str(row.get("id") or "").strip().upper()
+                if pid and self._delete_entity_tx(
+                    conn,
+                    user_id=user_id,
+                    table="web_patients",
+                    entity_type="patient",
+                    entity_id=pid,
+                    deleted_at=now,
+                ):
+                    deleted += 1
+            return deleted
+
     # --- Agenda: Citas y Bloqueos ---
     def _row_to_appointment(self, row: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -1264,6 +1284,21 @@ class WebStore:
         now = time.time()
         with self._tx() as conn:
             return self._upsert_appointment_tx(conn, user_id, data, appointment_id, now)
+
+    def bulk_create_appointments(
+        self,
+        user_id: str,
+        base_data: dict[str, Any],
+        dates: list[str],
+    ) -> list[dict[str, Any]]:
+        """Inserta múltiples sesiones recurrentes en una sola transacción."""
+        now = time.time()
+        created: list[dict[str, Any]] = []
+        with self._tx() as conn:
+            for dt_iso in dates[:52]:
+                item = {**base_data, "id": None, "fecha": dt_iso}
+                created.append(self._upsert_appointment_tx(conn, user_id, item, None, now))
+        return created
 
     def delete_appointment(self, user_id: str, appointment_id: str) -> bool:
         now = time.time()

@@ -489,3 +489,48 @@ async def enviar_codigo_acceso_email(
     if ok:
         return True, "Código de acceso enviado al correo."
     return False, detail
+
+
+async def enviar_mensaje_paciente_email(
+    *,
+    destinatario: str,
+    asunto: str,
+    mensaje: str,
+    nombre_profesional: str,
+    reply_to: str = "",
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Envía recordatorios, confirmaciones de cita o detalles de cobro por correo desde la Web App."""
+    dest_limpio = _sanitizar_linea(destinatario)
+    asunto_limpio = _sanitizar_linea(asunto) or "Notificación de Sesión - Sincronía"
+    prof_mostrar = _sanitizar_linea(nombre_profesional) or "Tu Profesional Sincronía"
+    reply_limpio = _sanitizar_linea(reply_to)
+    cuerpo_limpio = mensaje.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "").strip()
+    if not dest_limpio or not cuerpo_limpio:
+        return False, "Destinatario o contenido del mensaje vacío."
+
+    esc = html.escape
+    cuerpo_html_body = esc(cuerpo_limpio).replace("\n", "<br>")
+    cuerpo_html = (
+        "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8FAFC;padding:24px;'>"
+        "<div style='max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;overflow:hidden;'>"
+        "<div style='background:linear-gradient(135deg,#8525DE,#D94690);padding:18px 24px;color:#FFFFFF;'>"
+        f"<div style='font-size:12px;text-transform:uppercase;letter-spacing:0.8px;opacity:0.9;'>{esc(prof_mostrar)}</div>"
+        f"<div style='font-size:18px;font-weight:700;margin-top:4px;'>{esc(asunto_limpio)}</div>"
+        "</div>"
+        "<div style='padding:22px 24px;font-size:14px;line-height:1.65;color:#1E293B;'>"
+        f"{cuerpo_html_body}"
+        "</div>"
+        "<div style='padding:12px 24px;background:#F8FAFC;border-top:1px solid #E2E8F0;font-size:12px;color:#64748B;'>"
+        "Enviado mediante <strong>Sincronía Salud</strong>"
+        "</div></div></body></html>"
+    )
+    return await _despachar_correo_simple(
+        destinatario=dest_limpio,
+        asunto=asunto_limpio,
+        cuerpo_texto=cuerpo_limpio,
+        cuerpo_html=cuerpo_html,
+        sender_name=prof_mostrar,
+        reply_to=reply_limpio,
+        client=client,
+    )
