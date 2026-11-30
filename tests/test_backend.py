@@ -1566,6 +1566,12 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
         self.assertEqual(home.status_code, 200)
         self.assertIn("https://apps.apple.com/app/id6833744970", home.text)
         self.assertIn('href="/app/"', home.text)
+        self.assertIn("https://developers.google.com/terms/api-services-user-data-policy", home.text)
+
+        privacidad_html = self.client.get("/privacidad").text
+        self.assertIn("Google Calendar", privacidad_html)
+        self.assertIn("https://developers.google.com/terms/api-services-user-data-policy", privacidad_html)
+        self.assertIn("Limited Use", privacidad_html)
         self.assertIn('class="hero-platforms"', home.text)
         self.assertIn("Descarga en App Store", home.text)
         self.assertIn("Usa Sincronía Web", home.text)

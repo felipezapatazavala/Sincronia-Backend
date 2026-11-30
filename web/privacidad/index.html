@@ -36,7 +36,7 @@
     <section class="legal-hero">
         <div class="container">
             <h1>Política de Privacidad</h1>
-            <p class="legal-meta">Sincronía (iOS / iPadOS • Bundle ID <code>com.felipe.consulta360</code> • Sincronía Web y Android) • Última actualización: 26 de noviembre de 2026</p>
+            <p class="legal-meta">Sincronía (iOS / iPadOS • Bundle ID <code>com.felipe.consulta360</code> • Sincronía Web y Android) • Última actualización: 30 de noviembre de 2026</p>
         </div>
     </section>
 
@@ -71,6 +71,11 @@
                         <td>Sincronizar tu consulta y documentos entre iOS, Sincronía Web y Android; enviar códigos de verificación temporal (OTP) por correo o autenticar con Google Sign-In; y reflejar tu estado de suscripción unificado.</td>
                     </tr>
                     <tr>
+                        <td><strong>Integración opcional con Google Calendar (OAuth 2.0)</strong> (correo Google vinculado, tokens OAuth cifrados, IDs de calendarios seleccionados, enlaces 1:1 de eventos y horarios ocupados externos)</td>
+                        <td>Tokens OAuth cifrados mediante <strong>Fernet (AES + HMAC)</strong> en tu Cuenta Sincronía aislada; horarios ocupados mínimos (-7 a +90 días) mientras la sincronización bidireccional esté activa.</td>
+                        <td>Crear, actualizar o eliminar en tu calendario <code>Sincronía</code> (o el calendario Google elegido) las citas y bloqueos agendados en la app, y mostrar horarios ocupados de Google para prevenir topes horarios.</td>
+                    </tr>
+                    <tr>
                         <td><strong>Clave Tributaria del SII</strong></td>
                         <td>Exclusivamente en el <strong>Keychain local</strong> de iOS/iPadOS (cifrado por hardware, no sincronizado a terceros).</td>
                         <td>Autenticarte en el portal del SII únicamente cuando tú solicitas emitir o anular una Boleta de Honorarios Electrónica.</td>
@@ -99,17 +104,30 @@
             <h2>4. Envío de Correos Electrónicos (Comprobantes BHE)</h2>
             <p>Cuando solicitas despachar automáticamente la boleta oficial en PDF al paciente o apoderado (con copia opcional a tu correo), los datos mínimos del comprobante se transmiten al servicio de correo autorizado configurado en el servidor (<strong>Gmail vía Google Apps Script</strong> o proveedor SMTP/transaccional compatible, con dirección de respuesta hacia tu correo profesional). Si el servicio automático no está activo o alcanza su cuota diaria, la app conserva el PDF oficial en tu dispositivo para que puedas enviarlo directamente desde tu aplicación de Mail, Gmail o WhatsApp.</p>
 
-            <h2>5. Pagos, Suscripciones y Sincronía PRO</h2>
+            <h2>5. Uso de Datos de Google APIs (Google Sign-In y Google Calendar)</h2>
+            <p>Sincronía ofrece integraciones opcionales con servicios de Google que solo se activan cuando tú las autorizas expresamente mediante Google OAuth 2.0:</p>
+            <ul>
+                <li><strong>Google Sign-In (<code>openid</code>, <code>email</code>):</strong> se utiliza únicamente para verificar tu identidad al iniciar sesión en Sincronía y asociar tu cuenta con tu correo electrónico.</li>
+                <li><strong>Sincronización con Google Calendar (<code>https://www.googleapis.com/auth/calendar</code>):</strong> se utiliza únicamente para sincronizar en tiempo real tus citas y bloqueos clínicos hacia tu calendario de Google (creando o usando un calendario dedicado llamado <em>Sincronía</em> o el calendario que selecciones, conforme al modo de privacidad estándar o privado que elijas) y, si mantienes activa la lectura bidireccional, leer bloques horarios de tus calendarios seleccionados en una ventana de -7 a +90 días para mostrarte alertas de topes horarios sin duplicar citas propias.</li>
+                <li><strong>Protección, retención y revocación:</strong> tus tokens de acceso y actualización de Google se almacenan cifrados (Fernet AES + HMAC) asociados exclusivamente a tu Cuenta Sincronía. Jamás vendemos estos datos, jamás los mostramos con fines publicitarios, jamás los transferimos a terceros ajenos a la funcionalidad solicitada y jamás los utilizamos para entrenar modelos de inteligencia artificial o aprendizaje automático. Puedes desconectar Google Calendar en cualquier momento desde <em>Agenda / Mi Consulta → Desconectar Google Calendar</em> (lo que elimina de inmediato los tokens OAuth y los bloques externos almacenados en Sincronía) o revocar el acceso en <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Permisos de tu Cuenta de Google</a>.</li>
+            </ul>
+            <div class="legal-callout">
+                <strong>Declaración de Uso Limitado (Google API Services User Data Policy):</strong> El uso y la transferencia por parte de <strong>Sincronía</strong> de la información recibida de las API de Google a cualquier otra aplicación se adherirá a la <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">Política de Datos de Usuario de los Servicios API de Google</a>, incluidos los requisitos de <strong>Uso Limitado (Limited Use)</strong>.
+                <br>
+                <span style="font-size: 0.92em;"><em>(Sincronía's use and transfer of information received from Google APIs to any other app will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">Google API Services User Data Policy</a>, including the Limited Use requirements.)</em></span>
+            </div>
+
+            <h2>6. Pagos, Suscripciones y Sincronía PRO</h2>
             <p>En <strong>iOS y iPadOS</strong>, las compras dentro de la app de <strong>Sincronía PRO</strong> se procesan exclusivamente mediante el sistema oficial In-App Purchase de <strong>Apple App Store (StoreKit 2)</strong>; el servidor recibe únicamente el token criptográfico de transacción firmado por Apple (JWS) para verificar la vigencia de tu plan y, si vinculaste una Cuenta Sincronía, habilitar ese mismo acceso PRO en Sincronía Web u otros dispositivos. En <strong>Sincronía Web</strong> y <strong>Android</strong>, las suscripciones también pueden gestionarse mediante <strong>Mercado Pago</strong> o <strong>Google Play Billing</strong>. Sincronía nunca recopila ni almacena números de tarjetas de crédito ni claves bancarias.</p>
 
-            <h2>6. Cero Publicidad y Cero Rastreo (Tracking)</h2>
+            <h2>7. Cero Publicidad y Cero Rastreo (Tracking)</h2>
             <ul>
                 <li>Sincronía declara <strong>no realizar rastreo</strong> (<code>NSPrivacyTracking = false</code>).</li>
                 <li>No utilizamos SDKs publicitarios, redes de anuncios, píxeles de seguimiento ni perfilamiento comercial.</li>
                 <li>Jamás vendemos, arrendamos ni cedemos información tuya o de tus pacientes a terceros.</li>
             </ul>
 
-            <h2>7. Seguridad, Retención y Tus Derechos</h2>
+            <h2>8. Seguridad, Retención y Tus Derechos</h2>
             <ul>
                 <li><strong>Control local total:</strong> Puedes eliminar todos tus pacientes locales en iOS desde la pestaña <em>Mi Consulta → Vaciar Directorio de Pacientes</em>, o borrando la aplicación y sus respaldos en iCloud.</li>
                 <li><strong>Eliminación inmediata de Cuenta Sincronía (nube):</strong> Si activaste sincronización multidispositivo, puedes eliminar de forma inmediata e irreversible tu cuenta y todos los datos almacenados en la nube desde la app (en iOS: <em>Mi Consulta → Cuenta Sincronía → Eliminar cuenta en la nube</em>; en Web/Android: <em>Mi Consulta → Eliminar mi cuenta y datos</em>) o siguiendo las instrucciones en <a href="/eliminar-cuenta">appsincronia.cl/eliminar-cuenta</a>.</li>
@@ -117,7 +135,7 @@
                 <li><strong>Derechos de acceso, rectificación y supresión:</strong> Puedes ejercer en cualquier momento tus derechos conforme a la legislación chilena enviando tu solicitud a través de nuestro <a href="/soporte#soporte">Formulario de Soporte</a> (seleccionando el motivo <em>Privacidad y Datos</em>).</li>
             </ul>
 
-            <h2>8. Cambios a esta Política</h2>
+            <h2>9. Cambios a esta Política</h2>
             <p>Si actualizamos esta Política de Privacidad para reflejar nuevas funcionalidades o exigencias legales, publicaremos la nueva versión en esta misma dirección (<code>/privacidad</code>) actualizando la fecha de vigencia en la parte superior.</p>
         </article>
     </main>
