@@ -7,14 +7,31 @@ import os
 import re
 import time
 import unicodedata
+from urllib.parse import quote
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal, Optional
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
+
+from calendar_sync import (
+    build_google_authorize_url,
+    build_ics_feed,
+    build_single_appointment_ics,
+    encrypt_secret,
+    ensure_sincronia_google_calendar,
+    ensure_valid_google_access_token,
+    exchange_google_code,
+    fetch_google_user_email,
+    list_google_calendars,
+    sign_google_oauth_state,
+    sync_user_google_calendar,
+    verify_google_oauth_state,
+)
 
 from email_service import enviar_boleta_por_correo, enviar_codigo_acceso_email, enviar_mensaje_paciente_email
 from google_play_billing import GooglePlayBillingError, verify_and_acknowledge_subscription
@@ -322,6 +339,20 @@ class AdminPromoUpsertRequest(BaseModel):
     expiresInDays: Optional[int] = Field(default=None, ge=1, le=3650)
     active: bool = True
     note: str = Field(default="", max_length=200)
+
+
+class CalendarSettingsUpdateRequest(BaseModel):
+    feedEnabled: Optional[bool] = None
+    privacyMode: Optional[Literal["detailed", "initials", "private"]] = None
+    includeBlocks: Optional[bool] = None
+    googleCalendarId: Optional[str] = Field(default=None, max_length=256)
+    googleCalendarName: Optional[str] = Field(default=None, max_length=256)
+    googleTwoWay: Optional[bool] = None
+    googleBusyCalendarIds: Optional[list[str]] = Field(default=None, max_length=50)
+
+
+class GoogleCalendarOAuthStartRequest(BaseModel):
+    platform: Literal["web", "ios", "android"] = "web"
 
 
 def _strip_accents_lower(text: str) -> str:
@@ -956,6 +987,18 @@ def build_web_router(
             raise HTTPException(status_code=404, detail="Paciente no encontrado.")
         return {"ok": True}
 
+    def _public_base_url() -> str:
+        return os.getenv("APP_PUBLIC_URL", "https://appsincronia.cl").strip().rstrip("/")
+
+    def _web_app_base_url() -> str:
+        pub = _public_base_url()
+        return (os.getenv("WEB_APP_URL", "").strip() or f"{pub}/app").rstrip("/")
+
+    def _schedule_google_calendar_sync(background_tasks: BackgroundTasks, web_store: WebStore, user_id: str) -> None:
+        settings = web_store.get_calendar_settings(user_id)
+        if settings.get("googleConnected"):
+            background_tasks.add_task(sync_user_google_calendar, web_store, user_id)
+
     # --- Agenda: Citas y Bloqueos ---
     @router.get("/appointments")
     async def list_web_appointments(request: Request, response: Response, authorization: Optional[str] = Header(default=None)):
@@ -964,11 +1007,13 @@ def build_web_router(
         return {
             "items": web_store.list_appointments(account.user_id),
             "blocks": web_store.list_blocks(account.user_id),
+            "externalEvents": web_store.list_external_calendar_events(account.user_id),
         }
 
     @router.post("/appointments")
     async def create_web_appointment(
         req: AppointmentPayload,
+        background_tasks: BackgroundTasks,
         request: Request,
         response: Response,
         authorization: Optional[str] = Header(default=None),
@@ -979,11 +1024,14 @@ def build_web_router(
             conflict = web_store.find_time_conflict(account.user_id, req.fecha, req.duracion)
             if conflict:
                 raise HTTPException(status_code=409, detail=conflict)
-        return web_store.upsert_appointment(account.user_id, req.model_dump())
+        created = web_store.upsert_appointment(account.user_id, req.model_dump())
+        _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
+        return created
 
     @router.post("/appointments/bulk")
     async def bulk_create_web_appointments(
         req: AppointmentBulkCreateRequest,
+        background_tasks: BackgroundTasks,
         request: Request,
         response: Response,
         authorization: Optional[str] = Header(default=None),
@@ -1001,6 +1049,7 @@ def build_web_router(
             req.model_dump(exclude={"dates", "ignoreConflict"}),
             req.dates,
         )
+        _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
         return {"ok": True, "created": created, "createdCount": len(created)}
 
     @router.post("/notifications/email")
@@ -1041,6 +1090,7 @@ def build_web_router(
     async def update_web_appointment(
         appointment_id: str,
         req: AppointmentPayload,
+        background_tasks: BackgroundTasks,
         request: Request,
         response: Response,
         authorization: Optional[str] = Header(default=None),
@@ -1053,40 +1103,52 @@ def build_web_router(
             )
             if conflict:
                 raise HTTPException(status_code=409, detail=conflict)
-        return web_store.upsert_appointment(account.user_id, req.model_dump(), appointment_id=appointment_id)
+        updated = web_store.upsert_appointment(account.user_id, req.model_dump(), appointment_id=appointment_id)
+        _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
+        return updated
 
     @router.delete("/appointments/{appointment_id}")
     async def delete_web_appointment(
         appointment_id: str,
+        background_tasks: BackgroundTasks,
         request: Request,
         response: Response,
         authorization: Optional[str] = Header(default=None),
     ):
         _, account = _require_web_user(request, response, authorization)
-        if not get_web_store().delete_appointment(account.user_id, appointment_id):
+        web_store = get_web_store()
+        if not web_store.delete_appointment(account.user_id, appointment_id):
             raise HTTPException(status_code=404, detail="Cita no encontrada.")
+        _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
         return {"ok": True}
 
     @router.post("/blocks")
     async def create_web_block(
         req: BlockPayload,
+        background_tasks: BackgroundTasks,
         request: Request,
         response: Response,
         authorization: Optional[str] = Header(default=None),
     ):
         _, account = _require_web_user(request, response, authorization)
-        return get_web_store().upsert_block(account.user_id, req.model_dump())
+        web_store = get_web_store()
+        created = web_store.upsert_block(account.user_id, req.model_dump())
+        _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
+        return created
 
     @router.delete("/blocks/{block_id}")
     async def delete_web_block(
         block_id: str,
+        background_tasks: BackgroundTasks,
         request: Request,
         response: Response,
         authorization: Optional[str] = Header(default=None),
     ):
         _, account = _require_web_user(request, response, authorization)
-        if not get_web_store().delete_block(account.user_id, block_id):
+        web_store = get_web_store()
+        if not web_store.delete_block(account.user_id, block_id):
             raise HTTPException(status_code=404, detail="Bloqueo no encontrado.")
+        _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
         return {"ok": True}
 
     # --- Pagos y Emisión / Anulación SII ---
@@ -1910,6 +1972,7 @@ def build_web_router(
     @router.post("/sync")
     async def sync_web_workspace(
         req: WorkspaceSyncRequest,
+        background_tasks: BackgroundTasks,
         request: Request,
         response: Response,
         authorization: Optional[str] = Header(default=None),
@@ -1931,11 +1994,13 @@ def build_web_router(
                 "deletions": req.deletions or {},
             },
         )
+        _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
         session_payload = _serialize_session_payload(account, get_store(), web_store)
         return {
             **sync_result,
             "ok": True,
             "appleProSynced": apple_synced,
+            "externalCalendarEvents": web_store.list_external_calendar_events(account.user_id),
             "access_token": session_payload["access_token"],
             "expires_at": session_payload["expires_at"],
             "account": session_payload["account"],
@@ -2279,5 +2344,292 @@ def build_web_router(
         if not changed:
             raise HTTPException(status_code=404, detail="Código promocional no encontrado.")
         return {"ok": True, "deactivated": code.strip().upper()}
+
+    # --- Sincronización de Calendarios (Apple webcal/.ics y Google Calendar OAuth) ---
+    def _google_calendar_redirect_uri() -> str:
+        explicit = os.getenv("GOOGLE_CALENDAR_REDIRECT_URI", "").strip()
+        if explicit:
+            return explicit
+        return f"{_public_base_url()}/api/v1/web/calendar/google/callback"
+
+    def _serialize_calendar_status(web_store: WebStore, user_id: str) -> dict[str, Any]:
+        settings = web_store.get_calendar_settings(user_id)
+        public_url = _public_base_url()
+        feed_https = f"{public_url}/api/v1/web/calendar/feed/{settings['feedToken']}.ics"
+        feed_webcal = re.sub(r"^https?://", "webcal://", feed_https)
+        ext_events = web_store.list_external_calendar_events(user_id)
+        google_configured = bool(
+            os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+            and os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+        )
+        return {
+            "feedEnabled": settings["feedEnabled"],
+            "feedUrlHttps": feed_https,
+            "feedUrlWebcal": feed_webcal,
+            "privacyMode": settings["privacyMode"],
+            "includeBlocks": settings["includeBlocks"],
+            "googleCalendarConfigured": google_configured,
+            "googleConnected": settings["googleConnected"],
+            "googleEmail": settings["googleEmail"],
+            "googleCalendarId": settings["googleCalendarId"],
+            "googleCalendarName": settings["googleCalendarName"],
+            "googleTwoWay": settings["googleTwoWay"],
+            "googleBusyCalendarIds": settings["googleBusyCalendarIds"],
+            "googleLastSyncedAt": settings["googleLastSyncedAt"],
+            "googleLastError": settings["googleLastError"],
+            "externalEvents": ext_events,
+            "externalBusyCount": len(ext_events),
+        }
+
+    @router.get("/calendar/status")
+    async def get_calendar_sync_status(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        return _serialize_calendar_status(get_web_store(), account.user_id)
+
+    @router.put("/calendar/settings")
+    async def update_calendar_sync_settings(
+        req: CalendarSettingsUpdateRequest,
+        background_tasks: BackgroundTasks,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        web_store.update_calendar_settings(
+            account.user_id,
+            feed_enabled=req.feedEnabled,
+            privacy_mode=req.privacyMode,
+            include_blocks=req.includeBlocks,
+            google_calendar_id=req.googleCalendarId,
+            google_calendar_name=req.googleCalendarName,
+            google_two_way=req.googleTwoWay,
+            google_busy_calendar_ids=req.googleBusyCalendarIds,
+        )
+        _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
+        return _serialize_calendar_status(web_store, account.user_id)
+
+    @router.post("/calendar/feed/regenerate")
+    async def regenerate_calendar_feed_url(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        web_store.rotate_calendar_feed_token(account.user_id)
+        return _serialize_calendar_status(web_store, account.user_id)
+
+    @router.api_route("/calendar/feed/{feed_token}.ics", methods=["GET", "HEAD"], include_in_schema=False)
+    async def get_private_ics_calendar_feed(feed_token: str, request: Request):
+        web_store = get_web_store()
+        settings = web_store.get_calendar_settings_by_feed_token(feed_token)
+        if not settings or not settings.get("feedEnabled"):
+            raise HTTPException(status_code=404, detail="Calendario no disponible o enlace revocado.")
+
+        user_id = settings["userId"]
+        prof = web_store.get_profile(user_id)["profesional"]
+        appts = web_store.list_appointments(user_id)
+        blocks = web_store.list_blocks(user_id) if settings.get("includeBlocks", True) else []
+        prof_name = str(prof.get("nombre") or "").strip()
+        cal_name = f"Sincronía · {prof_name}" if prof_name else "Sincronía Agenda"
+
+        ics_body = (
+            ""
+            if request.method == "HEAD"
+            else build_ics_feed(
+                prof=prof,
+                appointments=appts,
+                blocks=blocks,
+                privacy_mode=settings["privacyMode"],
+                include_blocks=settings["includeBlocks"],
+                calendar_name=cal_name,
+            )
+        )
+        return Response(
+            content=ics_body,
+            media_type="text/calendar; charset=utf-8",
+            headers={
+                "Content-Disposition": 'inline; filename="sincronia-agenda.ics"',
+                "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0",
+            },
+        )
+
+    @router.get("/calendar/appointments/{appointment_id}.ics")
+    async def download_single_appointment_ics(
+        appointment_id: str,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        appt = web_store.get_appointment(account.user_id, appointment_id)
+        if appt is None:
+            raise HTTPException(status_code=404, detail="Cita no encontrada.")
+        settings = web_store.get_calendar_settings(account.user_id)
+        prof = web_store.get_profile(account.user_id)["profesional"]
+        ics_body = build_single_appointment_ics(
+            prof=prof,
+            appointment=appt,
+            privacy_mode=settings["privacyMode"],
+        )
+        return Response(
+            content=ics_body,
+            media_type="text/calendar; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="cita-{appointment_id[:8].lower()}.ics"'},
+        )
+
+    @router.get("/calendar/external-events")
+    async def list_external_calendar_events_route(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        events = get_web_store().list_external_calendar_events(account.user_id)
+        return {"items": events}
+
+    @router.post("/calendar/google/oauth-start")
+    async def start_google_calendar_oauth(
+        req: GoogleCalendarOAuthStartRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+        client_secret = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+        if not client_id or not client_secret:
+            raise HTTPException(
+                status_code=503,
+                detail="Falta configurar GOOGLE_OAUTH_CLIENT_SECRET en Railway para conectar Google Calendar directo.",
+            )
+        state = sign_google_oauth_state(account.user_id, platform=req.platform)
+        auth_url = build_google_authorize_url(
+            client_id=client_id,
+            redirect_uri=_google_calendar_redirect_uri(),
+            state=state,
+            login_hint=account.email,
+        )
+        return {"ok": True, "authUrl": auth_url}
+
+    @router.get("/calendar/google/callback", include_in_schema=False)
+    async def google_calendar_oauth_callback(
+        code: Optional[str] = None,
+        state: Optional[str] = None,
+        error: Optional[str] = None,
+    ):
+        web_app_url = _web_app_base_url()
+
+        def _finish_redirect(status_flag: str, detail_msg: str = "", platform: str = "web") -> Response:
+            if platform == "ios":
+                target = f"sincronia://calendar-callback?status={quote(status_flag, safe='')}"
+                if detail_msg:
+                    target += f"&msg={quote(detail_msg[:120], safe='')}"
+                return RedirectResponse(url=target, status_code=302)
+            if platform == "android":
+                ok_txt = "Google Calendar conectado correctamente" if status_flag == "google_connected" else "No se completó la conexión con Google Calendar"
+                return Response(
+                    content=(
+                        "<!doctype html><html lang='es'><meta charset='utf-8'>"
+                        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                        "<title>Sincronía · Calendario</title>"
+                        "<body style='font-family:system-ui,sans-serif;padding:32px;text-align:center;background:#faf8ff;color:#1f1635'>"
+                        f"<h2>{ok_txt}</h2>"
+                        "<p>Ya puedes cerrar esta ventana y volver a la app <strong>Sincronía</strong>.</p>"
+                        "</body></html>"
+                    ),
+                    media_type="text/html; charset=utf-8",
+                )
+            return RedirectResponse(url=f"{web_app_url}/?calendar={status_flag}", status_code=302)
+
+        platform = "web"
+        try:
+            state_payload = verify_google_oauth_state(state or "")
+            platform = str(state_payload.get("plt") or "web")
+            user_id = str(state_payload["uid"])
+        except Exception:
+            return _finish_redirect("google_error", "invalid_state", platform=platform)
+
+        if error:
+            return _finish_redirect("google_denied", error, platform=platform)
+        if not code:
+            return _finish_redirect("google_error", "missing_code", platform=platform)
+
+        client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+        client_secret = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+        if not client_id or not client_secret:
+            return _finish_redirect("google_error", "oauth_not_configured", platform=platform)
+
+        web_store = get_web_store()
+        try:
+            tokens = await exchange_google_code(
+                code=code,
+                client_id=client_id,
+                client_secret=client_secret,
+                redirect_uri=_google_calendar_redirect_uri(),
+            )
+            access_token = str(tokens["access_token"])
+            refresh_token = str(tokens.get("refresh_token") or "").strip()
+            expires_at = time.time() + float(tokens.get("expires_in") or 3600)
+            google_email = await fetch_google_user_email(access_token)
+            cal_id, cal_name = await ensure_sincronia_google_calendar(access_token)
+            web_store.save_google_calendar_connection(
+                user_id,
+                google_email=google_email,
+                google_calendar_id=cal_id,
+                google_calendar_name=cal_name,
+                access_token_enc=encrypt_secret(access_token),
+                refresh_token_enc=encrypt_secret(refresh_token),
+                token_expires_at=expires_at,
+            )
+            await sync_user_google_calendar(web_store, user_id, force_full=True)
+            return _finish_redirect("google_connected", platform=platform)
+        except Exception as exc:
+            web_store.record_google_sync_result(user_id, ok=False, error=str(exc))
+            return _finish_redirect("google_error", "exchange_failed", platform=platform)
+
+    @router.get("/calendar/google/calendars")
+    async def list_user_google_calendars_route(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        try:
+            access_token, _ = await ensure_valid_google_access_token(web_store, account.user_id)
+            calendars = await list_google_calendars(access_token)
+            return {"items": calendars}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/calendar/google/sync")
+    async def sync_user_google_calendar_route(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        result = await sync_user_google_calendar(web_store, account.user_id, force_full=False)
+        status_payload = _serialize_calendar_status(web_store, account.user_id)
+        return {"ok": result.get("ok", False), "syncResult": result, "status": status_payload}
+
+    @router.delete("/calendar/google")
+    async def disconnect_google_calendar_route(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        web_store.clear_google_calendar_connection(account.user_id)
+        return _serialize_calendar_status(web_store, account.user_id)
 
     return router

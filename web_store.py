@@ -453,6 +453,55 @@ class WebStore:
                 PRIMARY KEY (code, user_id)
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS web_calendar_settings (
+                user_id TEXT PRIMARY KEY,
+                feed_token TEXT UNIQUE NOT NULL,
+                feed_enabled INTEGER NOT NULL DEFAULT 1,
+                privacy_mode TEXT NOT NULL DEFAULT 'detailed',
+                include_blocks INTEGER NOT NULL DEFAULT 1,
+                google_connected INTEGER NOT NULL DEFAULT 0,
+                google_email TEXT NOT NULL DEFAULT '',
+                google_calendar_id TEXT NOT NULL DEFAULT '',
+                google_calendar_name TEXT NOT NULL DEFAULT '',
+                google_two_way INTEGER NOT NULL DEFAULT 1,
+                google_busy_calendars_json TEXT NOT NULL DEFAULT '[]',
+                google_access_token_enc TEXT NOT NULL DEFAULT '',
+                google_refresh_token_enc TEXT NOT NULL DEFAULT '',
+                google_token_expires_at DOUBLE PRECISION,
+                google_last_synced_at DOUBLE PRECISION,
+                google_last_error TEXT NOT NULL DEFAULT '',
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_calendar_event_links (
+                user_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                calendar_id TEXT NOT NULL,
+                external_event_id TEXT NOT NULL,
+                sync_hash TEXT NOT NULL DEFAULT '',
+                updated_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (user_id, provider, entity_type, entity_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_external_calendar_events (
+                user_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                calendar_id TEXT NOT NULL DEFAULT '',
+                calendar_name TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT 'Ocupado',
+                start_iso TEXT NOT NULL,
+                end_iso TEXT NOT NULL,
+                all_day INTEGER NOT NULL DEFAULT 0,
+                updated_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (user_id, source, external_id)
+            )
+            """,
         ]
         with self._tx() as conn:
             for stmt in statements:
@@ -493,6 +542,9 @@ class WebStore:
     def reset_for_tests(self) -> None:
         with self._tx() as conn:
             for table in (
+                "web_external_calendar_events",
+                "web_calendar_event_links",
+                "web_calendar_settings",
                 "web_sync_tombstones",
                 "web_auth_codes",
                 "web_promo_redemptions",
@@ -664,6 +716,9 @@ class WebStore:
             if not row:
                 return False
             for table in (
+                "web_external_calendar_events",
+                "web_calendar_event_links",
+                "web_calendar_settings",
                 "web_sync_tombstones",
                 "web_promo_redemptions",
                 "web_payments",
@@ -2104,6 +2159,404 @@ class WebStore:
                 "days": days,
                 "expiresAt": granted_until,
             }
+
+    # --- Sincronización de Calendarios (ICS / Google Calendar) ---
+    def _row_to_calendar_settings(self, row: dict[str, Any]) -> dict[str, Any]:
+        try:
+            busy_ids = json.loads(row.get("google_busy_calendars_json") or "[]")
+            if not isinstance(busy_ids, list):
+                busy_ids = []
+        except ValueError:
+            busy_ids = []
+        privacy = str(row.get("privacy_mode") or "detailed").strip().lower()
+        if privacy not in {"detailed", "initials", "private"}:
+            privacy = "detailed"
+        return {
+            "userId": str(row["user_id"]),
+            "feedToken": str(row["feed_token"]),
+            "feedEnabled": bool(row.get("feed_enabled", 1)),
+            "privacyMode": privacy,
+            "includeBlocks": bool(row.get("include_blocks", 1)),
+            "googleConnected": bool(row.get("google_connected", 0)),
+            "googleEmail": str(row.get("google_email") or ""),
+            "googleCalendarId": str(row.get("google_calendar_id") or ""),
+            "googleCalendarName": str(row.get("google_calendar_name") or ""),
+            "googleTwoWay": bool(row.get("google_two_way", 1)),
+            "googleBusyCalendarIds": [str(x).strip() for x in busy_ids if str(x).strip()],
+            "googleAccessTokenEnc": str(row.get("google_access_token_enc") or ""),
+            "googleRefreshTokenEnc": str(row.get("google_refresh_token_enc") or ""),
+            "googleTokenExpiresAt": (
+                float(row["google_token_expires_at"]) if row.get("google_token_expires_at") is not None else None
+            ),
+            "googleLastSyncedAt": (
+                float(row["google_last_synced_at"]) if row.get("google_last_synced_at") is not None else None
+            ),
+            "googleLastError": str(row.get("google_last_error") or ""),
+            "updatedAt": float(row.get("updated_at") or time.time()),
+        }
+
+    def _ensure_calendar_settings_tx(self, conn: Any, user_id: str, now: float) -> dict[str, Any]:
+        row = self._fetchone(conn, "SELECT * FROM web_calendar_settings WHERE user_id = ?", (user_id,))
+        if row is not None:
+            return row
+        token = secrets.token_urlsafe(24)
+        self._exec(
+            conn,
+            """
+            INSERT INTO web_calendar_settings (
+                user_id, feed_token, feed_enabled, privacy_mode, include_blocks,
+                google_connected, google_email, google_calendar_id, google_calendar_name,
+                google_two_way, google_busy_calendars_json, google_access_token_enc,
+                google_refresh_token_enc, google_token_expires_at, google_last_synced_at,
+                google_last_error, updated_at
+            ) VALUES (?, ?, 1, 'detailed', 1, 0, '', '', '', 1, '[]', '', '', NULL, NULL, '', ?)
+            """,
+            (user_id, token, now),
+        )
+        created = self._fetchone(conn, "SELECT * FROM web_calendar_settings WHERE user_id = ?", (user_id,))
+        assert created is not None
+        return created
+
+    def get_calendar_settings(self, user_id: str) -> dict[str, Any]:
+        now = time.time()
+        with self._tx() as conn:
+            row = self._ensure_calendar_settings_tx(conn, user_id, now)
+            return self._row_to_calendar_settings(row)
+
+    def get_calendar_settings_by_feed_token(self, feed_token: str) -> Optional[dict[str, Any]]:
+        clean = (feed_token or "").strip()
+        if not clean:
+            return None
+        with self._tx() as conn:
+            row = self._fetchone(conn, "SELECT * FROM web_calendar_settings WHERE feed_token = ?", (clean,))
+            return self._row_to_calendar_settings(row) if row else None
+
+    def update_calendar_settings(
+        self,
+        user_id: str,
+        *,
+        feed_enabled: Optional[bool] = None,
+        privacy_mode: Optional[str] = None,
+        include_blocks: Optional[bool] = None,
+        google_calendar_id: Optional[str] = None,
+        google_calendar_name: Optional[str] = None,
+        google_two_way: Optional[bool] = None,
+        google_busy_calendar_ids: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        with self._tx() as conn:
+            cur = self._row_to_calendar_settings(self._ensure_calendar_settings_tx(conn, user_id, now))
+            next_privacy = cur["privacyMode"]
+            if privacy_mode is not None:
+                cand = privacy_mode.strip().lower()
+                if cand in {"detailed", "initials", "private"}:
+                    next_privacy = cand
+            next_busy = cur["googleBusyCalendarIds"] if google_busy_calendar_ids is None else [
+                str(x).strip() for x in google_busy_calendar_ids if str(x).strip()
+            ][:50]
+            next_two_way = cur["googleTwoWay"] if google_two_way is None else bool(google_two_way)
+            next_cal_id = cur["googleCalendarId"] if google_calendar_id is None else google_calendar_id.strip()
+            next_cal_name = cur["googleCalendarName"] if google_calendar_name is None else google_calendar_name.strip()
+            self._exec(
+                conn,
+                """
+                UPDATE web_calendar_settings
+                SET feed_enabled = ?,
+                    privacy_mode = ?,
+                    include_blocks = ?,
+                    google_calendar_id = ?,
+                    google_calendar_name = ?,
+                    google_two_way = ?,
+                    google_busy_calendars_json = ?,
+                    updated_at = ?
+                WHERE user_id = ?
+                """,
+                (
+                    1 if (cur["feedEnabled"] if feed_enabled is None else bool(feed_enabled)) else 0,
+                    next_privacy,
+                    1 if (cur["includeBlocks"] if include_blocks is None else bool(include_blocks)) else 0,
+                    next_cal_id,
+                    next_cal_name,
+                    1 if next_two_way else 0,
+                    json.dumps(next_busy, ensure_ascii=False),
+                    now,
+                    user_id,
+                ),
+            )
+            if google_two_way is False:
+                self._exec(
+                    conn,
+                    "DELETE FROM web_external_calendar_events WHERE user_id = ? AND source = 'google'",
+                    (user_id,),
+                )
+            updated = self._fetchone(conn, "SELECT * FROM web_calendar_settings WHERE user_id = ?", (user_id,))
+            assert updated is not None
+            return self._row_to_calendar_settings(updated)
+
+    def rotate_calendar_feed_token(self, user_id: str) -> dict[str, Any]:
+        now = time.time()
+        new_token = secrets.token_urlsafe(24)
+        with self._tx() as conn:
+            self._ensure_calendar_settings_tx(conn, user_id, now)
+            self._exec(
+                conn,
+                "UPDATE web_calendar_settings SET feed_token = ?, updated_at = ? WHERE user_id = ?",
+                (new_token, now, user_id),
+            )
+            row = self._fetchone(conn, "SELECT * FROM web_calendar_settings WHERE user_id = ?", (user_id,))
+            assert row is not None
+            return self._row_to_calendar_settings(row)
+
+    def save_google_calendar_connection(
+        self,
+        user_id: str,
+        *,
+        google_email: str,
+        google_calendar_id: str,
+        google_calendar_name: str,
+        access_token_enc: str,
+        refresh_token_enc: str,
+        token_expires_at: Optional[float],
+        busy_calendar_ids: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        with self._tx() as conn:
+            cur = self._row_to_calendar_settings(self._ensure_calendar_settings_tx(conn, user_id, now))
+            effective_refresh = refresh_token_enc or cur["googleRefreshTokenEnc"]
+            effective_busy = busy_calendar_ids if busy_calendar_ids is not None else cur["googleBusyCalendarIds"]
+            self._exec(
+                conn,
+                """
+                UPDATE web_calendar_settings
+                SET google_connected = 1,
+                    google_email = ?,
+                    google_calendar_id = ?,
+                    google_calendar_name = ?,
+                    google_busy_calendars_json = ?,
+                    google_access_token_enc = ?,
+                    google_refresh_token_enc = ?,
+                    google_token_expires_at = ?,
+                    google_last_error = '',
+                    updated_at = ?
+                WHERE user_id = ?
+                """,
+                (
+                    google_email.strip(),
+                    google_calendar_id.strip(),
+                    google_calendar_name.strip(),
+                    json.dumps(effective_busy, ensure_ascii=False),
+                    access_token_enc,
+                    effective_refresh,
+                    token_expires_at,
+                    now,
+                    user_id,
+                ),
+            )
+            row = self._fetchone(conn, "SELECT * FROM web_calendar_settings WHERE user_id = ?", (user_id,))
+            assert row is not None
+            return self._row_to_calendar_settings(row)
+
+    def update_google_calendar_tokens(
+        self,
+        user_id: str,
+        *,
+        access_token_enc: str,
+        token_expires_at: Optional[float],
+        refresh_token_enc: Optional[str] = None,
+    ) -> None:
+        now = time.time()
+        with self._tx() as conn:
+            if refresh_token_enc:
+                self._exec(
+                    conn,
+                    """
+                    UPDATE web_calendar_settings
+                    SET google_access_token_enc = ?, google_refresh_token_enc = ?, google_token_expires_at = ?, updated_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (access_token_enc, refresh_token_enc, token_expires_at, now, user_id),
+                )
+            else:
+                self._exec(
+                    conn,
+                    """
+                    UPDATE web_calendar_settings
+                    SET google_access_token_enc = ?, google_token_expires_at = ?, updated_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (access_token_enc, token_expires_at, now, user_id),
+                )
+
+    def record_google_sync_result(self, user_id: str, *, ok: bool, error: str = "") -> None:
+        now = time.time()
+        with self._tx() as conn:
+            if ok:
+                self._exec(
+                    conn,
+                    "UPDATE web_calendar_settings SET google_last_synced_at = ?, google_last_error = '', updated_at = ? WHERE user_id = ?",
+                    (now, now, user_id),
+                )
+            else:
+                self._exec(
+                    conn,
+                    "UPDATE web_calendar_settings SET google_last_error = ?, updated_at = ? WHERE user_id = ?",
+                    (error.strip()[:400], now, user_id),
+                )
+
+    def clear_google_calendar_connection(self, user_id: str) -> dict[str, Any]:
+        now = time.time()
+        with self._tx() as conn:
+            self._ensure_calendar_settings_tx(conn, user_id, now)
+            self._exec(
+                conn,
+                """
+                UPDATE web_calendar_settings
+                SET google_connected = 0,
+                    google_email = '',
+                    google_calendar_id = '',
+                    google_calendar_name = '',
+                    google_busy_calendars_json = '[]',
+                    google_access_token_enc = '',
+                    google_refresh_token_enc = '',
+                    google_token_expires_at = NULL,
+                    google_last_synced_at = NULL,
+                    google_last_error = '',
+                    updated_at = ?
+                WHERE user_id = ?
+                """,
+                (now, user_id),
+            )
+            self._exec(
+                conn,
+                "DELETE FROM web_calendar_event_links WHERE user_id = ? AND provider = 'google'",
+                (user_id,),
+            )
+            self._exec(
+                conn,
+                "DELETE FROM web_external_calendar_events WHERE user_id = ? AND source = 'google'",
+                (user_id,),
+            )
+            row = self._fetchone(conn, "SELECT * FROM web_calendar_settings WHERE user_id = ?", (user_id,))
+            assert row is not None
+            return self._row_to_calendar_settings(row)
+
+    def list_calendar_event_links(self, user_id: str, provider: str = "google") -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = self._fetchall(
+                conn,
+                "SELECT * FROM web_calendar_event_links WHERE user_id = ? AND provider = ?",
+                (user_id, provider),
+            )
+            return [
+                {
+                    "entityType": str(r["entity_type"]),
+                    "entityId": str(r["entity_id"]),
+                    "calendarId": str(r["calendar_id"]),
+                    "externalEventId": str(r["external_event_id"]),
+                    "syncHash": str(r.get("sync_hash") or ""),
+                    "updatedAt": float(r["updated_at"]),
+                }
+                for r in rows
+            ]
+
+    def upsert_calendar_event_link(
+        self,
+        user_id: str,
+        provider: str,
+        entity_type: str,
+        entity_id: str,
+        calendar_id: str,
+        external_event_id: str,
+        sync_hash: str,
+    ) -> None:
+        now = time.time()
+        eid = entity_id.upper()
+        with self._tx() as conn:
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_calendar_event_links (
+                    user_id, provider, entity_type, entity_id, calendar_id, external_event_id, sync_hash, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, provider, entity_type, entity_id) DO UPDATE SET
+                    calendar_id = excluded.calendar_id,
+                    external_event_id = excluded.external_event_id,
+                    sync_hash = excluded.sync_hash,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, provider, entity_type, eid, calendar_id, external_event_id, sync_hash, now),
+            )
+
+    def delete_calendar_event_link(self, user_id: str, provider: str, entity_type: str, entity_id: str) -> None:
+        with self._tx() as conn:
+            self._exec(
+                conn,
+                "DELETE FROM web_calendar_event_links WHERE user_id = ? AND provider = ? AND entity_type = ? AND entity_id = ?",
+                (user_id, provider, entity_type, entity_id.upper()),
+            )
+
+    def replace_external_calendar_events(self, user_id: str, source: str, events: list[dict[str, Any]]) -> None:
+        now = time.time()
+        with self._tx() as conn:
+            self._exec(
+                conn,
+                "DELETE FROM web_external_calendar_events WHERE user_id = ? AND source = ?",
+                (user_id, source),
+            )
+            for ev in events[:500]:
+                ext_id = str(ev.get("externalId") or "").strip()
+                if not ext_id:
+                    continue
+                self._exec(
+                    conn,
+                    """
+                    INSERT INTO web_external_calendar_events (
+                        user_id, source, external_id, calendar_id, calendar_name, title,
+                        start_iso, end_iso, all_day, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        user_id,
+                        source,
+                        ext_id,
+                        str(ev.get("calendarId") or "").strip(),
+                        str(ev.get("calendarName") or "").strip(),
+                        str(ev.get("title") or "Ocupado").strip()[:200],
+                        str(ev.get("start") or ""),
+                        str(ev.get("end") or ""),
+                        1 if ev.get("allDay") else 0,
+                        now,
+                    ),
+                )
+
+    def list_external_calendar_events(self, user_id: str, source: Optional[str] = None) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            if source:
+                rows = self._fetchall(
+                    conn,
+                    "SELECT * FROM web_external_calendar_events WHERE user_id = ? AND source = ? ORDER BY start_iso ASC",
+                    (user_id, source),
+                )
+            else:
+                rows = self._fetchall(
+                    conn,
+                    "SELECT * FROM web_external_calendar_events WHERE user_id = ? ORDER BY start_iso ASC",
+                    (user_id,),
+                )
+            return [
+                {
+                    "id": f"{r['source']}:{r['external_id']}",
+                    "externalId": str(r["external_id"]),
+                    "source": str(r["source"]),
+                    "calendarId": str(r.get("calendar_id") or ""),
+                    "calendarName": str(r.get("calendar_name") or ""),
+                    "title": str(r.get("title") or "Ocupado"),
+                    "start": str(r["start_iso"]),
+                    "end": str(r["end_iso"]),
+                    "allDay": bool(r.get("all_day", 0)),
+                }
+                for r in rows
+            ]
 
     def get_admin_metrics(self, now_ts: Optional[float] = None, recent_limit: int = 30) -> dict[str, Any]:
         """Retorna métricas agregadas y enmascaradas de Cuenta Sincronía y datos sincronizados."""
