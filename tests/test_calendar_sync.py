@@ -357,6 +357,97 @@ class TestCalendarSync(unittest.TestCase):
             # 8. Eliminar cuenta limpia tabla de calendario
             r_acc_del = self.client.delete("/api/v1/web/account", headers=headers)
             self.assertEqual(r_acc_del.status_code, 200)
+    def test_google_redirect_uri_prefiere_env_o_host_canonico(self):
+        from urllib.parse import parse_qs, urlparse
+
+        captured_token_posts: list[dict] = []
+
+        class _CaptureTokenAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def post(self, url: str, data=None, json=None, headers=None):
+                if url == calendar_sync.GOOGLE_OAUTH_TOKEN_URL:
+                    captured_token_posts.append(dict(data or {}))
+                    return _FakeResponse(
+                        200,
+                        {
+                            "access_token": "tok-access",
+                            "refresh_token": "tok-refresh",
+                            "expires_in": 3600,
+                        },
+                    )
+                if url == f"{calendar_sync.GOOGLE_CALENDAR_API_BASE}/calendars":
+                    return _FakeResponse(200, {"id": "cal-sync-id", "summary": "Sincronía"})
+                if "/events" in url:
+                    return _FakeResponse(200, {"id": "g-ev-1", "etag": "etag-1"})
+                raise AssertionError(f"POST inesperado: {url}")
+
+            async def get(self, url: str, headers=None, params=None):
+                if url == calendar_sync.GOOGLE_USERINFO_URL:
+                    return _FakeResponse(200, {"email": "pro@appsincronia.cl"})
+                if url.endswith("/users/me/calendarList"):
+                    return _FakeResponse(200, {"items": []})
+                if url.endswith("/events"):
+                    return _FakeResponse(200, {"items": [], "nextSyncToken": "sync-tok-1"})
+                raise AssertionError(f"GET inesperado: {url}")
+
+        expected_callback = "https://appsincronia.cl/api/v1/web/calendar/google/callback"
+        env_railway_url = {
+            **self.env,
+            "APP_PUBLIC_URL": "https://sincronia-web-backend-production.up.railway.app",
+            "GOOGLE_CALENDAR_REDIRECT_URI": "",
+        }
+        with patch.dict(os.environ, env_railway_url, clear=False), patch(
+            "calendar_sync.httpx.AsyncClient", _CaptureTokenAsyncClient
+        ):
+            headers, _, _, _, _ = self._register_and_seed_agenda()
+
+            st_custom = self.client.get(
+                "/api/v1/web/calendar/status",
+                headers={**headers, "host": "appsincronia.cl"},
+            ).json()
+            self.assertEqual(st_custom["googleRedirectUri"], expected_callback)
+            self.assertTrue(st_custom["feedUrlHttps"].startswith("https://appsincronia.cl/"))
+
+            r_www = self.client.post(
+                "/api/v1/web/calendar/google/oauth-start",
+                headers={**headers, "x-forwarded-host": "www.appsincronia.cl"},
+                json={"platform": "ios"},
+            )
+            self.assertEqual(r_www.status_code, 200, r_www.text)
+            payload_www = r_www.json()
+            self.assertEqual(payload_www["redirectUri"], expected_callback)
+            parsed_qs = parse_qs(urlparse(payload_www["authUrl"]).query)
+            self.assertEqual(parsed_qs["redirect_uri"], [expected_callback])
+
+            r_cb = self.client.get(
+                f"/api/v1/web/calendar/google/callback?code=ok-code&state={parsed_qs['state'][0]}",
+                headers={"host": "appsincronia.cl"},
+                follow_redirects=False,
+            )
+            self.assertEqual(r_cb.status_code, 302)
+            self.assertEqual(len(captured_token_posts), 1)
+            self.assertEqual(captured_token_posts[0]["redirect_uri"], expected_callback)
+
+        env_explicit = {
+            **env_railway_url,
+            "GOOGLE_CALENDAR_REDIRECT_URI": expected_callback,
+        }
+        with patch.dict(os.environ, env_explicit, clear=False):
+            r_exp = self.client.post(
+                "/api/v1/web/calendar/google/oauth-start",
+                headers=headers,
+                json={"platform": "web"},
+            )
+            self.assertEqual(r_exp.status_code, 200, r_exp.text)
+            self.assertEqual(r_exp.json()["redirectUri"], expected_callback)
 
 
 if __name__ == "__main__":

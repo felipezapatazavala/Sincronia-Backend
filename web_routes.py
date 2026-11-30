@@ -2346,15 +2346,28 @@ def build_web_router(
         return {"ok": True, "deactivated": code.strip().upper()}
 
     # --- Sincronización de Calendarios (Apple webcal/.ics y Google Calendar OAuth) ---
-    def _google_calendar_redirect_uri() -> str:
+    def _calendar_public_base_url(request: Optional[Request] = None) -> str:
+        if request is not None:
+            for header_name in ("x-forwarded-host", "host"):
+                raw_host = request.headers.get(header_name, "")
+                candidate = raw_host.split(",")[0].strip().split(":")[0].lower()
+                if candidate in {"appsincronia.cl", "www.appsincronia.cl"}:
+                    return "https://appsincronia.cl"
+        return _public_base_url()
+
+    def _google_calendar_redirect_uri(request: Optional[Request] = None) -> str:
         explicit = os.getenv("GOOGLE_CALENDAR_REDIRECT_URI", "").strip()
         if explicit:
             return explicit
-        return f"{_public_base_url()}/api/v1/web/calendar/google/callback"
+        return f"{_calendar_public_base_url(request)}/api/v1/web/calendar/google/callback"
 
-    def _serialize_calendar_status(web_store: WebStore, user_id: str) -> dict[str, Any]:
+    def _serialize_calendar_status(
+        web_store: WebStore,
+        user_id: str,
+        request: Optional[Request] = None,
+    ) -> dict[str, Any]:
         settings = web_store.get_calendar_settings(user_id)
-        public_url = _public_base_url()
+        public_url = _calendar_public_base_url(request)
         feed_https = f"{public_url}/api/v1/web/calendar/feed/{settings['feedToken']}.ics"
         feed_webcal = re.sub(r"^https?://", "webcal://", feed_https)
         ext_events = web_store.list_external_calendar_events(user_id)
@@ -2376,6 +2389,7 @@ def build_web_router(
             "googleTwoWay": settings["googleTwoWay"],
             "googleBusyCalendarIds": settings["googleBusyCalendarIds"],
             "googleLastSyncedAt": settings["googleLastSyncedAt"],
+            "googleRedirectUri": _google_calendar_redirect_uri(request),
             "googleLastError": settings["googleLastError"],
             "externalEvents": ext_events,
             "externalBusyCount": len(ext_events),
@@ -2388,7 +2402,7 @@ def build_web_router(
         authorization: Optional[str] = Header(default=None),
     ):
         _, account = _require_web_user(request, response, authorization)
-        return _serialize_calendar_status(get_web_store(), account.user_id)
+        return _serialize_calendar_status(get_web_store(), account.user_id, request=request)
 
     @router.put("/calendar/settings")
     async def update_calendar_sync_settings(
@@ -2411,7 +2425,7 @@ def build_web_router(
             google_busy_calendar_ids=req.googleBusyCalendarIds,
         )
         _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
-        return _serialize_calendar_status(web_store, account.user_id)
+        return _serialize_calendar_status(web_store, account.user_id, request=request)
 
     @router.post("/calendar/feed/regenerate")
     async def regenerate_calendar_feed_url(
@@ -2422,7 +2436,7 @@ def build_web_router(
         _, account = _require_web_user(request, response, authorization)
         web_store = get_web_store()
         web_store.rotate_calendar_feed_token(account.user_id)
-        return _serialize_calendar_status(web_store, account.user_id)
+        return _serialize_calendar_status(web_store, account.user_id, request=request)
 
     @router.api_route("/calendar/feed/{feed_token}.ics", methods=["GET", "HEAD"], include_in_schema=False)
     async def get_private_ics_calendar_feed(feed_token: str, request: Request):
@@ -2510,16 +2524,18 @@ def build_web_router(
                 detail="Falta configurar GOOGLE_OAUTH_CLIENT_SECRET en Railway para conectar Google Calendar directo.",
             )
         state = sign_google_oauth_state(account.user_id, platform=req.platform)
+        redirect_uri = _google_calendar_redirect_uri(request)
         auth_url = build_google_authorize_url(
             client_id=client_id,
-            redirect_uri=_google_calendar_redirect_uri(),
+            redirect_uri=redirect_uri,
             state=state,
             login_hint=account.email,
         )
-        return {"ok": True, "authUrl": auth_url}
+        return {"ok": True, "authUrl": auth_url, "redirectUri": redirect_uri}
 
     @router.get("/calendar/google/callback", include_in_schema=False)
     async def google_calendar_oauth_callback(
+        request: Request,
         code: Optional[str] = None,
         state: Optional[str] = None,
         error: Optional[str] = None,
@@ -2572,7 +2588,7 @@ def build_web_router(
                 code=code,
                 client_id=client_id,
                 client_secret=client_secret,
-                redirect_uri=_google_calendar_redirect_uri(),
+                redirect_uri=_google_calendar_redirect_uri(request),
             )
             access_token = str(tokens["access_token"])
             refresh_token = str(tokens.get("refresh_token") or "").strip()
@@ -2618,7 +2634,7 @@ def build_web_router(
         _, account = _require_web_user(request, response, authorization)
         web_store = get_web_store()
         result = await sync_user_google_calendar(web_store, account.user_id, force_full=False)
-        status_payload = _serialize_calendar_status(web_store, account.user_id)
+        status_payload = _serialize_calendar_status(web_store, account.user_id, request=request)
         return {"ok": result.get("ok", False), "syncResult": result, "status": status_payload}
 
     @router.delete("/calendar/google")
@@ -2630,6 +2646,6 @@ def build_web_router(
         _, account = _require_web_user(request, response, authorization)
         web_store = get_web_store()
         web_store.clear_google_calendar_connection(account.user_id)
-        return _serialize_calendar_status(web_store, account.user_id)
+        return _serialize_calendar_status(web_store, account.user_id, request=request)
 
     return router
