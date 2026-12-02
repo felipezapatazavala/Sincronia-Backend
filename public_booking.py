@@ -196,7 +196,12 @@ def build_default_booking_settings(
         "requireRut": True,
         "showPrices": True,
         "showTransferDetails": False,
+        "showSocialLinks": True,
         "notifyEmail": True,
+        "reviewsEnabled": True,
+        "reviewsShowPublic": True,
+        "reviewsAutoEmail": True,
+        "reviewsEmailDelayHours": 2,
         "updatedAt": None,
     }
 
@@ -324,7 +329,12 @@ def sanitize_booking_settings_payload(
         "requireRut": bool(payload.get("requireRut", base.get("requireRut", True))),
         "showPrices": bool(payload.get("showPrices", base.get("showPrices", True))),
         "showTransferDetails": bool(payload.get("showTransferDetails", base.get("showTransferDetails", False))),
+        "showSocialLinks": bool(payload.get("showSocialLinks", base.get("showSocialLinks", True))),
         "notifyEmail": bool(payload.get("notifyEmail", base.get("notifyEmail", True))),
+        "reviewsEnabled": bool(payload.get("reviewsEnabled", base.get("reviewsEnabled", True))),
+        "reviewsShowPublic": bool(payload.get("reviewsShowPublic", base.get("reviewsShowPublic", True))),
+        "reviewsAutoEmail": bool(payload.get("reviewsAutoEmail", base.get("reviewsAutoEmail", True))),
+        "reviewsEmailDelayHours": _clamp_int("reviewsEmailDelayHours", 2, 1, 72),
     }
 
 
@@ -641,3 +651,133 @@ def build_patient_booking_ics(
     label = f"Cita con {prof_name}" + (f" ({service_name})" if service_name else "")
     appt_copy["notas"] = label if not appt_copy.get("notas") else f"{label}\n{appt_copy['notas']}"
     return build_single_appointment_ics(prof=prof, appointment=appt_copy, privacy_mode="detailed")
+
+
+REVIEW_DISPLAY_MODES = ("initials", "first_name", "anonymous")
+REVIEW_STATUSES = ("pending", "approved", "rejected")
+
+_SOCIAL_NETWORK_SPECS: tuple[tuple[str, str, str, bool, tuple[str, ...]], ...] = (
+    ("instagram", "Instagram", "https://www.instagram.com/{handle}/", True, ("instagram.com", "www.instagram.com")),
+    ("tiktok", "TikTok", "https://www.tiktok.com/@{handle}", True, ("tiktok.com", "www.tiktok.com")),
+    ("facebook", "Facebook", "https://www.facebook.com/{handle}", False, ("facebook.com", "www.facebook.com", "fb.com")),
+    ("redX", "X", "https://x.com/{handle}", True, ("x.com", "www.x.com", "twitter.com", "www.twitter.com")),
+)
+
+
+def _normalize_social_entry(
+    network: str,
+    label: str,
+    url_template: str,
+    prefix_at: bool,
+    domains: tuple[str, ...],
+    raw_value: Any,
+) -> Optional[dict[str, str]]:
+    from urllib.parse import urlparse
+
+    raw = str(raw_value or "").replace("\x00", "").strip()
+    if not raw or len(raw) > 250:
+        return None
+
+    low = raw.lower()
+    if low.startswith(("javascript:", "data:", "vbscript:")):
+        return None
+
+    handle_part = ""
+    safe_url = ""
+    if low.startswith(("https://", "http://")):
+        parsed = urlparse(raw)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            safe_url = raw
+            path_segs = [seg for seg in parsed.path.split("/") if seg]
+            handle_part = path_segs[0].lstrip("@") if path_segs else parsed.netloc
+    else:
+        stripped = re.sub(r"^https?://", "", raw, flags=re.IGNORECASE).strip()
+        for dom in domains:
+            if stripped.lower().startswith(dom + "/"):
+                stripped = stripped[len(dom) + 1 :]
+                break
+        cleaned = stripped.split("?", 1)[0].split("#", 1)[0].strip().strip("/").lstrip("@")
+        if not cleaned or any(ch.isspace() for ch in cleaned):
+            cleaned = cleaned.replace(" ", "")
+        if not cleaned:
+            return None
+        handle_part = cleaned
+        safe_url = url_template.format(handle=cleaned)
+
+    if not safe_url:
+        return None
+    display_handle = f"@{handle_part}" if (prefix_at and handle_part) else (handle_part or label)
+    return {
+        "network": network,
+        "label": label,
+        "handle": display_handle[:80],
+        "url": safe_url[:300],
+    }
+
+
+def extract_public_social_links(prof: dict[str, Any]) -> list[dict[str, str]]:
+    """Extrae y normaliza las redes sociales configuradas en el perfil del profesional."""
+    if not isinstance(prof, dict):
+        return []
+    items: list[dict[str, str]] = []
+    for network, label, url_tpl, prefix_at, domains in _SOCIAL_NETWORK_SPECS:
+        entry = _normalize_social_entry(network, label, url_tpl, prefix_at, domains, prof.get(network))
+        if entry:
+            items.append(entry)
+    return items
+
+
+def format_reviewer_display_name(patient_name: str, mode: str) -> str:
+    """Formatea el nombre visible público respetando privacidad clínica del paciente."""
+    clean_mode = mode if mode in REVIEW_DISPLAY_MODES else "initials"
+    if clean_mode == "anonymous":
+        return "Paciente verificado"
+    parts = [p.strip() for p in str(patient_name or "").split() if p.strip()]
+    if not parts:
+        return "Paciente verificado"
+    if clean_mode == "first_name":
+        return parts[0][:40]
+    inits = [p[0].upper() for p in parts[:2] if p[0].isalnum()]
+    if not inits:
+        return "Paciente verificado"
+    return ". ".join(inits) + "."
+
+
+def format_review_month_year_es(ts: float, tz_name: str = DEFAULT_TIMEZONE) -> str:
+    """Devuelve mes y año en español para evitar exponer fecha/hora exacta de sesión."""
+    try:
+        tz = ZoneInfo(tz_name or DEFAULT_TIMEZONE)
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo(DEFAULT_TIMEZONE)
+    dt = datetime.fromtimestamp(float(ts), tz=tz)
+    month_txt = MONTH_NAMES_ES.get(dt.month, str(dt.month))
+    return f"{month_txt.capitalize()} {dt.year}"
+
+
+def validate_review_submission(
+    *,
+    rating: Any,
+    comment: Any,
+    private_feedback: Any,
+    display_mode: Any,
+) -> dict[str, Any]:
+    """Valida calificación (1 a 5 estrellas) y textos de una evaluación de paciente."""
+    try:
+        rating_int = int(rating)
+    except (TypeError, ValueError) as exc:
+        raise BookingError(422, "Selecciona una calificación entre 1 y 5 estrellas.") from exc
+    if rating_int < 1 or rating_int > 5:
+        raise BookingError(422, "La calificación debe estar entre 1 y 5 estrellas.")
+
+    clean_comment = str(comment or "").replace("\x00", "").strip()[:1000]
+    clean_private = str(private_feedback or "").replace("\x00", "").strip()[:1000]
+    mode = str(display_mode or "initials").strip()
+    if mode not in REVIEW_DISPLAY_MODES:
+        mode = "initials"
+
+    return {
+        "rating": rating_int,
+        "comment": clean_comment,
+        "privateFeedback": clean_private,
+        "displayMode": mode,
+    }

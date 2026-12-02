@@ -111,8 +111,94 @@
             background: #F1F5F9;
             padding: 5px 10px;
             border-radius: 999px;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
         }
         .pill.accent { background: var(--primary-light); color: var(--primary-dark); }
+        .pill.rating-pill {
+            background: #FFFBEB;
+            color: #92400E;
+            border: 1px solid #FDE68A;
+            cursor: pointer;
+            font-family: inherit;
+        }
+        .social-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 10px;
+        }
+        .social-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 11px;
+            border-radius: 999px;
+            font-size: 0.8rem;
+            font-weight: 700;
+            text-decoration: none;
+            color: var(--primary-dark);
+            background: #FAF5FF;
+            border: 1px solid #E9D5FF;
+            transition: background .15s, border-color .15s;
+        }
+        .social-chip:hover { background: var(--primary-light); border-color: #C084FC; }
+        .star-picker {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            align-items: center;
+            margin: 6px 0 4px;
+        }
+        .star-btn {
+            border: 1.5px solid var(--border);
+            background: #FFFFFF;
+            border-radius: 12px;
+            padding: 8px 13px;
+            font-size: 1.25rem;
+            line-height: 1;
+            cursor: pointer;
+            color: #CBD5E1;
+            font-family: inherit;
+            transition: transform .1s, border-color .15s, background .15s, color .15s;
+        }
+        .star-btn.active {
+            color: #F59E0B;
+            background: #FFFBEB;
+            border-color: #F59E0B;
+        }
+        .star-btn:hover { transform: translateY(-1px); border-color: #FBBF24; }
+        .reviews-grid {
+            display: grid;
+            gap: 12px;
+        }
+        .review-card {
+            border: 1px solid var(--border);
+            background: #F8FAFC;
+            border-radius: 14px;
+            padding: 14px 16px;
+        }
+        .review-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 6px;
+        }
+        .review-stars { color: #F59E0B; font-size: 1rem; letter-spacing: 1px; font-weight: 800; }
+        .review-comment { margin: 4px 0 0; font-size: 0.92rem; color: #1E293B; white-space: pre-line; }
+        .review-reply {
+            margin-top: 10px;
+            padding: 10px 12px;
+            background: #FFFFFF;
+            border-left: 3px solid var(--primary);
+            border-radius: 8px;
+            font-size: 0.86rem;
+            color: #334155;
+            white-space: pre-line;
+        }
         h2.step-title {
             margin: 0 0 14px;
             font-size: 1.08rem;
@@ -380,6 +466,7 @@
         const slug = pathParts[1] || '';
         const params = new URLSearchParams(window.location.search);
         const manageToken = (params.get('token') || '').trim();
+        const reviewToken = (params.get('rtoken') || '').trim();
 
         const state = {
             profileData: null,
@@ -390,10 +477,20 @@
             selectedDayDate: '',
             selectedSlotIso: '',
             manageData: null,
+            reviewContext: null,
             rescheduling: false,
             submitting: false,
             errorMsg: '',
             okMsg: '',
+            reviewDraft: {
+                rating: 0,
+                comment: '',
+                privateFeedback: '',
+                displayMode: 'initials',
+                website: '',
+                submitting: false,
+                errorMsg: '',
+            },
             formDraft: {
                 name: '',
                 rut: '',
@@ -489,14 +586,39 @@
                 meta && meta.hasOnline ? el('span', { className: 'pill accent', textContent: 'Atención Online' }) : null,
                 meta && meta.hasPresencial ? el('span', { className: 'pill accent', textContent: 'Atención Presencial' }) : null,
                 prof.direccionConsulta ? el('span', { className: 'pill', textContent: '📍 ' + prof.direccionConsulta }) : null,
-                prof.instagram ? el('span', { className: 'pill', textContent: 'Instagram: ' + prof.instagram }) : null,
                 meta && meta.timezone ? el('span', { className: 'pill', textContent: '🕒 Hora ' + meta.timezone }) : null,
+                meta && meta.reviewsSummary && meta.reviewsSummary.count > 0 ? el('button', {
+                    type: 'button',
+                    className: 'pill rating-pill',
+                    textContent: '★ ' + Number(meta.reviewsSummary.average || 0).toFixed(1) + ' (' + meta.reviewsSummary.count + ' ' + (meta.reviewsSummary.count === 1 ? 'reseña' : 'reseñas') + ')',
+                    onClick: () => {
+                        const sec = document.getElementById('reviews-section');
+                        if (sec && sec.scrollIntoView) sec.scrollIntoView({ behavior: 'smooth' });
+                    },
+                }) : null,
             ]);
+            const socialItems = Array.isArray(prof.socialLinks) && prof.socialLinks.length > 0
+                ? prof.socialLinks
+                : (prof.instagram ? [{ label: 'Instagram', handle: prof.instagram, url: '' }] : []);
+            const socialRow = socialItems.length > 0
+                ? el('div', { className: 'social-row' }, socialItems.map((s) => (
+                    s.url
+                        ? el('a', {
+                            href: s.url,
+                            target: '_blank',
+                            rel: 'noopener noreferrer',
+                            className: 'social-chip',
+                            textContent: s.label + ': ' + s.handle + ' ↗',
+                        })
+                        : el('span', { className: 'pill', textContent: s.label + ': ' + s.handle })
+                )))
+                : null;
             const infoCol = el('div', {}, [
                 el('h1', { className: 'prof-name', textContent: prof.nombre || 'Profesional Sincronía' }),
                 prof.headline ? el('div', { className: 'prof-headline', textContent: prof.headline }) : null,
                 prof.bio ? el('p', { className: 'prof-bio', textContent: prof.bio }) : null,
                 pills,
+                socialRow,
             ]);
             return el('section', { className: 'card' }, [
                 el('div', { className: 'prof-header' }, [avatar, infoCol]),
@@ -668,6 +790,225 @@
             ]);
         }
 
+        function renderStarsString(rating) {
+            const r = Math.max(0, Math.min(5, Number(rating || 0)));
+            return '★'.repeat(r) + '☆'.repeat(5 - r);
+        }
+
+        function buildEvaluationCard(reviewState, authPayload, onSubmitted) {
+            if (!reviewState) return null;
+            const card = el('section', { className: 'card', id: 'evaluation-card' }, [
+                el('h2', { className: 'step-title' }, [
+                    el('span', { className: 'step-num', textContent: '★' }),
+                    el('span', { textContent: 'Evalúa tu atención' }),
+                ]),
+            ]);
+
+            if (reviewState.alreadyReviewed && reviewState.submittedReview) {
+                const rv = reviewState.submittedReview;
+                const badgeText = rv.status === 'approved'
+                    ? 'Aprobada y publicada'
+                    : (rv.status === 'pending' ? 'Pendiente de aprobación por el profesional' : 'Recibida (solo registro interno)');
+                card.appendChild(el('div', { className: 'alert ok', textContent: '¡Gracias por compartir tu evaluación! ' + badgeText + '.' }));
+                const box = el('div', { className: 'review-card', style: 'margin-top:12px;' }, [
+                    el('div', { className: 'review-top' }, [
+                        el('span', { className: 'review-stars', textContent: renderStarsString(rv.rating) }),
+                        el('span', { className: 'muted', textContent: 'Nombre público: ' + (rv.displayName || 'Paciente verificado') }),
+                    ]),
+                    rv.comment ? el('p', { className: 'review-comment', textContent: rv.comment }) : el('p', { className: 'muted', textContent: 'Sin comentario público.' }),
+                    rv.privateFeedback ? el('div', { className: 'muted', style: 'margin-top:8px;', textContent: 'Tu sugerencia privada enviada: ' + rv.privateFeedback }) : null,
+                    rv.replyText ? el('div', { className: 'review-reply', textContent: 'Respuesta del profesional: ' + rv.replyText }) : null,
+                ]);
+                card.appendChild(box);
+                return card;
+            }
+
+            if (!reviewState.canReview) {
+                card.appendChild(el('div', {
+                    className: 'alert info',
+                    textContent: reviewState.reason || 'La evaluación estará disponible al finalizar tu sesión.',
+                }));
+                return card;
+            }
+
+            const rd = state.reviewDraft;
+            const ratingLabels = ['', 'Muy deficiente', 'Regular', 'Buena', 'Muy buena', 'Excelente'];
+            const starPick = el('div', { className: 'star-picker' }, [1, 2, 3, 4, 5].map((n) => el('button', {
+                type: 'button',
+                className: 'star-btn' + (rd.rating >= n ? ' active' : ''),
+                textContent: '★',
+                'aria-label': n + ' estrellas',
+                onClick: () => {
+                    rd.rating = n;
+                    rd.errorMsg = '';
+                    render();
+                },
+            })));
+            const starCaption = el('div', {
+                className: 'muted',
+                style: 'font-size:0.84rem;font-weight:700;color:#92400E;min-height:20px;',
+                textContent: rd.rating ? (rd.rating + ' / 5 · ' + ratingLabels[rd.rating]) : 'Selecciona de 1 a 5 estrellas',
+            });
+
+            const modeSelect = el('select', { className: 'input', id: 'rv-mode' }, [
+                el('option', { value: 'initials', textContent: 'Con mis iniciales (ej. C. R.) — Recomendado' }),
+                el('option', { value: 'first_name', textContent: 'Solo con mi primer nombre' }),
+                el('option', { value: 'anonymous', textContent: 'Anónimo (Paciente verificado)' }),
+            ]);
+            modeSelect.value = rd.displayMode || 'initials';
+            modeSelect.addEventListener('change', () => { rd.displayMode = modeSelect.value; });
+
+            const inComment = el('textarea', {
+                className: 'textarea',
+                id: 'rv-comment',
+                placeholder: 'Comparte tu experiencia con otros pacientes (opcional)...',
+            });
+            inComment.value = rd.comment || '';
+            inComment.addEventListener('input', () => { rd.comment = inComment.value; });
+
+            const inPrivate = el('textarea', {
+                className: 'textarea',
+                id: 'rv-private',
+                placeholder: 'Mensaje o sugerencia confidencial solo para el profesional (nunca se publica)...',
+            });
+            inPrivate.value = rd.privateFeedback || '';
+            inPrivate.addEventListener('input', () => { rd.privateFeedback = inPrivate.value; });
+
+            const inHp = el('input', {
+                className: 'hp-field',
+                tabIndex: '-1',
+                autocomplete: 'off',
+                name: 'website',
+            });
+
+            const form = el('form', { className: 'card-stack', style: 'display:grid;gap:12px;' }, [
+                el('div', { className: 'field' }, [
+                    el('label', { textContent: 'Calificación general *' }),
+                    starPick,
+                    starCaption,
+                ]),
+                el('div', { className: 'field' }, [
+                    el('label', { for: 'rv-mode', textContent: 'Privacidad al mostrar tu evaluación' }),
+                    modeSelect,
+                ]),
+                el('div', { className: 'field' }, [
+                    el('label', { for: 'rv-comment', textContent: 'Comentario público (opcional)' }),
+                    inComment,
+                ]),
+                el('div', { className: 'field' }, [
+                    el('label', { for: 'rv-private', textContent: 'Comentario privado para el profesional (opcional)' }),
+                    inPrivate,
+                ]),
+                inHp,
+                el('div', {
+                    className: 'alert info',
+                    textContent: 'Las reseñas quedan en estado pendiente hasta ser aprobadas por el profesional antes de mostrarse públicamente. Nunca exponemos tu RUT, correo ni teléfono.',
+                }),
+                rd.errorMsg ? el('div', { className: 'alert error', textContent: rd.errorMsg }) : null,
+                el('button', {
+                    type: 'submit',
+                    className: 'btn-primary',
+                    textContent: rd.submitting ? 'Enviando evaluación...' : 'Enviar evaluación',
+                    disabled: rd.submitting,
+                }),
+            ]);
+
+            form.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                if (rd.submitting) return;
+                if (!rd.rating || rd.rating < 1 || rd.rating > 5) {
+                    rd.errorMsg = 'Por favor selecciona entre 1 y 5 estrellas antes de enviar.';
+                    render();
+                    return;
+                }
+                rd.submitting = true;
+                rd.errorMsg = '';
+                render();
+                try {
+                    const body = Object.assign({}, authPayload, {
+                        rating: rd.rating,
+                        comment: inComment.value.trim(),
+                        privateFeedback: inPrivate.value.trim(),
+                        displayMode: modeSelect.value,
+                        website: inHp.value,
+                    });
+                    const res = await apiJson('/api/v1/web/public/booking/' + encodeURIComponent(slug) + '/reviews', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(body),
+                    });
+                    if (onSubmitted && res.reviewState) onSubmitted(res.reviewState);
+                } catch (err) {
+                    rd.errorMsg = err.message;
+                } finally {
+                    rd.submitting = false;
+                    render();
+                }
+            });
+
+            card.appendChild(form);
+            return card;
+        }
+
+        function renderReviewOnlyView() {
+            root.innerHTML = '';
+            const ctx = state.reviewContext;
+            if (!ctx) return;
+            document.title = 'Evalúa tu sesión con ' + (ctx.professional.nombre || 'Profesional') + ' | Sincronía';
+            root.appendChild(buildProfessionalCard(ctx.professional, {
+                hasOnline: ctx.appointment.modalidad === 'Online',
+                hasPresencial: ctx.appointment.modalidad === 'Presencial',
+                timezone: ctx.timezone,
+            }));
+            root.appendChild(el('section', { className: 'card' }, [
+                el('div', { className: 'summary-box', style: 'margin-bottom:0;' }, [
+                    el('div', { style: 'font-weight:800;font-size:1.02rem;color:#6B21A8;', textContent: ctx.appointment.fechaTexto + ' · ' + ctx.appointment.horaTexto + ' hrs' }),
+                    el('div', { style: 'margin-top:4px;font-weight:700;', textContent: (ctx.appointment.serviceName || 'Sesión Clínica') + ' (' + ctx.appointment.duracion + ' min · ' + ctx.appointment.modalidad + ')' }),
+                    el('div', { className: 'muted', style: 'margin-top:4px;', textContent: 'Profesional: ' + (ctx.professional.nombre || '') }),
+                ]),
+            ]));
+            const evalCard = buildEvaluationCard(ctx.reviewState, { rtoken: reviewToken }, (nextState) => {
+                ctx.reviewState = nextState;
+            });
+            if (evalCard) root.appendChild(evalCard);
+        }
+
+        function buildPublicReviewsSection(data) {
+            if (!data.reviewsEnabled || !data.reviewsShowPublic) return null;
+            const list = Array.isArray(data.reviews) ? data.reviews : [];
+            if (list.length === 0) return null;
+            const summary = data.reviewsSummary || { count: list.length, average: 5.0 };
+            const profName = (data.professional && data.professional.nombre) || 'Profesional';
+            const cards = el('div', { className: 'reviews-grid' }, list.map((rv) => el('article', { className: 'review-card' }, [
+                el('div', { className: 'review-top' }, [
+                    el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' }, [
+                        el('span', { className: 'review-stars', textContent: renderStarsString(rv.rating) }),
+                        el('strong', { style: 'font-size:0.9rem;', textContent: rv.displayName || 'Paciente verificado' }),
+                        el('span', { className: 'pill accent', textContent: 'Atención verificada' }),
+                    ]),
+                    el('span', { className: 'muted', style: 'font-size:0.78rem;', textContent: rv.dateLabel || '' }),
+                ]),
+                rv.comment ? el('p', { className: 'review-comment', textContent: rv.comment }) : null,
+                rv.replyText ? el('div', { className: 'review-reply' }, [
+                    el('strong', { textContent: 'Respuesta de ' + profName + ': ' }),
+                    rv.replyText,
+                ]) : null,
+            ])));
+            return el('section', { className: 'card', id: 'reviews-section' }, [
+                el('div', { className: 'review-top', style: 'margin-bottom:12px;' }, [
+                    el('h2', { className: 'step-title', style: 'margin:0;' }, [
+                        el('span', { className: 'step-num', textContent: '★' }),
+                        el('span', { textContent: 'Opiniones de pacientes' }),
+                    ]),
+                    el('span', {
+                        className: 'pill rating-pill',
+                        textContent: '★ ' + Number(summary.average || 0).toFixed(1) + ' / 5.0 · ' + summary.count + ' ' + (summary.count === 1 ? 'evaluación' : 'evaluaciones'),
+                    }),
+                ]),
+                cards,
+            ]);
+        }
+
         function renderManageView() {
             root.innerHTML = '';
             const conf = state.manageData;
@@ -773,9 +1114,20 @@
                 picker.appendChild(confirmBtn);
                 root.appendChild(picker);
             }
+
+            if (conf.reviewState && conf.booking.status !== 'cancelled') {
+                const evalCard = buildEvaluationCard(conf.reviewState, { token: manageToken }, (nextState) => {
+                    conf.reviewState = nextState;
+                });
+                if (evalCard) root.appendChild(evalCard);
+            }
         }
 
         function render() {
+            if (reviewToken) {
+                renderReviewOnlyView();
+                return;
+            }
             if (manageToken) {
                 renderManageView();
                 return;
@@ -824,6 +1176,7 @@
                 hasOnline: prof.hasOnline,
                 hasPresencial: prof.hasPresencial,
                 timezone: data.timezone,
+                reviewsSummary: data.reviewsShowPublic ? data.reviewsSummary : null,
             }));
 
             // Paso 1: Servicio y Modalidad
@@ -1014,6 +1367,8 @@
                 formCard.appendChild(form);
             }
             root.appendChild(formCard);
+            const revSection = buildPublicReviewsSection(data);
+            if (revSection) root.appendChild(revSection);
         }
 
         async function bootstrap() {
@@ -1022,6 +1377,13 @@
                 return;
             }
             try {
+                if (reviewToken) {
+                    state.reviewContext = await apiJson(
+                        '/api/v1/web/public/booking/' + encodeURIComponent(slug) + '/review-context?rtoken=' + encodeURIComponent(reviewToken)
+                    );
+                    render();
+                    return;
+                }
                 if (manageToken) {
                     state.manageData = await apiJson(
                         '/api/v1/web/public/booking/' + encodeURIComponent(slug) + '/manage?token=' + encodeURIComponent(manageToken)

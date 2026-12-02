@@ -4,6 +4,7 @@ import hmac
 import json
 import mimetypes
 import os
+import sys
 import threading
 import time
 import uuid
@@ -44,12 +45,54 @@ from sii_automator import (
 )
 from storekit_verifier import seleccionar_mejor_entitlement
 from tenant_store import QuotaStatus, TenantStore, periodo_actual_chile
-from web_routes import build_web_router, is_launch_promo_active
+from web_routes import build_web_router, is_launch_promo_active, process_due_review_invites
 from web_store import WebStore
 
 load_dotenv()
 
 ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").strip().lower() == "true"
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    scheduler_task: Optional[asyncio.Task] = None
+    enabled = (
+        os.getenv("ENABLE_REVIEW_SCHEDULER", "true").strip().lower() == "true"
+        and "unittest" not in sys.modules
+        and "pytest" not in sys.modules
+    )
+    if enabled:
+        poll_raw = os.getenv("REVIEW_EMAIL_POLL_SECONDS", "300").strip()
+        try:
+            poll_sec = max(30, int(poll_raw) if poll_raw else 300)
+        except ValueError:
+            poll_sec = 300
+
+        async def _review_invite_loop() -> None:
+            await asyncio.sleep(20)
+            while True:
+                try:
+                    ws = get_web_store()
+                    if ws.target != ":memory:":
+                        await process_due_review_invites(ws)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    print(f"Fallo no bloqueante en planificador de evaluaciones post-sesión: {exc}", flush=True)
+                await asyncio.sleep(poll_sec)
+
+        scheduler_task = asyncio.create_task(_review_invite_loop())
+
+    try:
+        yield
+    finally:
+        if scheduler_task is not None and not scheduler_task.done():
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except asyncio.CancelledError:
+                pass
+
 
 app = FastAPI(
     title="Sincronía APP - Microservicio Emisión BHE SII",
@@ -58,6 +101,7 @@ app = FastAPI(
         "Microservicio seguro en la nube para emisión automática de Boletas de Honorarios "
         "Electrónicas (BHE) en el SII y envío del PDF oficial."
     ),
+    lifespan=_app_lifespan,
     docs_url="/docs" if ENABLE_DOCS else None,
     redoc_url="/redoc" if ENABLE_DOCS else None,
     openapi_url="/openapi.json" if ENABLE_DOCS else None,

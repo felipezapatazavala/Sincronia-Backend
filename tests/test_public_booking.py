@@ -1,5 +1,7 @@
+import asyncio
 import os
 import unittest
+from urllib.parse import parse_qs, urlparse
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -479,6 +481,283 @@ class TestPublicBooking(unittest.TestCase):
             r_del = self.client.delete("/api/v1/web/account", headers=headers)
             self.assertEqual(r_del.status_code, 200)
             self.assertEqual(self.client.get("/api/v1/web/public/booking/dra-elena-gomez").status_code, 404)
+
+    def test_redes_sociales_evaluaciones_aprobacion_y_correo_automatico(self):
+        import web_routes
+
+        sent_emails: list[dict] = []
+
+        async def _fake_dispatch(**kwargs):
+            sent_emails.append(kwargs)
+            return True, "OK"
+
+        with patch.dict(os.environ, self.env, clear=False), patch(
+            "email_service._despachar_correo_simple", side_effect=_fake_dispatch
+        ):
+            headers = self._register_user("dr.andres@consulta.cl", "Dr. Andrés Vega")
+            self.client.put(
+                "/api/v1/web/profile",
+                headers=headers,
+                json={
+                    "profesional": {
+                        "nombre": "Dr. Andrés Vega",
+                        "profesion": "Psicólogo Clínico",
+                        "correo": "dr.andres@consulta.cl",
+                        "instagram": "@ps.andresvega",
+                        "tiktok": "andres.psico",
+                        "facebook": "consulta.andresvega",
+                        "redX": "@andresvega_cl",
+                    }
+                },
+            )
+            target_day, _ = self._next_monday_local_iso()
+            r_set = self.client.put(
+                "/api/v1/web/booking/settings",
+                headers=headers,
+                json={
+                    "enabled": True,
+                    "slug": "dr-andres-vega",
+                    "weeklySchedule": {
+                        "1": [{"start": "09:00", "end": "13:00"}],
+                        "2": [],
+                        "3": [],
+                        "4": [],
+                        "5": [],
+                        "6": [],
+                        "7": [],
+                    },
+                    "minNoticeHours": 1,
+                    "showSocialLinks": True,
+                    "reviewsEnabled": True,
+                    "reviewsShowPublic": True,
+                    "reviewsAutoEmail": True,
+                    "reviewsEmailDelayHours": 2,
+                },
+            )
+            self.assertEqual(r_set.status_code, 200, r_set.text)
+
+            # Redes sociales visibles en perfil público
+            pub_data = self.client.get("/api/v1/web/public/booking/dr-andres-vega").json()
+            self.assertTrue(pub_data["showSocialLinks"])
+            social_map = {s["network"]: s for s in pub_data["professional"]["socialLinks"]}
+            self.assertEqual(social_map["instagram"]["url"], "https://www.instagram.com/ps.andresvega/")
+            self.assertEqual(social_map["tiktok"]["url"], "https://www.tiktok.com/@andres.psico")
+            self.assertEqual(social_map["facebook"]["url"], "https://www.facebook.com/consulta.andresvega")
+            self.assertEqual(social_map["redX"]["url"], "https://x.com/andresvega_cl")
+
+            # Ocultar redes sociales al apagar toggle
+            self.client.put(
+                "/api/v1/web/booking/settings",
+                headers=headers,
+                json={"showSocialLinks": False},
+            )
+            pub_hidden_social = self.client.get("/api/v1/web/public/booking/dr-andres-vega").json()
+            self.assertFalse(pub_hidden_social["showSocialLinks"])
+            self.assertEqual(pub_hidden_social["professional"]["socialLinks"], [])
+            self.assertEqual(pub_hidden_social["professional"]["instagram"], "")
+
+            # Reactivar redes para el resto de la prueba
+            self.client.put(
+                "/api/v1/web/booking/settings",
+                headers=headers,
+                json={"showSocialLinks": True},
+            )
+
+            # Paciente reserva hora
+            avail = self.client.get(
+                f"/api/v1/web/public/booking/dr-andres-vega/availability?startDate={target_day}&days=1"
+            ).json()
+            slot = avail["days"][0]["slots"][0]["startIso"]
+            r_book = self.client.post(
+                "/api/v1/web/public/booking/dr-andres-vega/book",
+                json={
+                    "startIso": slot,
+                    "patientName": "Camila Rojas Díaz",
+                    "patientRut": "17.666.873-3",
+                    "patientEmail": "camila.vega@paciente.cl",
+                    "patientPhone": "+56988887777",
+                },
+            )
+            self.assertEqual(r_book.status_code, 200, r_book.text)
+            book_json = r_book.json()
+            manage_token = book_json["manageToken"]
+            appt_obj = book_json["appointment"]
+            pac_id = book_json["booking"]["patientId"]
+
+            # Antes de terminar la sesión no permite enviar evaluación
+            r_early = self.client.post(
+                "/api/v1/web/public/booking/dr-andres-vega/reviews",
+                json={"token": manage_token, "rating": 5, "comment": "Excelente"},
+            )
+            self.assertEqual(r_early.status_code, 409)
+
+            # Worker de correo automático NO envía antes de tiempo (slot + 50min + 1h < delay 2h)
+            ws = main.get_web_store()
+            appt_ts = datetime.fromisoformat(slot.replace("Z", "+00:00")).timestamp()
+            sent_emails.clear()
+            cnt_before = asyncio.run(web_routes.process_due_review_invites(ws, now_ts=appt_ts + 50 * 60 + 3600))
+            self.assertEqual(cnt_before, 0)
+            self.assertEqual(len(sent_emails), 0)
+
+            # Pasadas 2 horas desde terminada la cita, envía exactamente 1 correo de invitación con rtoken
+            cnt_due = asyncio.run(web_routes.process_due_review_invites(ws, now_ts=appt_ts + 50 * 60 + 2 * 3600 + 60))
+            self.assertEqual(cnt_due, 1)
+            self.assertEqual(len(sent_emails), 1)
+            self.assertEqual(sent_emails[0]["destinatario"], "camila.vega@paciente.cl")
+            invite_txt = sent_emails[0]["cuerpo_texto"]
+            self.assertIn("?rtoken=", invite_txt)
+
+            # Segundo barrido no vuelve a duplicar el correo
+            cnt_dup = asyncio.run(web_routes.process_due_review_invites(ws, now_ts=appt_ts + 50 * 60 + 3 * 3600))
+            self.assertEqual(cnt_dup, 0)
+            self.assertEqual(len(sent_emails), 1)
+
+            # Al marcarse la sesión como Realizada (o pasar su hora real), habilita la evaluación
+            self.client.put(
+                f"/api/v1/web/appointments/{appt_obj['id']}",
+                headers=headers,
+                json={
+                    "pacienteID": pac_id,
+                    "nombrePaciente": "Camila Rojas Díaz",
+                    "fecha": appt_obj["fecha"],
+                    "duracion": appt_obj["duracion"],
+                    "modalidad": appt_obj["modalidad"],
+                    "estado": "Realizada",
+                    "ignoreConflict": True,
+                },
+            )
+
+            # Extrae rtoken del correo recibido por el paciente
+            rtoken_line = next(line for line in invite_txt.splitlines() if "?rtoken=" in line)
+            rtoken = parse_qs(urlparse(rtoken_line.strip()).query)["rtoken"][0]
+
+            # Contexto público del rtoken
+            ctx_res = self.client.get(
+                f"/api/v1/web/public/booking/dr-andres-vega/review-context?rtoken={rtoken}"
+            )
+            self.assertEqual(ctx_res.status_code, 200, ctx_res.text)
+            self.assertTrue(ctx_res.json()["reviewState"]["canReview"])
+
+            # Paciente envía evaluación de 5 estrellas -> queda PENDIENTE (no visible públicamente aún)
+            sent_emails.clear()
+            r_sub = self.client.post(
+                "/api/v1/web/public/booking/dr-andres-vega/reviews",
+                json={
+                    "rtoken": rtoken,
+                    "rating": 5,
+                    "comment": "Muy cercano y profesional.",
+                    "privateFeedback": "Ojalá tener recordatorio por WhatsApp también.",
+                    "displayMode": "initials",
+                },
+            )
+            self.assertEqual(r_sub.status_code, 200, r_sub.text)
+            rv_state = r_sub.json()["reviewState"]
+            self.assertFalse(rv_state["canReview"])
+            self.assertTrue(rv_state["alreadyReviewed"])
+            self.assertEqual(rv_state["submittedReview"]["status"], "pending")
+            self.assertEqual(rv_state["submittedReview"]["displayName"], "C. R.")
+
+            # Aviso al profesional sobre evaluación pendiente
+            self.assertTrue(any(e["destinatario"] == "dr.andres@consulta.cl" for e in sent_emails))
+
+            # No permite duplicar reseña para la misma cita ni usando el manageToken original
+            r_dup_rv = self.client.post(
+                "/api/v1/web/public/booking/dr-andres-vega/reviews",
+                json={"token": manage_token, "rating": 4, "comment": "Otro intento"},
+            )
+            self.assertEqual(r_dup_rv.status_code, 409)
+
+            # Mientras esté pendiente, NO aparece en la página pública
+            pub_pending = self.client.get("/api/v1/web/public/booking/dr-andres-vega").json()
+            self.assertEqual(pub_pending["reviewsSummary"]["count"], 0)
+            self.assertEqual(pub_pending["reviews"], [])
+
+            # Profesional la ve en Mi Consulta (con privateFeedback y nombre real) y la aprueba con respuesta
+            clin_list = self.client.get("/api/v1/web/booking/reviews", headers=headers).json()
+            self.assertEqual(clin_list["stats"]["pendingCount"], 1)
+            rv_id = clin_list["items"][0]["id"]
+            self.assertEqual(clin_list["items"][0]["patientName"], "Camila Rojas Díaz")
+            self.assertIn("WhatsApp", clin_list["items"][0]["privateFeedback"])
+
+            r_mod = self.client.put(
+                f"/api/v1/web/booking/reviews/{rv_id}",
+                headers=headers,
+                json={"status": "approved", "replyText": "¡Muchas gracias Camila por tu confianza!"},
+            )
+            self.assertEqual(r_mod.status_code, 200, r_mod.text)
+            self.assertEqual(r_mod.json()["stats"]["approvedCount"], 1)
+            self.assertEqual(r_mod.json()["stats"]["averageRating"], 5.0)
+
+            # Ahora sí aparece públicamente SIN RUT, SIN correo, SIN nombre completo, SIN privateFeedback
+            pub_approved = self.client.get("/api/v1/web/public/booking/dr-andres-vega").json()
+            self.assertEqual(pub_approved["reviewsSummary"], {"count": 1, "average": 5.0})
+            self.assertEqual(len(pub_approved["reviews"]), 1)
+            pub_rv = pub_approved["reviews"][0]
+            self.assertEqual(pub_rv["displayName"], "C. R.")
+            self.assertEqual(pub_rv["rating"], 5)
+            self.assertEqual(pub_rv["comment"], "Muy cercano y profesional.")
+            self.assertEqual(pub_rv["replyText"], "¡Muchas gracias Camila por tu confianza!")
+            self.assertNotIn("privateFeedback", pub_rv)
+            self.assertNotIn("Camila Rojas", str(pub_approved["reviews"]))
+            self.assertNotIn("17.666.873-3", str(pub_approved))
+            self.assertNotIn("camila.vega@paciente.cl", str(pub_approved))
+
+            # Invitación manual para cita creada internamente y marcada como Realizada
+            pac_manual = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Mateo Soto", "rut": "17.666.873-3"},
+            ).json()
+            appt_manual = self.client.post(
+                "/api/v1/web/appointments",
+                headers=headers,
+                json={
+                    "pacienteID": pac_manual["id"],
+                    "nombrePaciente": pac_manual["nombre"],
+                    "fecha": "2030-01-10T15:00:00Z",
+                    "duracion": 50,
+                    "modalidad": "Presencial",
+                    "estado": "Realizada",
+                },
+            ).json()
+            r_inv_man = self.client.post(
+                f"/api/v1/web/booking/appointments/{appt_manual['id']}/review-invite",
+                headers=headers,
+            )
+            self.assertEqual(r_inv_man.status_code, 200, r_inv_man.text)
+            man_rtoken = parse_qs(urlparse(r_inv_man.json()["reviewUrl"]).query)["rtoken"][0]
+            r_man_rv = self.client.post(
+                "/api/v1/web/public/booking/dr-andres-vega/reviews",
+                json={"rtoken": man_rtoken, "rating": 4, "comment": "Muy buena sesión", "displayMode": "anonymous"},
+            )
+            self.assertEqual(r_man_rv.status_code, 200, r_man_rv.text)
+            self.assertEqual(r_man_rv.json()["reviewState"]["submittedReview"]["displayName"], "Paciente verificado")
+
+            # Aprobar segunda reseña -> promedio actualizado (4 + 5) / 2 = 4.5
+            man_rv_id = [
+                it["id"]
+                for it in self.client.get("/api/v1/web/booking/reviews", headers=headers).json()["items"]
+                if it["status"] == "pending"
+            ][0]
+            self.client.put(
+                f"/api/v1/web/booking/reviews/{man_rv_id}",
+                headers=headers,
+                json={"status": "approved"},
+            )
+            pub_two = self.client.get("/api/v1/web/public/booking/dr-andres-vega").json()
+            self.assertEqual(pub_two["reviewsSummary"], {"count": 2, "average": 4.5})
+
+            # Ocultar segunda reseña vuelve a dejar 1 reseña pública (5.0)
+            self.client.put(
+                f"/api/v1/web/booking/reviews/{man_rv_id}",
+                headers=headers,
+                json={"status": "rejected"},
+            )
+            pub_after_hide = self.client.get("/api/v1/web/public/booking/dr-andres-vega").json()
+            self.assertEqual(pub_after_hide["reviewsSummary"], {"count": 1, "average": 5.0})
+
+            # Limpiar cuenta borra reseñas e invitaciones sin dejar rastros
+            self.assertEqual(self.client.delete("/api/v1/web/account", headers=headers).status_code, 200)
 
 
 if __name__ == "__main__":

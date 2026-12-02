@@ -16,13 +16,19 @@ from typing import Any, Iterator, Optional
 
 from public_booking import (
     BookingError,
+    REVIEW_DISPLAY_MODES,
+    REVIEW_STATUSES,
     build_default_booking_settings,
     compute_available_slots,
+    extract_public_social_links,
+    format_review_month_year_es,
+    format_reviewer_display_name,
     generate_manage_token,
     hash_manage_token,
     normalize_booking_slug,
     sanitize_booking_settings_payload,
     suggest_booking_slug,
+    validate_review_submission,
     validate_slot_still_available,
 )
 from tenant_store import inicio_dia_chile, mascarar_rut, resolver_database_path
@@ -532,7 +538,12 @@ class WebStore:
                 require_rut INTEGER NOT NULL DEFAULT 1,
                 show_prices INTEGER NOT NULL DEFAULT 1,
                 show_transfer_details INTEGER NOT NULL DEFAULT 0,
+                show_social_links INTEGER NOT NULL DEFAULT 1,
                 notify_email INTEGER NOT NULL DEFAULT 1,
+                reviews_enabled INTEGER NOT NULL DEFAULT 1,
+                reviews_show_public INTEGER NOT NULL DEFAULT 1,
+                reviews_auto_email INTEGER NOT NULL DEFAULT 1,
+                reviews_email_delay_hours INTEGER NOT NULL DEFAULT 2,
                 updated_at DOUBLE PRECISION NOT NULL
             )
             """,
@@ -557,6 +568,8 @@ class WebStore:
                 patient_phone TEXT NOT NULL DEFAULT '',
                 notes TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'confirmed',
+                review_invite_sent_at DOUBLE PRECISION,
+                review_invite_attempts INTEGER NOT NULL DEFAULT 0,
                 created_at DOUBLE PRECISION NOT NULL,
                 updated_at DOUBLE PRECISION NOT NULL
             )
@@ -565,23 +578,66 @@ class WebStore:
             CREATE INDEX IF NOT EXISTS idx_web_public_bookings_user
             ON web_public_bookings (user_id, created_at)
             """,
+            """
+            CREATE TABLE IF NOT EXISTS web_review_invites (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                appointment_id TEXT NOT NULL,
+                booking_id TEXT NOT NULL DEFAULT '',
+                token_hash TEXT NOT NULL UNIQUE,
+                source TEXT NOT NULL DEFAULT 'email_auto',
+                created_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_web_review_invites_user_appt
+            ON web_review_invites (user_id, appointment_id)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_public_reviews (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                appointment_id TEXT NOT NULL,
+                booking_id TEXT NOT NULL DEFAULT '',
+                patient_id TEXT NOT NULL DEFAULT '',
+                patient_name TEXT NOT NULL DEFAULT '',
+                service_name TEXT NOT NULL DEFAULT '',
+                display_name_mode TEXT NOT NULL DEFAULT 'initials',
+                display_name TEXT NOT NULL DEFAULT 'Paciente verificado',
+                rating INTEGER NOT NULL,
+                comment TEXT NOT NULL DEFAULT '',
+                private_feedback TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                reply_text TEXT NOT NULL DEFAULT '',
+                replied_at DOUBLE PRECISION,
+                moderated_at DOUBLE PRECISION,
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL,
+                UNIQUE (user_id, appointment_id)
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_web_public_reviews_user_status
+            ON web_public_reviews (user_id, status, created_at)
+            """,
         ]
         with self._tx() as conn:
             for stmt in statements:
                 self._exec(conn, stmt)
             if self.is_postgres:
-                self._exec(
-                    conn,
+                for pg_alter in (
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS apple_original_tx_id TEXT NOT NULL DEFAULT ''",
-                )
-                self._exec(
-                    conn,
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_documento TEXT NOT NULL DEFAULT 'bhe'",
-                )
-                self._exec(
-                    conn,
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_retencion TEXT NOT NULL DEFAULT ''",
-                )
+                    "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS show_social_links INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS reviews_enabled INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS reviews_show_public INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS reviews_auto_email INTEGER NOT NULL DEFAULT 1",
+                    "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS reviews_email_delay_hours INTEGER NOT NULL DEFAULT 2",
+                    "ALTER TABLE web_public_bookings ADD COLUMN IF NOT EXISTS review_invite_sent_at DOUBLE PRECISION",
+                    "ALTER TABLE web_public_bookings ADD COLUMN IF NOT EXISTS review_invite_attempts INTEGER NOT NULL DEFAULT 0",
+                ):
+                    self._exec(conn, pg_alter)
             else:
                 cols = self._fetchall(conn, "PRAGMA table_info(web_accounts)")
                 col_names = {c.get("name") for c in cols}
@@ -601,10 +657,29 @@ class WebStore:
                         conn,
                         "ALTER TABLE web_payments ADD COLUMN tipo_retencion TEXT NOT NULL DEFAULT ''",
                     )
+                bk_set_cols = {c.get("name") for c in self._fetchall(conn, "PRAGMA table_info(web_booking_settings)")}
+                for col_name, col_ddl in (
+                    ("show_social_links", "INTEGER NOT NULL DEFAULT 1"),
+                    ("reviews_enabled", "INTEGER NOT NULL DEFAULT 1"),
+                    ("reviews_show_public", "INTEGER NOT NULL DEFAULT 1"),
+                    ("reviews_auto_email", "INTEGER NOT NULL DEFAULT 1"),
+                    ("reviews_email_delay_hours", "INTEGER NOT NULL DEFAULT 2"),
+                ):
+                    if col_name not in bk_set_cols:
+                        self._exec(conn, f"ALTER TABLE web_booking_settings ADD COLUMN {col_name} {col_ddl}")
+                bk_cols = {c.get("name") for c in self._fetchall(conn, "PRAGMA table_info(web_public_bookings)")}
+                for col_name, col_ddl in (
+                    ("review_invite_sent_at", "DOUBLE PRECISION"),
+                    ("review_invite_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if col_name not in bk_cols:
+                        self._exec(conn, f"ALTER TABLE web_public_bookings ADD COLUMN {col_name} {col_ddl}")
 
     def reset_for_tests(self) -> None:
         with self._tx() as conn:
             for table in (
+                "web_public_reviews",
+                "web_review_invites",
                 "web_public_bookings",
                 "web_booking_settings",
                 "web_external_calendar_events",
@@ -781,6 +856,8 @@ class WebStore:
             if not row:
                 return False
             for table in (
+                "web_public_reviews",
+                "web_review_invites",
                 "web_public_bookings",
                 "web_booking_settings",
                 "web_external_calendar_events",
@@ -2931,7 +3008,12 @@ class WebStore:
             "requireRut": bool(row.get("require_rut", 1)),
             "showPrices": bool(row.get("show_prices", 1)),
             "showTransferDetails": bool(row.get("show_transfer_details", 0)),
+            "showSocialLinks": bool(row.get("show_social_links", 1)),
             "notifyEmail": bool(row.get("notify_email", 1)),
+            "reviewsEnabled": bool(row.get("reviews_enabled", 1)),
+            "reviewsShowPublic": bool(row.get("reviews_show_public", 1)),
+            "reviewsAutoEmail": bool(row.get("reviews_auto_email", 1)),
+            "reviewsEmailDelayHours": int(row.get("reviews_email_delay_hours") if row.get("reviews_email_delay_hours") is not None else 2),
             "updatedAt": float(row["updated_at"]) if row.get("updated_at") is not None else None,
         }
 
@@ -2986,8 +3068,10 @@ class WebStore:
                     user_id, enabled, slug, headline, bio, timezone, modalities_json,
                     services_json, weekly_schedule_json, buffer_minutes, slot_step_minutes,
                     min_notice_hours, max_advance_days, cancel_notice_hours,
-                    require_rut, show_prices, show_transfer_details, notify_email, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    require_rut, show_prices, show_transfer_details, show_social_links,
+                    notify_email, reviews_enabled, reviews_show_public, reviews_auto_email,
+                    reviews_email_delay_hours, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     enabled = excluded.enabled,
                     slug = excluded.slug,
@@ -3005,7 +3089,12 @@ class WebStore:
                     require_rut = excluded.require_rut,
                     show_prices = excluded.show_prices,
                     show_transfer_details = excluded.show_transfer_details,
+                    show_social_links = excluded.show_social_links,
                     notify_email = excluded.notify_email,
+                    reviews_enabled = excluded.reviews_enabled,
+                    reviews_show_public = excluded.reviews_show_public,
+                    reviews_auto_email = excluded.reviews_auto_email,
+                    reviews_email_delay_hours = excluded.reviews_email_delay_hours,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -3026,7 +3115,12 @@ class WebStore:
                     1 if cleaned["requireRut"] else 0,
                     1 if cleaned["showPrices"] else 0,
                     1 if cleaned["showTransferDetails"] else 0,
+                    1 if cleaned["showSocialLinks"] else 0,
                     1 if cleaned["notifyEmail"] else 0,
+                    1 if cleaned["reviewsEnabled"] else 0,
+                    1 if cleaned["reviewsShowPublic"] else 0,
+                    1 if cleaned["reviewsAutoEmail"] else 0,
+                    int(cleaned["reviewsEmailDelayHours"]),
                     now,
                 ),
             )
@@ -3097,6 +3191,9 @@ class WebStore:
             user_id, settings, profile, account_email = self._resolve_public_slug_tx(conn, slug)
             prof = profile["profesional"]
             has_bank = bool(str(prof.get("nombreBanco") or "").strip() and str(prof.get("numeroCuenta") or "").strip())
+            show_social = bool(settings.get("showSocialLinks", True))
+            social_links = extract_public_social_links(prof) if show_social else []
+            reviews_summary, approved_reviews = self._get_public_reviews_tx(conn, user_id, settings)
             return {
                 "slug": settings["slug"],
                 "timezone": settings["timezone"],
@@ -3109,7 +3206,8 @@ class WebStore:
                     "direccionConsulta": prof.get("direccionConsulta") or "" if "Presencial" in settings["modalities"] else "",
                     "hasOnline": "Online" in settings["modalities"],
                     "hasPresencial": "Presencial" in settings["modalities"],
-                    "instagram": prof.get("instagram") or "",
+                    "instagram": (prof.get("instagram") or "") if show_social else "",
+                    "socialLinks": social_links,
                     "hasTransferDetails": bool(settings["showTransferDetails"] and has_bank),
                 },
                 "modalities": settings["modalities"],
@@ -3120,6 +3218,11 @@ class WebStore:
                 "cancelNoticeHours": settings["cancelNoticeHours"],
                 "requireRut": settings["requireRut"],
                 "showPrices": settings["showPrices"],
+                "showSocialLinks": show_social,
+                "reviewsEnabled": bool(settings.get("reviewsEnabled", True)),
+                "reviewsShowPublic": bool(settings.get("reviewsShowPublic", True)),
+                "reviewsSummary": reviews_summary,
+                "reviews": approved_reviews,
                 "_ownerUserId": user_id,
                 "_accountEmail": account_email,
             }
@@ -3407,6 +3510,7 @@ class WebStore:
         with self._tx() as conn:
             user_id, settings, profile, account_email, booking, appt = self._load_booking_for_manage_tx(conn, slug, raw_token)
             can_modify, reason = self._check_manage_allowed(settings, booking, appt, now)
+            review_state = self._build_review_state_tx(conn, user_id, settings, booking, appt, now)
             return {
                 "ownerUserId": user_id,
                 "accountEmail": account_email,
@@ -3416,6 +3520,7 @@ class WebStore:
                 "appointment": appt,
                 "canModify": can_modify,
                 "modifyDisabledReason": reason,
+                "reviewState": review_state,
             }
 
     def reschedule_public_booking(
@@ -3475,7 +3580,7 @@ class WebStore:
             )
             self._exec(
                 conn,
-                "UPDATE web_public_bookings SET status = 'rescheduled', updated_at = ? WHERE id = ?",
+                "UPDATE web_public_bookings SET status = 'rescheduled', review_invite_sent_at = NULL, review_invite_attempts = 0, updated_at = ? WHERE id = ?",
                 (now, booking["id"]),
             )
             updated_row = self._fetchone(conn, "SELECT * FROM web_public_bookings WHERE id = ?", (booking["id"],))
@@ -3536,3 +3641,635 @@ class WebStore:
                 "booking": self._row_to_public_booking(updated_row),
                 "appointment": updated_appt,
             }
+
+    # --- Evaluaciones / Reseñas Verificadas de Pacientes y Redes Públicas ---
+    def _row_to_review(
+        self,
+        row: dict[str, Any],
+        *,
+        public_view: bool = False,
+        patient_view: bool = False,
+        tz_name: str = "America/Santiago",
+    ) -> dict[str, Any]:
+        if public_view:
+            return {
+                "id": row["id"],
+                "rating": int(row["rating"]),
+                "comment": str(row.get("comment") or ""),
+                "displayName": str(row.get("display_name") or "Paciente verificado"),
+                "displayMode": str(row.get("display_name_mode") or "initials"),
+                "dateLabel": format_review_month_year_es(float(row["created_at"]), tz_name),
+                "replyText": str(row.get("reply_text") or ""),
+                "repliedAt": float(row["replied_at"]) if row.get("replied_at") is not None else None,
+                "createdAt": float(row["created_at"]),
+            }
+        if patient_view:
+            return {
+                "id": row["id"],
+                "rating": int(row["rating"]),
+                "comment": str(row.get("comment") or ""),
+                "privateFeedback": str(row.get("private_feedback") or ""),
+                "displayName": str(row.get("display_name") or "Paciente verificado"),
+                "displayMode": str(row.get("display_name_mode") or "initials"),
+                "status": str(row.get("status") or "pending"),
+                "replyText": str(row.get("reply_text") or ""),
+                "repliedAt": float(row["replied_at"]) if row.get("replied_at") is not None else None,
+                "createdAt": float(row["created_at"]),
+            }
+        return {
+            "id": row["id"],
+            "appointmentId": str(row.get("appointment_id") or ""),
+            "bookingId": str(row.get("booking_id") or ""),
+            "patientId": str(row.get("patient_id") or ""),
+            "patientName": str(row.get("patient_name") or ""),
+            "serviceName": str(row.get("service_name") or ""),
+            "displayName": str(row.get("display_name") or "Paciente verificado"),
+            "displayMode": str(row.get("display_name_mode") or "initials"),
+            "rating": int(row["rating"]),
+            "comment": str(row.get("comment") or ""),
+            "privateFeedback": str(row.get("private_feedback") or ""),
+            "status": str(row.get("status") or "pending"),
+            "replyText": str(row.get("reply_text") or ""),
+            "repliedAt": float(row["replied_at"]) if row.get("replied_at") is not None else None,
+            "moderatedAt": float(row["moderated_at"]) if row.get("moderated_at") is not None else None,
+            "createdAt": float(row["created_at"]),
+            "updatedAt": float(row["updated_at"]),
+        }
+
+    def _compute_review_stats_tx(self, conn: Any, user_id: str) -> dict[str, Any]:
+        rows = self._fetchall(
+            conn,
+            "SELECT rating, status FROM web_public_reviews WHERE user_id = ?",
+            (user_id,),
+        )
+        pending_cnt = 0
+        approved_cnt = 0
+        rejected_cnt = 0
+        approved_sum = 0
+        for r in rows:
+            st = str(r.get("status") or "pending")
+            if st == "approved":
+                approved_cnt += 1
+                approved_sum += int(r.get("rating") or 0)
+            elif st == "rejected":
+                rejected_cnt += 1
+            else:
+                pending_cnt += 1
+        avg_rating = round(approved_sum / approved_cnt, 1) if approved_cnt > 0 else 0.0
+        return {
+            "total": len(rows),
+            "pendingCount": pending_cnt,
+            "approvedCount": approved_cnt,
+            "rejectedCount": rejected_cnt,
+            "averageRating": avg_rating,
+        }
+
+    def _get_public_reviews_tx(
+        self,
+        conn: Any,
+        user_id: str,
+        settings: dict[str, Any],
+        limit: int = 30,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if not (bool(settings.get("reviewsEnabled", True)) and bool(settings.get("reviewsShowPublic", True))):
+            return {"count": 0, "average": 0.0}, []
+        stats = self._compute_review_stats_tx(conn, user_id)
+        clamped = max(1, min(int(limit), 100))
+        tz_name = str(settings.get("timezone") or "America/Santiago")
+        rows = self._fetchall(
+            conn,
+            f"SELECT * FROM web_public_reviews WHERE user_id = ? AND status = 'approved' ORDER BY created_at DESC LIMIT {clamped}",
+            (user_id,),
+        )
+        items = [self._row_to_review(r, public_view=True, tz_name=tz_name) for r in rows]
+        return {"count": stats["approvedCount"], "average": stats["averageRating"]}, items
+
+    def _build_review_state_tx(
+        self,
+        conn: Any,
+        user_id: str,
+        settings: dict[str, Any],
+        booking: Optional[dict[str, Any]],
+        appt: dict[str, Any],
+        now: float,
+    ) -> dict[str, Any]:
+        reviews_enabled = bool(settings.get("reviewsEnabled", True))
+        reviews_public = bool(settings.get("reviewsShowPublic", True))
+        existing = self._fetchone(
+            conn,
+            "SELECT * FROM web_public_reviews WHERE user_id = ? AND appointment_id = ?",
+            (user_id, appt["id"]),
+        )
+        if existing:
+            st = str(existing.get("status") or "pending")
+            msg = (
+                "Tu evaluación ya fue aprobada y publicada en la agenda."
+                if st == "approved"
+                else (
+                    "Tu evaluación fue enviada y queda pendiente de aprobación por el profesional."
+                    if st == "pending"
+                    else "Tu evaluación fue recibida y archivada por el profesional."
+                )
+            )
+            return {
+                "reviewsEnabled": reviews_enabled,
+                "reviewsShowPublic": reviews_public,
+                "canReview": False,
+                "alreadyReviewed": True,
+                "reason": msg,
+                "submittedReview": self._row_to_review(
+                    existing,
+                    patient_view=True,
+                    tz_name=str(settings.get("timezone") or "America/Santiago"),
+                ),
+            }
+
+        if not reviews_enabled:
+            return {
+                "reviewsEnabled": False,
+                "reviewsShowPublic": reviews_public,
+                "canReview": False,
+                "alreadyReviewed": False,
+                "reason": "El profesional no tiene habilitadas las evaluaciones en este momento.",
+                "submittedReview": None,
+            }
+
+        if (booking and booking["status"] == "cancelled") or appt["estado"] == "Cancelada":
+            return {
+                "reviewsEnabled": reviews_enabled,
+                "reviewsShowPublic": reviews_public,
+                "canReview": False,
+                "alreadyReviewed": False,
+                "reason": "No es posible evaluar una cita que fue cancelada.",
+                "submittedReview": None,
+            }
+
+        appt_start = parse_iso_timestamp(appt["fecha"])
+        appt_end = appt_start + max(15, int(appt.get("duracion") or 50)) * 60.0
+        if appt["estado"] == "Realizada" or now >= appt_end:
+            return {
+                "reviewsEnabled": reviews_enabled,
+                "reviewsShowPublic": reviews_public,
+                "canReview": True,
+                "alreadyReviewed": False,
+                "reason": "",
+                "submittedReview": None,
+            }
+
+        return {
+            "reviewsEnabled": reviews_enabled,
+            "reviewsShowPublic": reviews_public,
+            "canReview": False,
+            "alreadyReviewed": False,
+            "reason": "Podrás evaluar tu atención de 1 a 5 estrellas una vez que haya terminado tu sesión.",
+            "submittedReview": None,
+        }
+
+    def list_clinician_reviews(self, user_id: str, limit: int = 100) -> dict[str, Any]:
+        clamped = max(1, min(int(limit), 200))
+        with self._tx() as conn:
+            stats = self._compute_review_stats_tx(conn, user_id)
+            rows = self._fetchall(
+                conn,
+                f"""
+                SELECT * FROM web_public_reviews
+                WHERE user_id = ?
+                ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, created_at DESC
+                LIMIT {clamped}
+                """,
+                (user_id,),
+            )
+            return {
+                "stats": stats,
+                "items": [self._row_to_review(r) for r in rows],
+            }
+
+    def _resolve_review_session_tx(
+        self,
+        conn: Any,
+        slug: str,
+        *,
+        manage_token: Optional[str] = None,
+        review_token: Optional[str] = None,
+    ) -> tuple[str, dict[str, Any], dict[str, Any], str, Optional[dict[str, Any]], dict[str, Any]]:
+        user_id, settings, profile, account_email = self._resolve_public_slug_tx(conn, slug)
+        clean_manage = (manage_token or "").strip()
+        clean_review = (review_token or "").strip()
+
+        booking_row = None
+        appt_id = ""
+        if clean_review:
+            inv_row = self._fetchone(
+                conn,
+                "SELECT * FROM web_review_invites WHERE user_id = ? AND token_hash = ?",
+                (user_id, hash_manage_token(clean_review)),
+            )
+            if not inv_row:
+                raise BookingError(404, "Enlace de evaluación inválido o expirado.")
+            appt_id = str(inv_row["appointment_id"])
+            if str(inv_row.get("booking_id") or "").strip():
+                booking_row = self._fetchone(
+                    conn,
+                    "SELECT * FROM web_public_bookings WHERE user_id = ? AND id = ?",
+                    (user_id, str(inv_row["booking_id"])),
+                )
+        elif clean_manage:
+            booking_row = self._fetchone(
+                conn,
+                "SELECT * FROM web_public_bookings WHERE user_id = ? AND manage_token_hash = ?",
+                (user_id, hash_manage_token(clean_manage)),
+            )
+            if not booking_row:
+                raise BookingError(404, "Enlace de reserva inválido o expirado.")
+            appt_id = str(booking_row["appointment_id"])
+        else:
+            raise BookingError(422, "Falta el token de verificación de la sesión.")
+
+        appt_row = self._fetchone(
+            conn,
+            "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?",
+            (user_id, appt_id),
+        )
+        if not appt_row:
+            raise BookingError(404, "La sesión asociada ya no existe en la agenda.")
+        booking = self._row_to_public_booking(booking_row) if booking_row else None
+        appt = self._row_to_appointment(appt_row)
+        return user_id, settings, profile, account_email, booking, appt
+
+    def get_public_review_context(
+        self,
+        slug: str,
+        *,
+        manage_token: Optional[str] = None,
+        review_token: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            user_id, settings, profile, account_email, booking, appt = self._resolve_review_session_tx(
+                conn,
+                slug,
+                manage_token=manage_token,
+                review_token=review_token,
+            )
+            review_state = self._build_review_state_tx(conn, user_id, settings, booking, appt, now)
+            return {
+                "ownerUserId": user_id,
+                "accountEmail": account_email,
+                "settings": settings,
+                "profile": profile,
+                "booking": booking,
+                "appointment": appt,
+                "reviewState": review_state,
+            }
+
+    def submit_public_review(
+        self,
+        slug: str,
+        *,
+        manage_token: Optional[str] = None,
+        review_token: Optional[str] = None,
+        rating: Any,
+        comment: Any = "",
+        private_feedback: Any = "",
+        display_mode: Any = "initials",
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        cleaned = validate_review_submission(
+            rating=rating,
+            comment=comment,
+            private_feedback=private_feedback,
+            display_mode=display_mode,
+        )
+        with self._tx() as conn:
+            user_id, settings, profile, account_email, booking, appt = self._resolve_review_session_tx(
+                conn,
+                slug,
+                manage_token=manage_token,
+                review_token=review_token,
+            )
+            self._lock_user_for_booking_tx(conn, user_id)
+            review_state = self._build_review_state_tx(conn, user_id, settings, booking, appt, now)
+            if not review_state["reviewsEnabled"]:
+                raise BookingError(403, review_state["reason"])
+            if review_state["alreadyReviewed"]:
+                raise BookingError(409, review_state["reason"])
+            if not review_state["canReview"]:
+                raise BookingError(409, review_state["reason"])
+
+            patient_name = (
+                str(booking.get("patientName") or "").strip()
+                if booking
+                else str(appt.get("nombrePaciente") or "").strip()
+            ) or "Paciente"
+            service_name = (
+                str(booking.get("serviceName") or "").strip()
+                if booking
+                else "Sesión Clínica"
+            )
+            display_name = format_reviewer_display_name(patient_name, cleaned["displayMode"])
+            rid = str(uuid.uuid4()).upper()
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_public_reviews (
+                    id, user_id, appointment_id, booking_id, patient_id, patient_name,
+                    service_name, display_name_mode, display_name, rating, comment,
+                    private_feedback, status, reply_text, replied_at, moderated_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', NULL, NULL, ?, ?)
+                """,
+                (
+                    rid,
+                    user_id,
+                    appt["id"],
+                    str(booking["id"]) if booking else "",
+                    str(appt.get("pacienteID") or ""),
+                    patient_name,
+                    service_name,
+                    cleaned["displayMode"],
+                    display_name,
+                    cleaned["rating"],
+                    cleaned["comment"],
+                    cleaned["privateFeedback"],
+                    now,
+                    now,
+                ),
+            )
+            saved_row = self._fetchone(conn, "SELECT * FROM web_public_reviews WHERE id = ?", (rid,))
+            assert saved_row is not None
+            updated_state = self._build_review_state_tx(conn, user_id, settings, booking, appt, now)
+            return {
+                "ownerUserId": user_id,
+                "accountEmail": account_email,
+                "settings": settings,
+                "profile": profile,
+                "appointment": appt,
+                "review": self._row_to_review(saved_row),
+                "reviewState": updated_state,
+            }
+
+    def moderate_public_review(
+        self,
+        user_id: str,
+        review_id: str,
+        *,
+        status: Optional[str] = None,
+        reply_text: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            row = self._fetchone(
+                conn,
+                "SELECT * FROM web_public_reviews WHERE user_id = ? AND id = ?",
+                (user_id, review_id),
+            )
+            if not row:
+                raise BookingError(404, "Evaluación no encontrada.")
+
+            next_status = str(row.get("status") or "pending")
+            moderated_at = row.get("moderated_at")
+            if status is not None:
+                clean_st = str(status).strip().lower()
+                if clean_st not in REVIEW_STATUSES:
+                    raise BookingError(422, "Estado de moderación inválido.")
+                next_status = clean_st
+                moderated_at = now
+
+            next_reply = str(row.get("reply_text") or "")
+            replied_at = row.get("replied_at")
+            if reply_text is not None:
+                clean_reply = str(reply_text).replace("\x00", "").strip()[:1000]
+                if clean_reply != next_reply:
+                    next_reply = clean_reply
+                    replied_at = now if clean_reply else None
+
+            self._exec(
+                conn,
+                """
+                UPDATE web_public_reviews
+                SET status = ?, reply_text = ?, replied_at = ?, moderated_at = ?, updated_at = ?
+                WHERE user_id = ? AND id = ?
+                """,
+                (next_status, next_reply, replied_at, moderated_at, now, user_id, review_id),
+            )
+            updated = self._fetchone(
+                conn,
+                "SELECT * FROM web_public_reviews WHERE user_id = ? AND id = ?",
+                (user_id, review_id),
+            )
+            assert updated is not None
+            return {
+                "review": self._row_to_review(updated),
+                "stats": self._compute_review_stats_tx(conn, user_id),
+            }
+
+    def delete_public_review(self, user_id: str, review_id: str) -> dict[str, Any]:
+        with self._tx() as conn:
+            cur = self._exec(
+                conn,
+                "DELETE FROM web_public_reviews WHERE user_id = ? AND id = ?",
+                (user_id, review_id),
+            )
+            if cur.rowcount == 0:
+                raise BookingError(404, "Evaluación no encontrada.")
+            return {
+                "deleted": True,
+                "stats": self._compute_review_stats_tx(conn, user_id),
+            }
+
+    def create_appointment_review_invite(
+        self,
+        user_id: str,
+        appointment_id: str,
+        *,
+        source: str = "clinician_whatsapp",
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            acc = self._fetchone(conn, "SELECT email, full_name FROM web_accounts WHERE user_id = ?", (user_id,))
+            email = str((acc or {}).get("email") or "")
+            profile = self._get_profile_bundle_tx(conn, user_id)
+            set_row = self._fetchone(conn, "SELECT * FROM web_booking_settings WHERE user_id = ?", (user_id,))
+            settings = self._serialize_booking_settings_row(set_row, user_id, profile, email)
+            if not settings.get("enabled") or not settings.get("slug"):
+                raise BookingError(
+                    422,
+                    "Activa primero tu Agenda Pública y define tu enlace en Mi Consulta para generar links de evaluación.",
+                )
+            if not settings.get("reviewsEnabled", True):
+                raise BookingError(403, "Activa las evaluaciones de pacientes en Agenda Pública para usar esta opción.")
+
+            appt_row = self._fetchone(
+                conn,
+                "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?",
+                (user_id, appointment_id),
+            )
+            if not appt_row:
+                raise BookingError(404, "Cita no encontrada.")
+            appt = self._row_to_appointment(appt_row)
+            if appt["estado"] == "Cancelada":
+                raise BookingError(409, "No se puede solicitar evaluación para una cita cancelada.")
+
+            existing_review = self._fetchone(
+                conn,
+                "SELECT * FROM web_public_reviews WHERE user_id = ? AND appointment_id = ?",
+                (user_id, appt["id"]),
+            )
+            booking_row = self._fetchone(
+                conn,
+                "SELECT * FROM web_public_bookings WHERE user_id = ? AND appointment_id = ? ORDER BY created_at DESC LIMIT 1",
+                (user_id, appt["id"]),
+            )
+            raw_token = generate_manage_token()
+            inv_id = str(uuid.uuid4()).upper()
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_review_invites (id, user_id, appointment_id, booking_id, token_hash, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    inv_id,
+                    user_id,
+                    appt["id"],
+                    str(booking_row["id"]) if booking_row else "",
+                    hash_manage_token(raw_token),
+                    (source or "clinician_whatsapp")[:40],
+                    now,
+                ),
+            )
+            return {
+                "slug": settings["slug"],
+                "rawToken": raw_token,
+                "appointment": appt,
+                "profile": profile,
+                "alreadyReviewed": existing_review is not None,
+            }
+
+    def claim_due_review_invites(self, now_ts: Optional[float] = None, limit: int = 25) -> list[dict[str, Any]]:
+        now = now_ts if now_ts is not None else time.time()
+        clamped = max(1, min(int(limit), 100))
+        claimed: list[dict[str, Any]] = []
+        with self._tx() as conn:
+            rows = self._fetchall(
+                conn,
+                """
+                SELECT
+                    b.id AS b_id,
+                    b.user_id AS b_user_id,
+                    b.appointment_id AS b_appointment_id,
+                    b.service_name AS b_service_name,
+                    b.patient_name AS b_patient_name,
+                    b.patient_email AS b_patient_email,
+                    b.review_invite_attempts AS b_attempts,
+                    a.fecha AS a_fecha,
+                    a.duracion AS a_duracion,
+                    a.modalidad AS a_modalidad,
+                    a.estado AS a_estado,
+                    s.slug AS s_slug,
+                    s.timezone AS s_timezone,
+                    s.headline AS s_headline,
+                    s.reviews_email_delay_hours AS s_delay_hours
+                FROM web_public_bookings b
+                JOIN web_appointments a ON a.user_id = b.user_id AND a.id = b.appointment_id
+                JOIN web_booking_settings s ON s.user_id = b.user_id
+                WHERE s.enabled = 1
+                  AND s.reviews_enabled = 1
+                  AND s.reviews_auto_email = 1
+                  AND s.slug <> ''
+                  AND b.status <> 'cancelled'
+                  AND a.estado <> 'Cancelada'
+                  AND b.patient_email <> ''
+                  AND b.review_invite_sent_at IS NULL
+                  AND b.review_invite_attempts < 3
+                ORDER BY a.fecha ASC
+                LIMIT 250
+                """,
+            )
+            for row in rows:
+                if len(claimed) >= clamped:
+                    break
+                user_id = str(row["b_user_id"])
+                appt_id = str(row["b_appointment_id"])
+                already = self._fetchone(
+                    conn,
+                    "SELECT id FROM web_public_reviews WHERE user_id = ? AND appointment_id = ?",
+                    (user_id, appt_id),
+                )
+                if already:
+                    self._exec(
+                        conn,
+                        "UPDATE web_public_bookings SET review_invite_sent_at = ?, updated_at = ? WHERE id = ? AND review_invite_sent_at IS NULL",
+                        (now, now, row["b_id"]),
+                    )
+                    continue
+
+                appt_start = parse_iso_timestamp(row["a_fecha"])
+                dur_min = max(15, int(row.get("a_duracion") or 50))
+                appt_end = appt_start + dur_min * 60.0
+                delay_h = max(1, min(72, int(row.get("s_delay_hours") if row.get("s_delay_hours") is not None else 2)))
+                if (appt_end + delay_h * 3600.0) > now:
+                    continue
+                if (now - appt_end) > 14 * 86400.0:
+                    continue
+
+                upd = self._exec(
+                    conn,
+                    """
+                    UPDATE web_public_bookings
+                    SET review_invite_sent_at = ?,
+                        review_invite_attempts = review_invite_attempts + 1,
+                        updated_at = ?
+                    WHERE id = ? AND review_invite_sent_at IS NULL
+                    """,
+                    (now, now, row["b_id"]),
+                )
+                if upd.rowcount != 1:
+                    continue
+
+                raw_token = generate_manage_token()
+                inv_id = str(uuid.uuid4()).upper()
+                self._exec(
+                    conn,
+                    """
+                    INSERT INTO web_review_invites (id, user_id, appointment_id, booking_id, token_hash, source, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'email_auto', ?)
+                    """,
+                    (inv_id, user_id, appt_id, str(row["b_id"]), hash_manage_token(raw_token), now),
+                )
+                acc = self._fetchone(conn, "SELECT email, full_name FROM web_accounts WHERE user_id = ?", (user_id,))
+                profile = self._get_profile_bundle_tx(conn, user_id)
+                prof = profile["profesional"]
+                if not str(prof.get("nombre") or "").strip():
+                    prof["nombre"] = str((acc or {}).get("full_name") or "").strip() or "Profesional Sincronía"
+                claimed.append(
+                    {
+                        "bookingId": str(row["b_id"]),
+                        "ownerUserId": user_id,
+                        "accountEmail": str((acc or {}).get("email") or ""),
+                        "slug": str(row["s_slug"]),
+                        "timezone": str(row.get("s_timezone") or "America/Santiago"),
+                        "headline": str(row.get("s_headline") or ""),
+                        "serviceName": str(row.get("b_service_name") or "Sesión Profesional"),
+                        "patientName": str(row.get("b_patient_name") or "Paciente"),
+                        "patientEmail": str(row.get("b_patient_email") or ""),
+                        "appointmentFecha": str(row["a_fecha"]),
+                        "appointmentModalidad": str(row.get("a_modalidad") or "Online"),
+                        "profile": profile,
+                        "rawToken": raw_token,
+                        "attempts": int(row.get("b_attempts") or 0) + 1,
+                    }
+                )
+        return claimed
+
+    def release_review_invite_claim(self, booking_id: str) -> None:
+        with self._tx() as conn:
+            self._exec(
+                conn,
+                "UPDATE web_public_bookings SET review_invite_sent_at = NULL WHERE id = ?",
+                (booking_id,),
+            )

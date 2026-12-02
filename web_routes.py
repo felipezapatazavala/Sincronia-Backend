@@ -34,8 +34,10 @@ from calendar_sync import (
 )
 
 from email_service import (
+    enviar_aviso_nueva_evaluacion_profesional,
     enviar_boleta_por_correo,
     enviar_codigo_acceso_email,
+    enviar_invitacion_evaluacion_post_cita,
     enviar_mensaje_paciente_email,
     enviar_notificacion_reserva_publica,
 )
@@ -44,6 +46,7 @@ from public_booking import (
     BookingError,
     build_google_calendar_patient_url,
     build_patient_booking_ics,
+    extract_public_social_links,
     format_local_datetime_es,
 )
 from rate_limiter import SlidingWindowRateLimiter, exigir_rate_limit, extraer_ip_cliente, headers_rate_limit
@@ -336,7 +339,12 @@ class BookingSettingsUpdateRequest(BaseModel):
     requireRut: Optional[bool] = None
     showPrices: Optional[bool] = None
     showTransferDetails: Optional[bool] = None
+    showSocialLinks: Optional[bool] = None
     notifyEmail: Optional[bool] = None
+    reviewsEnabled: Optional[bool] = None
+    reviewsShowPublic: Optional[bool] = None
+    reviewsAutoEmail: Optional[bool] = None
+    reviewsEmailDelayHours: Optional[int] = Field(default=None, ge=1, le=72)
 
 
 class PublicBookAppointmentRequest(BaseModel):
@@ -362,6 +370,65 @@ class PublicRescheduleRequest(BaseModel):
 
 class PublicCancelRequest(BaseModel):
     token: str = Field(min_length=12, max_length=128)
+
+
+class PublicReviewSubmitRequest(BaseModel):
+    token: str = Field(default="", max_length=128)
+    rtoken: str = Field(default="", max_length=128)
+    rating: int = Field(ge=1, le=5)
+    comment: str = Field(default="", max_length=1000)
+    privateFeedback: str = Field(default="", max_length=1000)
+    displayMode: Literal["initials", "first_name", "anonymous"] = "initials"
+    website: str = Field(default="", max_length=200)
+
+
+class BookingReviewModerateRequest(BaseModel):
+    status: Optional[Literal["pending", "approved", "rejected"]] = None
+    replyText: Optional[str] = Field(default=None, max_length=1000)
+
+
+async def process_due_review_invites(
+    web_store: WebStore,
+    *,
+    base_url: Optional[str] = None,
+    now_ts: Optional[float] = None,
+    limit: int = 25,
+) -> int:
+    """Despacha correos automáticos post-sesión invitando a pacientes a evaluar su atención."""
+    claimed = web_store.claim_due_review_invites(now_ts=now_ts, limit=limit)
+    if not claimed:
+        return 0
+    pub_base = (base_url or os.getenv("APP_PUBLIC_URL", "https://appsincronia.cl")).strip().rstrip("/")
+    sent_count = 0
+    for item in claimed:
+        prof = item["profile"]["profesional"]
+        tz_name = str(item.get("timezone") or "America/Santiago")
+        fecha_txt, hora_txt = format_local_datetime_es(item["appointmentFecha"], tz_name)
+        slug_q = quote(item["slug"], safe="")
+        token_q = quote(item["rawToken"], safe="")
+        review_url = f"{pub_base}/agendar/{slug_q}?rtoken={token_q}"
+        prof_email = str(prof.get("correo") or item.get("accountEmail") or "").strip()
+        ok = False
+        try:
+            ok, _ = await enviar_invitacion_evaluacion_post_cita(
+                destinatario_paciente=item["patientEmail"],
+                correo_profesional=prof_email,
+                nombre_profesional=str(prof.get("nombre") or "Profesional Sincronía"),
+                especialidad=str(item.get("headline") or prof.get("profesion") or ""),
+                nombre_paciente=item["patientName"],
+                servicio=item["serviceName"],
+                fecha_texto=fecha_txt,
+                hora_texto=hora_txt,
+                review_url=review_url,
+            )
+        except Exception as exc:
+            print(f"Fallo enviando invitación post-sesión ({item['bookingId']}): {exc}", flush=True)
+            ok = False
+        if ok:
+            sent_count += 1
+        elif int(item.get("attempts") or 0) < 3:
+            web_store.release_review_invite_claim(item["bookingId"])
+    return sent_count
 
 
 class AnnulWebBHERequest(BaseModel):
@@ -2790,9 +2857,13 @@ def build_web_router(
                 "nombre": str(prof.get("nombre") or "Profesional Sincronía"),
                 "profesion": str(prof.get("profesion") or ""),
                 "headline": str(settings.get("headline") or prof.get("profesion") or ""),
+                "fotoDataBase64": str(prof.get("fotoDataBase64") or ""),
                 "direccionConsulta": str(prof.get("direccionConsulta") or "") if mod == "Presencial" else "",
                 "telefono": str(prof.get("telefono") or ""),
+                "socialLinks": extract_public_social_links(prof) if bool(settings.get("showSocialLinks", True)) else [],
             },
+            "showSocialLinks": bool(settings.get("showSocialLinks", True)),
+            "reviewState": result.get("reviewState"),
             "cancelNoticeHours": int(settings.get("cancelNoticeHours") if settings.get("cancelNoticeHours") is not None else 24),
             "canModify": can_modify if can_modify is not None else (booking["status"] != "cancelled"),
             "modifyDisabledReason": modify_disabled_reason,
@@ -2854,9 +2925,12 @@ def build_web_router(
         web_store = get_web_store()
         settings = web_store.get_booking_settings(account.user_id)
         bookings = web_store.list_public_bookings(account.user_id, limit=30)
+        reviews_data = web_store.list_clinician_reviews(account.user_id, limit=100)
         return {
             **_serialize_clinician_booking_settings(settings, request=request),
             "bookings": bookings,
+            "reviews": reviews_data["items"],
+            "reviewsStats": reviews_data["stats"],
         }
 
     @router.get("/booking/slug-check")
@@ -2891,9 +2965,84 @@ def build_web_router(
         except BookingError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         bookings = web_store.list_public_bookings(account.user_id, limit=30)
+        reviews_data = web_store.list_clinician_reviews(account.user_id, limit=100)
         return {
             **_serialize_clinician_booking_settings(updated, request=request),
             "bookings": bookings,
+            "reviews": reviews_data["items"],
+            "reviewsStats": reviews_data["stats"],
+        }
+
+    @router.get("/booking/reviews")
+    async def list_web_booking_reviews(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        return get_web_store().list_clinician_reviews(account.user_id, limit=150)
+
+    @router.put("/booking/reviews/{review_id}")
+    async def moderate_web_booking_review(
+        review_id: str,
+        req: BookingReviewModerateRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        try:
+            return get_web_store().moderate_public_review(
+                account.user_id,
+                review_id,
+                status=req.status,
+                reply_text=req.replyText,
+            )
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @router.delete("/booking/reviews/{review_id}")
+    async def delete_web_booking_review(
+        review_id: str,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        try:
+            return get_web_store().delete_public_review(account.user_id, review_id)
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @router.post("/booking/appointments/{appointment_id}/review-invite")
+    async def create_web_appointment_review_invite(
+        appointment_id: str,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        try:
+            inv = get_web_store().create_appointment_review_invite(
+                account.user_id,
+                appointment_id,
+                source="clinician_whatsapp",
+            )
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        base_url = _calendar_public_base_url(request)
+        slug_q = quote(inv["slug"], safe="")
+        token_q = quote(inv["rawToken"], safe="")
+        review_url = f"{base_url}/agendar/{slug_q}?rtoken={token_q}"
+        appt = inv["appointment"]
+        return {
+            "ok": True,
+            "slug": inv["slug"],
+            "appointmentId": appt["id"],
+            "patientName": appt["nombrePaciente"],
+            "alreadyReviewed": inv["alreadyReviewed"],
+            "reviewUrl": review_url,
         }
 
     @router.get("/booking/bookings")
@@ -3193,5 +3342,118 @@ def build_web_router(
                 "Cache-Control": "no-store",
             },
         )
+
+    @router.get("/public/booking/{slug}/review-context")
+    async def get_public_review_context_route(
+        slug: str,
+        request: Request,
+        response: Response,
+        token: Optional[str] = None,
+        rtoken: Optional[str] = None,
+    ):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"public_booking_read:{client_ip}",
+            limit=_env_int("RATE_LIMIT_PUBLIC_READ_PER_MIN", 90),
+            window_seconds=60,
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        try:
+            ctx = get_web_store().get_public_review_context(slug, manage_token=token, review_token=rtoken)
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        settings = ctx["settings"]
+        prof = ctx["profile"]["profesional"]
+        appt = ctx["appointment"]
+        tz_name = str(settings.get("timezone") or "America/Santiago")
+        fecha_txt, hora_txt = format_local_datetime_es(appt["fecha"], tz_name)
+        mod = appt["modalidad"]
+        return {
+            "ok": True,
+            "slug": settings["slug"],
+            "timezone": tz_name,
+            "appointment": {
+                "id": appt["id"],
+                "fecha": appt["fecha"],
+                "fechaTexto": fecha_txt,
+                "horaTexto": hora_txt,
+                "duracion": appt["duracion"],
+                "modalidad": mod,
+                "estado": appt["estado"],
+                "serviceName": (ctx["booking"] or {}).get("serviceName") or "Sesión Clínica",
+            },
+            "professional": {
+                "nombre": str(prof.get("nombre") or "Profesional Sincronía"),
+                "profesion": str(prof.get("profesion") or ""),
+                "headline": str(settings.get("headline") or prof.get("profesion") or ""),
+                "fotoDataBase64": str(prof.get("fotoDataBase64") or ""),
+                "direccionConsulta": str(prof.get("direccionConsulta") or "") if mod == "Presencial" else "",
+                "socialLinks": extract_public_social_links(prof) if bool(settings.get("showSocialLinks", True)) else [],
+            },
+            "showSocialLinks": bool(settings.get("showSocialLinks", True)),
+            "reviewState": ctx["reviewState"],
+        }
+
+    @router.post("/public/booking/{slug}/reviews")
+    async def submit_public_review_route(
+        slug: str,
+        req: PublicReviewSubmitRequest,
+        background_tasks: BackgroundTasks,
+        request: Request,
+        response: Response,
+    ):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"public_booking_write:{client_ip}",
+            limit=_env_int("RATE_LIMIT_PUBLIC_BOOK_PER_10MIN", 12),
+            window_seconds=600,
+            mensaje="Demasiadas solicitudes seguidas desde esta red. Intenta nuevamente en unos minutos.",
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        if (req.website or "").strip():
+            raise HTTPException(status_code=422, detail="Solicitud rechazada.")
+
+        try:
+            res = get_web_store().submit_public_review(
+                slug,
+                manage_token=req.token,
+                review_token=req.rtoken,
+                rating=req.rating,
+                comment=req.comment,
+                private_feedback=req.privateFeedback,
+                display_mode=req.displayMode,
+            )
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        settings = res["settings"]
+        prof = res["profile"]["profesional"]
+        review = res["review"]
+        prof_email = str(prof.get("correo") or res.get("accountEmail") or "").strip()
+        if bool(settings.get("notifyEmail", True)) and prof_email:
+            background_tasks.add_task(
+                enviar_aviso_nueva_evaluacion_profesional,
+                correo_profesional=prof_email,
+                nombre_profesional=str(prof.get("nombre") or "Profesional Sincronía"),
+                nombre_paciente=review["patientName"],
+                display_name=review["displayName"],
+                rating=review["rating"],
+                comment=review["comment"],
+                private_feedback=review["privateFeedback"],
+                servicio=review["serviceName"],
+                app_url=_web_app_base_url(),
+            )
+
+        return {
+            "ok": True,
+            "reviewState": res["reviewState"],
+        }
 
     return router

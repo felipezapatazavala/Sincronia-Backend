@@ -795,3 +795,131 @@ async def enviar_notificacion_reserva_publica(
             print(f"Fallo no bloqueante enviando aviso de reserva pública al profesional: {exc}", flush=True)
 
     return ok_pac, detalle_pac
+
+
+async def enviar_invitacion_evaluacion_post_cita(
+    *,
+    destinatario_paciente: str,
+    correo_profesional: str,
+    nombre_profesional: str,
+    especialidad: str,
+    nombre_paciente: str,
+    servicio: str,
+    fecha_texto: str,
+    hora_texto: str,
+    review_url: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Envía invitación automática al paciente después de finalizada su sesión para evaluar al profesional."""
+    esc = html.escape
+    dest_pac = _sanitizar_linea(destinatario_paciente)
+    if not dest_pac or not review_url:
+        return False, "Falta correo del paciente o URL de evaluación."
+
+    prof_mostrar = _sanitizar_linea(nombre_profesional) or "Profesional Sincronía"
+    pac_mostrar = _sanitizar_linea(nombre_paciente) or "Paciente"
+    srv_mostrar = _sanitizar_linea(servicio) or "Sesión Profesional"
+    reply_prof = _sanitizar_linea(correo_profesional)
+    esp_txt = f" · {esc(especialidad)}" if especialidad else ""
+
+    asunto = _sanitizar_linea(f"¿Cómo fue tu sesión con {prof_mostrar}?")
+    cuerpo_html = (
+        "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8FAFC;padding:24px;'>"
+        "<div style='max-width:580px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;overflow:hidden;'>"
+        "<div style='background:linear-gradient(135deg,#8525DE,#D94690);padding:20px 24px;color:#FFFFFF;'>"
+        f"<div style='font-size:12px;text-transform:uppercase;letter-spacing:0.8px;opacity:0.9;'>{esc(prof_mostrar)}{esp_txt}</div>"
+        "<div style='font-size:20px;font-weight:800;margin-top:4px;'>¿Cómo fue tu atención?</div>"
+        "<div style='font-size:13px;opacity:0.92;margin-top:2px;'>Tu opinión nos ayuda a seguir mejorando</div>"
+        "</div>"
+        "<div style='padding:22px 24px;font-size:14px;line-height:1.6;color:#1E293B;'>"
+        f"<p style='margin-top:0;'>Hola <strong>{esc(pac_mostrar)}</strong>,</p>"
+        f"<p>Esperamos que tu sesión de <strong>{esc(srv_mostrar)}</strong> ({esc(fecha_texto)} a las {esc(hora_texto)} hrs) haya sido una buena experiencia.</p>"
+        "<p>Si tienes 30 segundos, puedes calificar tu atención de 1 a 5 estrellas y dejar un comentario (puedes elegir mostrarte de forma anónima o con iniciales; el profesional aprobará la publicación).</p>"
+        f"<div style='margin:20px 0;'><a href='{esc(review_url)}' style='display:inline-block;background:linear-gradient(135deg,#8525DE,#D94690);color:#FFFFFF;text-decoration:none;font-weight:800;padding:12px 20px;border-radius:12px;font-size:14px;'>★ Evaluar mi sesión (1 a 5 estrellas)</a></div>"
+        "<p style='font-size:12px;color:#64748B;margin-bottom:0;'>Enlace directo y privado asociado únicamente a tu sesión.</p>"
+        "</div>"
+        "<div style='padding:12px 24px;background:#F8FAFC;border-top:1px solid #E2E8F0;font-size:12px;color:#64748B;'>"
+        "Agenda gestionada con <strong>Sincronía Salud</strong>"
+        "</div></div></body></html>"
+    )
+    cuerpo_txt = (
+        f"Hola {pac_mostrar},\n\n"
+        f"Esperamos que tu sesión de {srv_mostrar} con {prof_mostrar} ({fecha_texto} {hora_texto} hrs) haya sido una buena experiencia.\n\n"
+        f"Puedes calificar tu atención de 1 a 5 estrellas y dejar un comentario aquí:\n{review_url}\n\n"
+        "Tu privacidad está protegida: puedes elegir aparecer con iniciales o como Paciente verificado.\n"
+    )
+    return await _despachar_correo_simple(
+        destinatario=dest_pac,
+        asunto=asunto,
+        cuerpo_texto=cuerpo_txt,
+        cuerpo_html=cuerpo_html,
+        sender_name=prof_mostrar,
+        reply_to=reply_prof,
+        client=client,
+    )
+
+
+async def enviar_aviso_nueva_evaluacion_profesional(
+    *,
+    correo_profesional: str,
+    nombre_profesional: str,
+    nombre_paciente: str,
+    display_name: str,
+    rating: int,
+    comment: str,
+    private_feedback: str,
+    servicio: str,
+    app_url: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Avisa al profesional que recibió una evaluación nueva pendiente de aprobación."""
+    dest_prof = _sanitizar_linea(correo_profesional)
+    if not dest_prof:
+        return False, "Profesional sin correo."
+    esc = html.escape
+    stars_txt = "★" * max(1, min(5, int(rating))) + "☆" * max(0, 5 - max(1, min(5, int(rating))))
+    pac_mostrar = _sanitizar_linea(nombre_paciente) or "Paciente"
+    alias_mostrar = _sanitizar_linea(display_name) or "Paciente verificado"
+    srv_mostrar = _sanitizar_linea(servicio) or "Sesión Profesional"
+
+    asunto = _sanitizar_linea(f"Nueva evaluación pendiente de aprobación ({rating}★) - {pac_mostrar}")
+    comment_block = (
+        f"<p><strong>Comentario para publicar:</strong><br>«{esc(comment)}»</p>"
+        if comment
+        else "<p style='color:#64748B;'><em>El paciente no escribió comentario público.</em></p>"
+    )
+    priv_block = (
+        f"<div style='margin:12px 0;padding:12px 14px;background:#FAF5FF;border:1px solid #E9D5FF;border-radius:10px;'>"
+        f"<strong>Sugerencia privada solo para ti:</strong><br>{esc(private_feedback)}</div>"
+        if private_feedback
+        else ""
+    )
+    cuerpo_html = (
+        "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8FAFC;padding:24px;'>"
+        "<div style='max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;padding:22px 24px;font-size:14px;line-height:1.6;'>"
+        f"<h2 style='margin-top:0;color:#6B21A8;'>Nueva evaluación recibida · {stars_txt} ({rating}/5)</h2>"
+        f"<p><strong>Paciente:</strong> {esc(pac_mostrar)} (se mostraría como <strong>{esc(alias_mostrar)}</strong>)<br>"
+        f"<strong>Prestación:</strong> {esc(srv_mostrar)}<br>"
+        f"<strong>Estado actual:</strong> Pendiente de tu aprobación</p>"
+        f"{comment_block}{priv_block}"
+        f"<p><a href='{esc(app_url)}' style='display:inline-block;background:#8525DE;color:#FFFFFF;text-decoration:none;font-weight:700;padding:10px 16px;border-radius:10px;'>Revisar y aprobar en Mi Consulta</a></p>"
+        "<p style='color:#64748B;font-size:12px;margin-bottom:0;'>Esta evaluación no aparecerá en tu página pública hasta que la apruebes en Sincronía.</p>"
+        "</div></body></html>"
+    )
+    cuerpo_txt = (
+        f"Nueva evaluación pendiente de aprobación ({rating}/5)\n"
+        f"Paciente: {pac_mostrar} (alias público: {alias_mostrar})\n"
+        f"Servicio: {srv_mostrar}\n"
+        f"Comentario público: {comment or '(sin comentario)'}\n"
+        f"{f'Feedback privado: {private_feedback}' if private_feedback else ''}\n\n"
+        f"Revísala y apruébala aquí: {app_url}\n"
+    )
+    return await _despachar_correo_simple(
+        destinatario=dest_prof,
+        asunto=asunto,
+        cuerpo_texto=cuerpo_txt,
+        cuerpo_html=cuerpo_html,
+        sender_name="Sincronía Agenda Pública",
+        reply_to="",
+        client=client,
+    )
