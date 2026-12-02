@@ -555,21 +555,21 @@ def _resolver_correos(req: BHEEmitirRequest) -> tuple[str, str]:
 
 def _validar_ruts_request(req: BHEEmitirRequest) -> tuple[str, str, str]:
     if not es_rut_valido(req.rut_emisor):
-        raise HTTPException(status_code=422, detail="El RUT del contribuyente emisor no es válido (Módulo 11).")
+        raise HTTPException(status_code=422, detail="El RUT del contribuyente emisor no es válido.")
     rut_login_fmt = ""
     if req.rut_login.strip():
         if not es_rut_valido(req.rut_login):
-            raise HTTPException(status_code=422, detail="El RUT del representante legal SII no es válido (Módulo 11).")
+            raise HTTPException(status_code=422, detail="El RUT del representante legal SII no es válido.")
         rut_login_fmt = formatear_rut_api(req.rut_login)
 
     if req.tipo_documento == "bhe":
         if not es_rut_valido(req.rut_receptor):
-            raise HTTPException(status_code=422, detail="El RUT del receptor no es válido (Módulo 11).")
+            raise HTTPException(status_code=422, detail="El RUT del receptor no es válido.")
         rut_receptor_fmt = formatear_rut_api(req.rut_receptor)
     else:
         if req.rut_receptor.strip():
             if not es_rut_valido(req.rut_receptor):
-                raise HTTPException(status_code=422, detail="El RUT del receptor no es válido (Módulo 11).")
+                raise HTTPException(status_code=422, detail="El RUT del receptor no es válido.")
             rut_receptor_fmt = formatear_rut_api(req.rut_receptor)
         else:
             rut_receptor_fmt = ""
@@ -579,7 +579,7 @@ def _validar_ruts_request(req: BHEEmitirRequest) -> tuple[str, str, str]:
 
 def _validar_rut_emisor_str(rut_raw: str) -> str:
     if not es_rut_valido(rut_raw):
-        raise HTTPException(status_code=422, detail="El RUT del profesional emisor no es válido (Módulo 11).")
+        raise HTTPException(status_code=422, detail="El RUT del profesional emisor no es válido.")
     return formatear_rut_api(rut_raw)
 
 
@@ -1644,7 +1644,7 @@ async def anular_bhe(
     rut_login_fmt = ""
     if req.rut_login.strip():
         if not es_rut_valido(req.rut_login):
-            raise HTTPException(status_code=422, detail="El RUT del representante legal SII no es válido (Módulo 11).")
+            raise HTTPException(status_code=422, detail="El RUT del representante legal SII no es válido.")
         rut_login_fmt = formatear_rut_api(req.rut_login)
     rut_auth_lock = rut_login_fmt or rut_emisor_fmt
 

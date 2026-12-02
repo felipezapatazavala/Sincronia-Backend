@@ -466,7 +466,7 @@
         }
 
         async function apiJson(url, opts) {
-            const res = await fetch(url, opts);
+            const res = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}));
             let payload = null;
             try { payload = await res.json(); } catch (_) {}
             if (!res.ok) {
@@ -900,11 +900,11 @@
                 const inName = el('input', { className: 'input', required: true, placeholder: 'Ej: Camila Rojas Díaz', id: 'bk-name', value: draft.name });
                 inName.addEventListener('input', () => { draft.name = inName.value; });
                 const inRut = el('input', { className: 'input', required: !!data.requireRut, placeholder: 'Ej: 17.666.873-3', id: 'bk-rut', value: draft.rut });
-                const rutHint = el('span', { className: 'muted', style: 'font-size:0.78rem;', textContent: data.requireRut ? 'Obligatorio (Módulo 11)' : 'Opcional (Módulo 11)' });
+                const rutHint = el('span', { className: 'muted', style: 'font-size:0.78rem;', textContent: data.requireRut ? 'Obligatorio' : 'Opcional' });
                 inRut.addEventListener('input', () => { draft.rut = inRut.value; });
                 inRut.addEventListener('blur', () => {
                     if (!inRut.value.trim()) {
-                        rutHint.textContent = data.requireRut ? 'Obligatorio (Módulo 11)' : 'Opcional';
+                        rutHint.textContent = data.requireRut ? 'Obligatorio' : 'Opcional';
                         rutHint.style.color = '#64748B';
                         return;
                     }

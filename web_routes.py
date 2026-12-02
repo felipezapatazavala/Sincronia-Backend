@@ -848,7 +848,7 @@ def build_web_router(
             for rut_field in ("rutSII", "rutBanco", "rutRepresentanteSII"):
                 val = str(req.profesional.get(rut_field) or "").strip()
                 if val and not es_rut_valido(val):
-                    raise HTTPException(status_code=422, detail=f"El {rut_field} ingresado no es válido (Módulo 11).")
+                    raise HTTPException(status_code=422, detail=f"El {rut_field} ingresado no es válido.")
         return get_web_store().update_profile(
             account.user_id,
             profesional=req.profesional,
@@ -859,9 +859,9 @@ def build_web_router(
     # --- Pacientes ---
     def _validate_patient_payload(req: PatientPayload) -> None:
         if req.rut.strip() and not es_rut_valido(req.rut):
-            raise HTTPException(status_code=422, detail=f"El RUT del paciente ({req.nombre}) no es válido (Módulo 11).")
+            raise HTTPException(status_code=422, detail=f"El RUT del paciente ({req.nombre}) no es válido.")
         if req.rutBoleta.strip() and not es_rut_valido(req.rutBoleta):
-            raise HTTPException(status_code=422, detail=f"El RUT del receptor/apoderado ({req.nombre}) no es válido (Módulo 11).")
+            raise HTTPException(status_code=422, detail=f"El RUT del receptor/apoderado ({req.nombre}) no es válido.")
         validar_email_opcional(req.correo, "correo")
         validar_email_opcional(req.correoBoleta, "correoBoleta")
 

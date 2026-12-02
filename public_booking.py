@@ -147,6 +147,8 @@ def _parse_hhmm(raw: str) -> tuple[int, int]:
         raise BookingError(422, f"Hora inválida '{raw}'. Usa formato HH:MM (ej. 09:00).")
     hh = int(match.group(1))
     mm = int(match.group(2))
+    if hh == 24 and mm == 0:
+        return 24, 0
     if not (0 <= hh <= 23 and 0 <= mm <= 59):
         raise BookingError(422, f"Hora fuera de rango: '{raw}'.")
     return hh, mm
@@ -283,6 +285,8 @@ def sanitize_booking_settings_payload(
                     continue
                 sh, sm = _parse_hhmm(str(win.get("start") or ""))
                 eh, em = _parse_hhmm(str(win.get("end") or ""))
+                if eh == 0 and em == 0 and sh > 0:
+                    eh, em = 24, 0
                 if (sh * 60 + sm) >= (eh * 60 + em):
                     raise BookingError(
                         422,
@@ -500,7 +504,10 @@ def compute_available_slots(
             except BookingError:
                 continue
             win_start = datetime(cur_day.year, cur_day.month, cur_day.day, sh, sm, tzinfo=tz)
-            win_end = datetime(cur_day.year, cur_day.month, cur_day.day, eh, em, tzinfo=tz)
+            if eh == 24:
+                win_end = datetime(cur_day.year, cur_day.month, cur_day.day, 0, 0, tzinfo=tz) + timedelta(days=1)
+            else:
+                win_end = datetime(cur_day.year, cur_day.month, cur_day.day, eh, em, tzinfo=tz)
             cursor = win_start
             while cursor + timedelta(minutes=dur_minutes) <= win_end:
                 slot_end_dt = cursor + timedelta(minutes=dur_minutes)

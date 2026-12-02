@@ -447,6 +447,34 @@ class TestPublicBooking(unittest.TestCase):
             )
             self.assertEqual(r_cancel.status_code, 409)
 
+            # Horario 24h (00:00-23:59) cubre todo el día sin bloqueos de almuerzo y /agendar no muestra "Módulo 11"
+            r_allday = self.client.put(
+                "/api/v1/web/booking/settings",
+                headers=headers,
+                json={
+                    "enabled": True,
+                    "slug": "dra-elena-gomez",
+                    "weeklySchedule": {
+                        "1": [{"start": "00:00", "end": "23:59"}],
+                        "2": [],
+                        "3": [],
+                        "4": [],
+                        "5": [],
+                        "6": [],
+                        "7": [],
+                    },
+                },
+            )
+            self.assertEqual(r_allday.status_code, 200, r_allday.text)
+            avail_24 = self.client.get(
+                f"/api/v1/web/public/booking/dra-elena-gomez/availability?startDate={target_day}&days=1"
+            ).json()
+            times_24 = [s["timeLabel"] for s in avail_24["days"][0]["slots"]]
+            self.assertIn("00:00", times_24)
+            self.assertIn("13:30", times_24)
+            self.assertIn("22:30", times_24)
+            self.assertNotIn("Módulo 11", self.client.get("/agendar/dra-elena-gomez").text)
+
             # Eliminar cuenta limpia booking settings y libera slug
             r_del = self.client.delete("/api/v1/web/account", headers=headers)
             self.assertEqual(r_del.status_code, 200)
