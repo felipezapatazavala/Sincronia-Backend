@@ -1,0 +1,1052 @@
+<!DOCTYPE html>
+<html lang="es-CL">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Reserva de Hora | Sincronía</title>
+    <meta name="description" content="Reserva tu hora clínica online de forma rápida y segura con Sincronía.">
+    <link rel="icon" type="image/png" href="/assets/favicon.png">
+    <link rel="apple-touch-icon" href="/assets/sincronia-icon.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --primary: #8525DE;
+            --primary-dark: #6B21A8;
+            --primary-light: #F3E8FF;
+            --accent: #D94690;
+            --bg: #F8FAFC;
+            --card: #FFFFFF;
+            --text: #0F172A;
+            --muted: #64748B;
+            --border: #E2E8F0;
+            --success-bg: #ECFDF5;
+            --success-text: #047857;
+            --danger-bg: #FFF1F2;
+            --danger-text: #BE123C;
+        }
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            line-height: 1.5;
+            -webkit-font-smoothing: antialiased;
+        }
+        .topbar {
+            background: #FFFFFF;
+            border-bottom: 1px solid var(--border);
+            padding: 12px 18px;
+        }
+        .topbar-inner {
+            max-width: 880px;
+            margin: 0 auto;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        .brand {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            text-decoration: none;
+            color: var(--text);
+            font-weight: 800;
+            font-size: 1.05rem;
+        }
+        .brand img { width: 30px; height: 30px; border-radius: 8px; }
+        .badge-safe {
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: var(--primary-dark);
+            background: var(--primary-light);
+            padding: 5px 11px;
+            border-radius: 999px;
+        }
+        .shell {
+            max-width: 880px;
+            margin: 22px auto 48px;
+            padding: 0 16px;
+            display: grid;
+            gap: 18px;
+        }
+        .card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            padding: 22px;
+            box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04);
+        }
+        .prof-header {
+            display: flex;
+            align-items: flex-start;
+            gap: 16px;
+        }
+        .prof-avatar {
+            width: 68px;
+            height: 68px;
+            border-radius: 18px;
+            background: linear-gradient(135deg, #8525DE 0%, #D94690 100%);
+            color: #FFFFFF;
+            font-weight: 800;
+            font-size: 1.45rem;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            overflow: hidden;
+        }
+        .prof-avatar img { width: 100%; height: 100%; object-fit: cover; }
+        .prof-name { margin: 0; font-size: 1.35rem; font-weight: 800; }
+        .prof-headline { margin: 2px 0 6px; color: var(--primary-dark); font-weight: 600; font-size: 0.95rem; }
+        .prof-bio { margin: 6px 0 0; color: #334155; font-size: 0.92rem; white-space: pre-line; }
+        .pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+        .pill {
+            font-size: 0.8rem;
+            font-weight: 600;
+            color: #334155;
+            background: #F1F5F9;
+            padding: 5px 10px;
+            border-radius: 999px;
+        }
+        .pill.accent { background: var(--primary-light); color: var(--primary-dark); }
+        h2.step-title {
+            margin: 0 0 14px;
+            font-size: 1.08rem;
+            font-weight: 800;
+            display: flex;
+            align-items: center;
+            gap: 9px;
+        }
+        .step-num {
+            width: 26px;
+            height: 26px;
+            border-radius: 999px;
+            background: linear-gradient(135deg, #8525DE, #D94690);
+            color: #FFFFFF;
+            font-size: 0.84rem;
+            font-weight: 800;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .services-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+            gap: 10px;
+        }
+        .choice-card {
+            border: 1.5px solid var(--border);
+            border-radius: 14px;
+            padding: 13px 14px;
+            background: #FFFFFF;
+            cursor: pointer;
+            text-align: left;
+            transition: border-color .15s, background .15s, transform .12s;
+            font-family: inherit;
+            width: 100%;
+        }
+        .choice-card:hover { border-color: #C084FC; }
+        .choice-card.selected {
+            border-color: var(--primary);
+            background: #FAF5FF;
+            box-shadow: 0 0 0 3px rgba(133, 37, 222, 0.12);
+        }
+        .choice-title { font-weight: 700; font-size: 0.96rem; color: var(--text); }
+        .choice-meta { font-size: 0.83rem; color: var(--muted); margin-top: 3px; }
+        .seg-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+        .seg-btn {
+            border: 1.5px solid var(--border);
+            background: #FFFFFF;
+            color: var(--text);
+            border-radius: 10px;
+            padding: 8px 14px;
+            font-weight: 700;
+            font-size: 0.88rem;
+            cursor: pointer;
+            font-family: inherit;
+        }
+        .seg-btn.selected {
+            border-color: var(--primary);
+            background: var(--primary-light);
+            color: var(--primary-dark);
+        }
+        .week-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 12px;
+            flex-wrap: wrap;
+        }
+        .btn-outline {
+            border: 1px solid var(--border);
+            background: #FFFFFF;
+            color: var(--text);
+            border-radius: 10px;
+            padding: 8px 12px;
+            font-weight: 600;
+            font-size: 0.85rem;
+            cursor: pointer;
+            font-family: inherit;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .btn-outline:disabled { opacity: 0.45; cursor: not-allowed; }
+        .days-strip {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
+            gap: 8px;
+            margin-bottom: 14px;
+        }
+        .day-pill {
+            border: 1.5px solid var(--border);
+            background: #FFFFFF;
+            border-radius: 12px;
+            padding: 9px 8px;
+            text-align: center;
+            cursor: pointer;
+            font-family: inherit;
+        }
+        .day-pill.empty { opacity: 0.48; cursor: not-allowed; background: #F8FAFC; }
+        .day-pill.selected {
+            border-color: var(--primary);
+            background: #FAF5FF;
+            box-shadow: 0 0 0 3px rgba(133, 37, 222, 0.12);
+        }
+        .day-wd { font-size: 0.76rem; font-weight: 700; color: var(--muted); text-transform: uppercase; }
+        .day-num { font-size: 0.94rem; font-weight: 800; color: var(--text); margin-top: 2px; }
+        .day-cnt { font-size: 0.74rem; font-weight: 600; color: var(--primary-dark); margin-top: 2px; }
+        .day-pill.empty .day-cnt { color: var(--muted); }
+        .slots-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+            gap: 8px;
+        }
+        .slot-btn {
+            border: 1.5px solid #DDD6FE;
+            background: #FFFFFF;
+            color: var(--primary-dark);
+            border-radius: 10px;
+            padding: 10px 8px;
+            font-weight: 700;
+            font-size: 0.92rem;
+            cursor: pointer;
+            font-family: inherit;
+            text-align: center;
+        }
+        .slot-btn:hover { background: #FAF5FF; border-color: var(--primary); }
+        .slot-btn.selected {
+            background: var(--primary);
+            border-color: var(--primary);
+            color: #FFFFFF;
+        }
+        .form-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 12px;
+        }
+        @media (max-width: 640px) {
+            .form-grid { grid-template-columns: 1fr; }
+            .prof-header { flex-direction: column; }
+        }
+        .field { display: flex; flex-direction: column; gap: 5px; }
+        .field.full { grid-column: 1 / -1; }
+        .field label { font-size: 0.83rem; font-weight: 700; color: #334155; }
+        .input, .textarea {
+            border: 1.5px solid var(--border);
+            border-radius: 10px;
+            padding: 10px 12px;
+            font-family: inherit;
+            font-size: 0.94rem;
+            color: var(--text);
+            background: #FFFFFF;
+            width: 100%;
+        }
+        .input:focus, .textarea:focus { outline: none; border-color: var(--primary); }
+        .textarea { min-height: 76px; resize: vertical; }
+        .check-row {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.88rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .btn-primary {
+            background: linear-gradient(135deg, #8525DE 0%, #D94690 100%);
+            color: #FFFFFF;
+            border: none;
+            border-radius: 12px;
+            padding: 13px 20px;
+            font-size: 0.98rem;
+            font-weight: 800;
+            cursor: pointer;
+            font-family: inherit;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            text-decoration: none;
+        }
+        .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+        .btn-danger {
+            background: var(--danger-bg);
+            color: var(--danger-text);
+            border: 1px solid #FECDD3;
+            border-radius: 10px;
+            padding: 10px 16px;
+            font-weight: 700;
+            font-size: 0.88rem;
+            cursor: pointer;
+            font-family: inherit;
+        }
+        .alert {
+            padding: 11px 14px;
+            border-radius: 10px;
+            font-size: 0.88rem;
+            font-weight: 600;
+            margin-top: 10px;
+        }
+        .alert.error { background: var(--danger-bg); color: var(--danger-text); border: 1px solid #FECDD3; }
+        .alert.ok { background: var(--success-bg); color: var(--success-text); border: 1px solid #A7F3D0; }
+        .alert.info { background: #F1F5F9; color: #334155; border: 1px solid var(--border); }
+        .summary-box {
+            background: #FAF5FF;
+            border: 1px solid #E9D5FF;
+            border-radius: 14px;
+            padding: 15px 16px;
+            margin-bottom: 14px;
+        }
+        .transfer-box {
+            background: #F8FAFC;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 13px 15px;
+            margin-top: 14px;
+            font-size: 0.88rem;
+            white-space: pre-line;
+        }
+        .hp-field {
+            position: absolute;
+            left: -9999px;
+            width: 1px;
+            height: 1px;
+            opacity: 0;
+            pointer-events: none;
+        }
+        .muted { color: var(--muted); font-size: 0.85rem; }
+        .hidden { display: none !important; }
+        .footer {
+            text-align: center;
+            padding: 18px 16px 34px;
+            color: var(--muted);
+            font-size: 0.82rem;
+        }
+        .footer a { color: var(--primary-dark); text-decoration: none; font-weight: 600; }
+    </style>
+</head>
+<body>
+    <div class="topbar">
+        <div class="topbar-inner">
+            <a href="/" class="brand">
+                <img src="/assets/sincronia-icon.png" alt="Sincronía">
+                <span>Sincronía</span>
+            </a>
+            <span class="badge-safe">Agenda Online Segura</span>
+        </div>
+    </div>
+
+    <main id="app-root" class="shell">
+        <div class="card">
+            <div style="font-weight:700;">Cargando agenda del profesional...</div>
+        </div>
+    </main>
+
+    <footer class="footer">
+        Reserva online gratuita sin intermediación financiera · Impulsado por <a href="/">Sincronía Salud</a>
+    </footer>
+
+    <script>
+    (function () {
+        const root = document.getElementById('app-root');
+        const pathParts = window.location.pathname.replace(/\/+$/, '').split('/').filter(Boolean);
+        const slug = pathParts[1] || '';
+        const params = new URLSearchParams(window.location.search);
+        const manageToken = (params.get('token') || '').trim();
+
+        const state = {
+            profileData: null,
+            availability: null,
+            selectedServiceId: '',
+            selectedModality: '',
+            startDate: '',
+            selectedDayDate: '',
+            selectedSlotIso: '',
+            manageData: null,
+            rescheduling: false,
+            submitting: false,
+            errorMsg: '',
+            okMsg: '',
+            formDraft: {
+                name: '',
+                rut: '',
+                email: '',
+                phone: '',
+                isMinor: false,
+                guardName: '',
+                guardPhone: '',
+                notes: '',
+            },
+        };
+
+        function el(tag, attrs, children) {
+            const node = document.createElement(tag);
+            if (attrs) {
+                Object.keys(attrs).forEach((k) => {
+                    if (k === 'className') node.className = attrs[k];
+                    else if (k === 'textContent') node.textContent = attrs[k];
+                    else if (k.startsWith('on') && typeof attrs[k] === 'function') {
+                        node.addEventListener(k.slice(2).toLowerCase(), attrs[k]);
+                    } else if (attrs[k] !== undefined && attrs[k] !== null && attrs[k] !== false) {
+                        node.setAttribute(k, attrs[k] === true ? '' : String(attrs[k]));
+                    }
+                });
+            }
+            (children || []).forEach((ch) => {
+                if (ch === null || ch === undefined || ch === false) return;
+                node.appendChild(typeof ch === 'string' ? document.createTextNode(ch) : ch);
+            });
+            return node;
+        }
+
+        function formatCLP(val) {
+            return '$' + Number(val || 0).toLocaleString('es-CL') + ' CLP';
+        }
+
+        function formatRutVisual(raw) {
+            const clean = String(raw || '').replace(/[^0-9kK]/g, '').toUpperCase();
+            if (clean.length < 2) return clean;
+            const body = clean.slice(0, -1).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+            const dv = clean.slice(-1);
+            return body + '-' + dv;
+        }
+
+        function isRutValid(raw) {
+            const clean = String(raw || '').replace(/[^0-9kK]/g, '').toUpperCase();
+            if (!/^\d{7,8}[0-9K]$/.test(clean)) return false;
+            const body = clean.slice(0, -1);
+            const dv = clean.slice(-1);
+            let sum = 0;
+            let mult = 2;
+            for (let i = body.length - 1; i >= 0; i--) {
+                sum += parseInt(body[i], 10) * mult;
+                mult = mult === 7 ? 2 : mult + 1;
+            }
+            const rem = 11 - (sum % 11);
+            const expected = rem === 11 ? '0' : rem === 10 ? 'K' : String(rem);
+            return dv === expected;
+        }
+
+        function initials(name) {
+            return String(name || 'S').trim().split(/\s+/).slice(0, 2).map((p) => p[0] ? p[0].toUpperCase() : '').join('') || 'S';
+        }
+
+        function shiftDateStr(dateStr, deltaDays) {
+            const parts = String(dateStr).split('-').map(Number);
+            const d = new Date(Date.UTC(parts[0], (parts[1] || 1) - 1, parts[2] || 1));
+            d.setUTCDate(d.getUTCDate() + deltaDays);
+            return d.toISOString().slice(0, 10);
+        }
+
+        async function apiJson(url, opts) {
+            const res = await fetch(url, opts);
+            let payload = null;
+            try { payload = await res.json(); } catch (_) {}
+            if (!res.ok) {
+                throw new Error((payload && payload.detail) || ('Error HTTP ' + res.status));
+            }
+            return payload;
+        }
+
+        function buildProfessionalCard(prof, meta) {
+            const avatar = el('div', { className: 'prof-avatar' }, []);
+            if (prof.fotoDataBase64) {
+                const src = prof.fotoDataBase64.startsWith('data:')
+                    ? prof.fotoDataBase64
+                    : 'data:image/jpeg;base64,' + prof.fotoDataBase64;
+                avatar.appendChild(el('img', { src: src, alt: prof.nombre }));
+            } else {
+                avatar.textContent = initials(prof.nombre);
+            }
+            const pills = el('div', { className: 'pill-row' }, [
+                meta && meta.hasOnline ? el('span', { className: 'pill accent', textContent: 'Atención Online' }) : null,
+                meta && meta.hasPresencial ? el('span', { className: 'pill accent', textContent: 'Atención Presencial' }) : null,
+                prof.direccionConsulta ? el('span', { className: 'pill', textContent: '📍 ' + prof.direccionConsulta }) : null,
+                prof.instagram ? el('span', { className: 'pill', textContent: 'Instagram: ' + prof.instagram }) : null,
+                meta && meta.timezone ? el('span', { className: 'pill', textContent: '🕒 Hora ' + meta.timezone }) : null,
+            ]);
+            const infoCol = el('div', {}, [
+                el('h1', { className: 'prof-name', textContent: prof.nombre || 'Profesional Sincronía' }),
+                prof.headline ? el('div', { className: 'prof-headline', textContent: prof.headline }) : null,
+                prof.bio ? el('p', { className: 'prof-bio', textContent: prof.bio }) : null,
+                pills,
+            ]);
+            return el('section', { className: 'card' }, [
+                el('div', { className: 'prof-header' }, [avatar, infoCol]),
+            ]);
+        }
+
+        function renderErrorPage(msg) {
+            root.innerHTML = '';
+            root.appendChild(el('div', { className: 'card' }, [
+                el('h1', { className: 'prof-name', textContent: 'Agenda no disponible' }),
+                el('p', { className: 'muted', textContent: msg }),
+                el('a', { href: '/', className: 'btn-outline', textContent: 'Volver a Sincronía' }),
+            ]));
+        }
+
+        function renderConfirmationCard(conf, titleText, subtitleText) {
+            const appt = conf.appointment;
+            const bk = conf.booking;
+            const prof = conf.professional;
+            const isCancelled = bk.status === 'cancelled' || appt.estado === 'Cancelada';
+            const card = el('section', { className: 'card' }, []);
+
+            card.appendChild(el('h2', {
+                className: 'step-title',
+                textContent: isCancelled ? 'Reserva cancelada' : (titleText || '¡Tu reserva quedó confirmada!'),
+            }));
+            if (subtitleText) {
+                card.appendChild(el('p', { className: 'muted', textContent: subtitleText }));
+            }
+
+            const summary = el('div', { className: 'summary-box' }, [
+                el('div', { style: 'font-weight:800;font-size:1.05rem;color:#6B21A8;', textContent: appt.fechaTexto + ' · ' + appt.horaTexto + ' hrs' }),
+                el('div', { style: 'margin-top:6px;font-weight:700;', textContent: (bk.serviceName || 'Sesión') + ' (' + appt.duracion + ' min · ' + appt.modalidad + ')' }),
+                el('div', { className: 'muted', style: 'margin-top:4px;', textContent: 'Profesional: ' + prof.nombre }),
+                appt.ubicacionOEnlace ? el('div', { style: 'margin-top:6px;font-size:0.88rem;font-weight:600;', textContent: (appt.modalidad === 'Online' ? 'Enlace de sesión: ' : 'Dirección: ') + appt.ubicacionOEnlace }) : null,
+                el('div', { className: 'muted', style: 'margin-top:6px;', textContent: 'Enviamos el respaldo a tu correo: ' + (bk.patientEmail || '') }),
+            ]);
+            card.appendChild(summary);
+
+            if (!isCancelled) {
+                const btnRow = el('div', { className: 'seg-row' }, [
+                    el('a', {
+                        href: conf.googleCalendarUrl,
+                        target: '_blank',
+                        rel: 'noopener noreferrer',
+                        className: 'btn-primary',
+                        textContent: 'Agregar a Google Calendar',
+                    }),
+                    el('a', {
+                        href: conf.icsDownloadUrl,
+                        className: 'btn-outline',
+                        textContent: 'Apple Calendar / .ics',
+                    }),
+                ]);
+                card.appendChild(btnRow);
+
+                if (conf.transferDetails) {
+                    card.appendChild(el('div', { className: 'transfer-box' }, [
+                        el('strong', { textContent: 'Datos de transferencia referenciales (opcionales según acuerdo con tu profesional):\n' }),
+                        conf.transferDetails,
+                    ]));
+                }
+            }
+
+            return card;
+        }
+
+        async function loadAvailability(excludeId) {
+            const q = new URLSearchParams();
+            if (state.selectedServiceId) q.set('serviceId', state.selectedServiceId);
+            if (state.selectedModality) q.set('modality', state.selectedModality);
+            if (state.startDate) q.set('startDate', state.startDate);
+            q.set('days', '7');
+            if (excludeId) q.set('excludeAppointmentId', excludeId);
+            const avail = await apiJson('/api/v1/web/public/booking/' + encodeURIComponent(slug) + '/availability?' + q.toString());
+            state.availability = avail;
+            const days = avail.days || [];
+            const withSlots = days.filter((d) => (d.slots || []).length > 0);
+            if (!days.some((d) => d.date === state.selectedDayDate)) {
+                state.selectedDayDate = withSlots[0] ? withSlots[0].date : (days[0] ? days[0].date : '');
+                state.selectedSlotIso = '';
+            } else {
+                const curDay = days.find((d) => d.date === state.selectedDayDate);
+                if (!curDay || !(curDay.slots || []).some((s) => s.startIso === state.selectedSlotIso)) {
+                    state.selectedSlotIso = '';
+                }
+            }
+        }
+
+        function buildCalendarPickerSection(stepNumber, titleText, excludeAppointmentId) {
+            const avail = state.availability;
+            const days = (avail && avail.days) || [];
+            const selectedDay = days.find((d) => d.date === state.selectedDayDate) || days[0];
+            const firstDate = days[0] ? days[0].date : state.startDate;
+            const maxDate = (avail && avail.maxDate) || '';
+            const todayStr = new Date().toISOString().slice(0, 10);
+
+            const prevBtn = el('button', {
+                type: 'button',
+                className: 'btn-outline',
+                textContent: '← Semana anterior',
+                disabled: !firstDate || firstDate <= todayStr,
+                onClick: async () => {
+                    const prev = shiftDateStr(firstDate, -7);
+                    state.startDate = prev < todayStr ? todayStr : prev;
+                    await loadAvailability(excludeAppointmentId);
+                    render();
+                },
+            });
+            const nextBtn = el('button', {
+                type: 'button',
+                className: 'btn-outline',
+                textContent: 'Semana siguiente →',
+                disabled: !days.length || (maxDate && days[days.length - 1].date >= maxDate),
+                onClick: async () => {
+                    state.startDate = shiftDateStr(firstDate, 7);
+                    await loadAvailability(excludeAppointmentId);
+                    render();
+                },
+            });
+
+            const daysStrip = el('div', { className: 'days-strip' }, days.map((d) => {
+                const count = (d.slots || []).length;
+                const isSel = selectedDay && selectedDay.date === d.date;
+                const parts = d.date.split('-');
+                return el('button', {
+                    type: 'button',
+                    className: 'day-pill' + (count === 0 ? ' empty' : '') + (isSel ? ' selected' : ''),
+                    disabled: count === 0,
+                    onClick: () => {
+                        state.selectedDayDate = d.date;
+                        state.selectedSlotIso = '';
+                        state.errorMsg = '';
+                        render();
+                    },
+                }, [
+                    el('div', { className: 'day-wd', textContent: (d.weekday || '').slice(0, 3) }),
+                    el('div', { className: 'day-num', textContent: parts[2] + '/' + parts[1] }),
+                    el('div', { className: 'day-cnt', textContent: count ? count + ' disp.' : 'Sin cupos' }),
+                ]);
+            }));
+
+            const slots = (selectedDay && selectedDay.slots) || [];
+            const slotsContainer = slots.length
+                ? el('div', { className: 'slots-grid' }, slots.map((s) => el('button', {
+                    type: 'button',
+                    className: 'slot-btn' + (state.selectedSlotIso === s.startIso ? ' selected' : ''),
+                    textContent: s.timeLabel,
+                    onClick: () => {
+                        state.selectedSlotIso = s.startIso;
+                        state.errorMsg = '';
+                        render();
+                    },
+                })))
+                : el('div', { className: 'alert info', textContent: 'No quedan horarios disponibles en este día. Prueba otro día o la semana siguiente.' });
+
+            return el('section', { className: 'card' }, [
+                el('h2', { className: 'step-title' }, [
+                    stepNumber ? el('span', { className: 'step-num', textContent: String(stepNumber) }) : null,
+                    el('span', { textContent: titleText }),
+                ]),
+                el('div', { className: 'week-bar' }, [
+                    prevBtn,
+                    el('span', { className: 'muted', textContent: selectedDay ? selectedDay.label : '' }),
+                    nextBtn,
+                ]),
+                daysStrip,
+                slotsContainer,
+            ]);
+        }
+
+        function renderManageView() {
+            root.innerHTML = '';
+            const conf = state.manageData;
+            if (!conf) return;
+            document.title = 'Tu Reserva con ' + (conf.professional.nombre || 'Profesional') + ' | Sincronía';
+            root.appendChild(buildProfessionalCard(conf.professional, {
+                hasOnline: conf.appointment.modalidad === 'Online',
+                hasPresencial: conf.appointment.modalidad === 'Presencial',
+                timezone: conf.timezone,
+            }));
+
+            const statusLabel = conf.booking.status === 'cancelled'
+                ? 'Esta reserva fue cancelada.'
+                : (conf.booking.status === 'rescheduled' ? 'Reserva reagendada.' : 'Reserva confirmada.');
+            const card = renderConfirmationCard(conf, 'Detalle de tu reserva', statusLabel);
+
+            if (conf.booking.status !== 'cancelled') {
+                if (conf.canModify) {
+                    const modRow = el('div', { className: 'seg-row', style: 'margin-top:16px;' }, [
+                        el('button', {
+                            type: 'button',
+                            className: 'btn-outline',
+                            textContent: state.rescheduling ? 'Cerrar selector de horario' : 'Cambiar fecha u hora',
+                            onClick: async () => {
+                                state.rescheduling = !state.rescheduling;
+                                state.errorMsg = '';
+                                if (state.rescheduling && !state.availability) {
+                                    state.selectedServiceId = conf.booking.serviceId || '';
+                                    state.selectedModality = conf.appointment.modalidad || 'Online';
+                                    await loadAvailability(conf.appointment.id);
+                                }
+                                render();
+                            },
+                        }),
+                        el('button', {
+                            type: 'button',
+                            className: 'btn-danger',
+                            textContent: 'Cancelar esta reserva',
+                            disabled: state.submitting,
+                            onClick: async () => {
+                                if (!window.confirm('¿Confirmas que deseas cancelar esta reserva y liberar el horario?')) return;
+                                state.submitting = true;
+                                state.errorMsg = '';
+                                render();
+                                try {
+                                    state.manageData = await apiJson('/api/v1/web/public/booking/' + encodeURIComponent(slug) + '/manage/cancel', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ token: manageToken }),
+                                    });
+                                    state.rescheduling = false;
+                                } catch (err) {
+                                    state.errorMsg = err.message;
+                                } finally {
+                                    state.submitting = false;
+                                    render();
+                                }
+                            },
+                        }),
+                    ]);
+                    card.appendChild(modRow);
+                } else if (conf.modifyDisabledReason) {
+                    card.appendChild(el('div', { className: 'alert info', textContent: conf.modifyDisabledReason }));
+                }
+            }
+
+            if (state.errorMsg) card.appendChild(el('div', { className: 'alert error', textContent: state.errorMsg }));
+            root.appendChild(card);
+
+            if (state.rescheduling && state.availability) {
+                const picker = buildCalendarPickerSection(null, 'Elige tu nuevo horario', conf.appointment.id);
+                const confirmBtn = el('button', {
+                    type: 'button',
+                    className: 'btn-primary',
+                    style: 'margin-top:16px;width:100%;',
+                    textContent: state.submitting ? 'Reagendando...' : 'Confirmar nuevo horario',
+                    disabled: !state.selectedSlotIso || state.submitting,
+                    onClick: async () => {
+                        state.submitting = true;
+                        state.errorMsg = '';
+                        render();
+                        try {
+                            state.manageData = await apiJson('/api/v1/web/public/booking/' + encodeURIComponent(slug) + '/manage/reschedule', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    token: manageToken,
+                                    newStartIso: state.selectedSlotIso,
+                                    modality: state.selectedModality || conf.appointment.modalidad,
+                                }),
+                            });
+                            state.rescheduling = false;
+                            state.availability = null;
+                        } catch (err) {
+                            state.errorMsg = err.message;
+                            await loadAvailability(conf.appointment.id);
+                        } finally {
+                            state.submitting = false;
+                            render();
+                        }
+                    },
+                });
+                picker.appendChild(confirmBtn);
+                root.appendChild(picker);
+            }
+        }
+
+        function render() {
+            if (manageToken) {
+                renderManageView();
+                return;
+            }
+            const data = state.profileData;
+            if (!data) return;
+            root.innerHTML = '';
+
+            if (state.manageData) {
+                root.appendChild(buildProfessionalCard(data.professional, {
+                    hasOnline: data.professional.hasOnline,
+                    hasPresencial: data.professional.hasPresencial,
+                    timezone: data.timezone,
+                }));
+                const confCard = renderConfirmationCard(
+                    state.manageData,
+                    '¡Hora reservada con éxito!',
+                    'También te enviamos un correo con el enlace para agregar la sesión a tu calendario o reagendar/cancelar.'
+                );
+                const actions = el('div', { className: 'seg-row', style: 'margin-top:14px;' }, [
+                    el('a', {
+                        href: state.manageData.manageUrl,
+                        className: 'btn-outline',
+                        textContent: 'Gestionar / Reagendar / Cancelar',
+                    }),
+                    el('button', {
+                        type: 'button',
+                        className: 'btn-outline',
+                        textContent: 'Agendar otra hora',
+                        onClick: async () => {
+                            state.manageData = null;
+                            state.selectedSlotIso = '';
+                            await loadAvailability();
+                            render();
+                        },
+                    }),
+                ]);
+                confCard.appendChild(actions);
+                root.appendChild(confCard);
+                return;
+            }
+
+            const prof = data.professional;
+            document.title = 'Agendar con ' + (prof.nombre || 'Profesional') + ' | Sincronía';
+            root.appendChild(buildProfessionalCard(prof, {
+                hasOnline: prof.hasOnline,
+                hasPresencial: prof.hasPresencial,
+                timezone: data.timezone,
+            }));
+
+            // Paso 1: Servicio y Modalidad
+            const services = data.services || [];
+            const selectedSrv = services.find((s) => s.id === state.selectedServiceId) || services[0];
+            const srvGrid = el('div', { className: 'services-grid' }, services.map((srv) => {
+                const isSel = selectedSrv && selectedSrv.id === srv.id;
+                const priceTxt = (data.showPrices && srv.precio > 0) ? (' · ' + formatCLP(srv.precio)) : '';
+                return el('button', {
+                    type: 'button',
+                    className: 'choice-card' + (isSel ? ' selected' : ''),
+                    onClick: async () => {
+                        state.selectedServiceId = srv.id;
+                        const mods = srv.modalidades || data.modalities || ['Online', 'Presencial'];
+                        if (!mods.includes(state.selectedModality)) state.selectedModality = mods[0];
+                        state.selectedSlotIso = '';
+                        await loadAvailability();
+                        render();
+                    },
+                }, [
+                    el('div', { className: 'choice-title', textContent: srv.nombre }),
+                    el('div', { className: 'choice-meta', textContent: srv.duracion + ' min' + priceTxt }),
+                    srv.descripcion ? el('div', { className: 'muted', style: 'margin-top:4px;font-size:0.8rem;', textContent: srv.descripcion }) : null,
+                ]);
+            }));
+
+            const allowedMods = (selectedSrv && selectedSrv.modalidades) || data.modalities || ['Online', 'Presencial'];
+            const modRow = el('div', { className: 'seg-row' }, allowedMods.map((m) => el('button', {
+                type: 'button',
+                className: 'seg-btn' + (state.selectedModality === m ? ' selected' : ''),
+                textContent: m === 'Online' ? '💻 Atención Online' : '🏥 Atención Presencial',
+                onClick: async () => {
+                    state.selectedModality = m;
+                    await loadAvailability();
+                    render();
+                },
+            })));
+
+            root.appendChild(el('section', { className: 'card' }, [
+                el('h2', { className: 'step-title' }, [
+                    el('span', { className: 'step-num', textContent: '1' }),
+                    el('span', { textContent: 'Elige tu prestación y modalidad' }),
+                ]),
+                srvGrid,
+                modRow,
+            ]));
+
+            // Paso 2: Día y Hora
+            if (state.availability) {
+                root.appendChild(buildCalendarPickerSection(2, 'Elige día y hora disponible', null));
+            }
+
+            // Paso 3: Datos del Paciente
+            const formCard = el('section', { className: 'card' }, [
+                el('h2', { className: 'step-title' }, [
+                    el('span', { className: 'step-num', textContent: '3' }),
+                    el('span', { textContent: 'Completa tus datos para confirmar' }),
+                ]),
+            ]);
+
+            if (!state.selectedSlotIso) {
+                formCard.appendChild(el('p', { className: 'muted', textContent: 'Selecciona primero un horario disponible en el Paso 2.' }));
+            } else {
+                const days = (state.availability && state.availability.days) || [];
+                const selDay = days.find((d) => d.date === state.selectedDayDate);
+                const selSlot = selDay && (selDay.slots || []).find((s) => s.startIso === state.selectedSlotIso);
+                formCard.appendChild(el('div', { className: 'summary-box' }, [
+                    el('strong', { textContent: 'Horario elegido: ' }),
+                    (selDay ? selDay.label : '') + ' a las ' + (selSlot ? selSlot.timeLabel : '') + ' hrs (' + state.selectedModality + ')',
+                ]));
+
+                const form = el('form', { className: 'form-grid' }, []);
+                const draft = state.formDraft;
+                const inName = el('input', { className: 'input', required: true, placeholder: 'Ej: Camila Rojas Díaz', id: 'bk-name', value: draft.name });
+                inName.addEventListener('input', () => { draft.name = inName.value; });
+                const inRut = el('input', { className: 'input', required: !!data.requireRut, placeholder: 'Ej: 17.666.873-3', id: 'bk-rut', value: draft.rut });
+                const rutHint = el('span', { className: 'muted', style: 'font-size:0.78rem;', textContent: data.requireRut ? 'Obligatorio (Módulo 11)' : 'Opcional (Módulo 11)' });
+                inRut.addEventListener('input', () => { draft.rut = inRut.value; });
+                inRut.addEventListener('blur', () => {
+                    if (!inRut.value.trim()) {
+                        rutHint.textContent = data.requireRut ? 'Obligatorio (Módulo 11)' : 'Opcional';
+                        rutHint.style.color = '#64748B';
+                        return;
+                    }
+                    inRut.value = formatRutVisual(inRut.value);
+                    draft.rut = inRut.value;
+                    const ok = isRutValid(inRut.value);
+                    rutHint.textContent = ok ? 'RUT válido' : 'Dígito verificador incorrecto';
+                    rutHint.style.color = ok ? '#047857' : '#BE123C';
+                });
+
+                const inEmail = el('input', { className: 'input', type: 'email', required: true, placeholder: 'tu@correo.cl', id: 'bk-email', value: draft.email });
+                inEmail.addEventListener('input', () => { draft.email = inEmail.value; });
+                const inPhone = el('input', { className: 'input', type: 'tel', required: true, placeholder: '+56 9 1234 5678', id: 'bk-phone', value: draft.phone });
+                inPhone.addEventListener('input', () => { draft.phone = inPhone.value; });
+                const chkMinor = el('input', { type: 'checkbox', id: 'bk-minor', checked: !!draft.isMinor });
+                const minorWrap = el('div', { className: 'form-grid full' + (draft.isMinor ? '' : ' hidden') }, []);
+                const inGuardName = el('input', { className: 'input', placeholder: 'Nombre completo del apoderado', id: 'bk-guard-name', value: draft.guardName, required: !!draft.isMinor });
+                const inGuardPhone = el('input', { className: 'input', placeholder: 'Teléfono del apoderado', id: 'bk-guard-phone', value: draft.guardPhone });
+                inGuardName.addEventListener('input', () => { draft.guardName = inGuardName.value; });
+                inGuardPhone.addEventListener('input', () => { draft.guardPhone = inGuardPhone.value; });
+                minorWrap.appendChild(el('div', { className: 'field' }, [el('label', { for: 'bk-guard-name', textContent: 'Adulto responsable *' }), inGuardName]));
+                minorWrap.appendChild(el('div', { className: 'field' }, [el('label', { for: 'bk-guard-phone', textContent: 'Teléfono apoderado' }), inGuardPhone]));
+                chkMinor.addEventListener('change', () => {
+                    draft.isMinor = !!chkMinor.checked;
+                    minorWrap.classList.toggle('hidden', !chkMinor.checked);
+                    inGuardName.required = chkMinor.checked;
+                });
+
+                const inNotes = el('textarea', { className: 'textarea', placeholder: 'Motivo de consulta o comentarios breves (opcional)', id: 'bk-notes' });
+                inNotes.value = draft.notes || '';
+                inNotes.addEventListener('input', () => { draft.notes = inNotes.value; });
+                const inHp = el('input', { className: 'hp-field', tabIndex: '-1', autocomplete: 'off', name: 'website' });
+
+                const errBox = el('div', { className: state.errorMsg ? 'alert error full' : 'hidden', textContent: state.errorMsg });
+                const submitBtn = el('button', {
+                    type: 'submit',
+                    className: 'btn-primary full',
+                    textContent: state.submitting ? 'Confirmando hora...' : 'Confirmar Reserva',
+                    disabled: state.submitting,
+                });
+
+                form.appendChild(el('div', { className: 'field' }, [el('label', { for: 'bk-name', textContent: 'Nombre completo *' }), inName]));
+                form.appendChild(el('div', { className: 'field' }, [el('label', { for: 'bk-rut', textContent: data.requireRut ? 'RUT *' : 'RUT (opcional)' }), inRut, rutHint]));
+                form.appendChild(el('div', { className: 'field' }, [el('label', { for: 'bk-email', textContent: 'Correo electrónico *' }), inEmail]));
+                form.appendChild(el('div', { className: 'field' }, [el('label', { for: 'bk-phone', textContent: 'Teléfono / WhatsApp *' }), inPhone]));
+                form.appendChild(el('div', { className: 'field full' }, [
+                    el('label', { className: 'check-row' }, [chkMinor, el('span', { textContent: 'El paciente es menor de edad' })]),
+                ]));
+                form.appendChild(minorWrap);
+                form.appendChild(el('div', { className: 'field full' }, [el('label', { for: 'bk-notes', textContent: 'Notas (opcional)' }), inNotes]));
+                form.appendChild(inHp);
+                form.appendChild(errBox);
+                form.appendChild(submitBtn);
+
+                form.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    if (state.submitting) return;
+                    const rutVal = inRut.value.trim();
+                    if ((data.requireRut && !rutVal) || (rutVal && !isRutValid(rutVal))) {
+                        state.errorMsg = 'Por favor ingresa un RUT chileno válido.';
+                        render();
+                        return;
+                    }
+                    state.submitting = true;
+                    state.errorMsg = '';
+                    submitBtn.disabled = true;
+                    submitBtn.textContent = 'Confirmando hora...';
+                    try {
+                        const res = await apiJson('/api/v1/web/public/booking/' + encodeURIComponent(slug) + '/book', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                startIso: state.selectedSlotIso,
+                                serviceId: state.selectedServiceId,
+                                modality: state.selectedModality,
+                                patientName: inName.value.trim(),
+                                patientRut: rutVal ? formatRutVisual(rutVal) : '',
+                                patientEmail: inEmail.value.trim(),
+                                patientPhone: inPhone.value.trim(),
+                                notes: inNotes.value.trim(),
+                                isMinor: !!chkMinor.checked,
+                                guardianName: inGuardName.value.trim(),
+                                guardianPhone: inGuardPhone.value.trim(),
+                                website: inHp.value,
+                            }),
+                        });
+                        state.manageData = res;
+                        state.formDraft = {
+                            name: '',
+                            rut: '',
+                            email: '',
+                            phone: '',
+                            isMinor: false,
+                            guardName: '',
+                            guardPhone: '',
+                            notes: '',
+                        };
+                    } catch (err) {
+                        state.errorMsg = err.message;
+                        await loadAvailability();
+                    } finally {
+                        state.submitting = false;
+                        render();
+                    }
+                });
+
+                formCard.appendChild(form);
+            }
+            root.appendChild(formCard);
+        }
+
+        async function bootstrap() {
+            if (!slug) {
+                renderErrorPage('Falta el identificador de la agenda profesional en el enlace.');
+                return;
+            }
+            try {
+                if (manageToken) {
+                    state.manageData = await apiJson(
+                        '/api/v1/web/public/booking/' + encodeURIComponent(slug) + '/manage?token=' + encodeURIComponent(manageToken)
+                    );
+                    render();
+                    return;
+                }
+                const data = await apiJson('/api/v1/web/public/booking/' + encodeURIComponent(slug));
+                state.profileData = data;
+                state.availability = data.initialAvailability;
+                state.selectedServiceId = (data.services && data.services[0] && data.services[0].id) || '';
+                const allowed = (data.services && data.services[0] && data.services[0].modalidades) || data.modalities || ['Online'];
+                state.selectedModality = allowed[0] || 'Online';
+                const days = (data.initialAvailability && data.initialAvailability.days) || [];
+                state.startDate = (data.initialAvailability && data.initialAvailability.startDate) || (days[0] && days[0].date) || '';
+                const withSlots = days.filter((d) => (d.slots || []).length > 0);
+                state.selectedDayDate = withSlots[0] ? withSlots[0].date : (days[0] ? days[0].date : '');
+                render();
+            } catch (err) {
+                renderErrorPage(err.message || 'No se pudo cargar esta agenda pública.');
+            }
+        }
+
+        bootstrap();
+    })();
+    </script>
+</body>
+</html>

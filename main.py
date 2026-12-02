@@ -134,7 +134,7 @@ class _RuntimeTrafficStats:
             return "bhe_ios"
         if path == "/app" or path.startswith("/app/"):
             return "app_web"
-        if path in ("/", "/soporte", "/privacidad", "/terminos", "/eliminar-cuenta"):
+        if path in ("/", "/soporte", "/privacidad", "/terminos", "/eliminar-cuenta") or path.startswith("/agendar/"):
             return "landing"
         return "otros"
 
@@ -1057,6 +1057,13 @@ async def web_privacidad():
 @app.api_route("/terminos/", methods=["GET", "HEAD"], include_in_schema=False)
 async def web_terminos():
     return _serve_web_file("terminos/index.html", "text/html; charset=utf-8", cache_seconds=300)
+
+
+@app.api_route("/agendar/{slug}", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/agendar/{slug}/", methods=["GET", "HEAD"], include_in_schema=False)
+async def web_public_booking_page(slug: str):
+    _ = slug
+    return _serve_web_file("agendar.html", "text/html; charset=utf-8", cache_seconds=0)
 
 
 _ELIMINAR_CUENTA_HTML = """<!doctype html>

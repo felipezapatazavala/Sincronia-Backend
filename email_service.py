@@ -622,3 +622,176 @@ async def enviar_mensaje_paciente_email(
         reply_to=reply_limpio,
         client=client,
     )
+
+
+async def enviar_notificacion_reserva_publica(
+    *,
+    evento: str,
+    destinatario_paciente: str,
+    correo_profesional: str,
+    nombre_profesional: str,
+    especialidad: str,
+    nombre_paciente: str,
+    rut_paciente: str,
+    telefono_paciente: str,
+    servicio: str,
+    precio: int,
+    fecha_texto: str,
+    hora_texto: str,
+    duracion_min: int,
+    modalidad: str,
+    ubicacion_o_link: str,
+    manage_url: str = "",
+    google_calendar_url: str = "",
+    ics_url: str = "",
+    datos_transferencia: str = "",
+    notas: str = "",
+    notificar_profesional: bool = True,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Envía confirmación/reagendamiento/cancelación al paciente y aviso opcional al profesional."""
+    esc = html.escape
+    prof_mostrar = _sanitizar_linea(nombre_profesional) or "Profesional Sincronía"
+    pac_mostrar = _sanitizar_linea(nombre_paciente) or "Paciente"
+    srv_mostrar = _sanitizar_linea(servicio) or "Sesión Profesional"
+    reply_prof = _sanitizar_linea(correo_profesional)
+    dest_pac = _sanitizar_linea(destinatario_paciente)
+
+    if evento == "cancelled":
+        titulo_pac = "Reserva cancelada"
+        subtitulo_pac = "Tu hora clínica ha sido liberada"
+        asunto_pac = f"Reserva cancelada ({fecha_texto} {hora_texto}) - {prof_mostrar}"
+        asunto_prof = f"Reserva online cancelada: {pac_mostrar} ({fecha_texto} {hora_texto})"
+    elif evento == "rescheduled":
+        titulo_pac = "Reserva reagendada"
+        subtitulo_pac = "Se actualizó el horario de tu sesión"
+        asunto_pac = f"Cita reagendada: {fecha_texto} {hora_texto} - {prof_mostrar}"
+        asunto_prof = f"Reserva online reagendada: {pac_mostrar} ({fecha_texto} {hora_texto})"
+    else:
+        titulo_pac = "Reserva confirmada"
+        subtitulo_pac = "Tu sesión quedó agendada correctamente"
+        asunto_pac = f"Cita confirmada: {fecha_texto} {hora_texto} - {prof_mostrar}"
+        asunto_prof = f"Nueva reserva online: {pac_mostrar} ({fecha_texto} {hora_texto})"
+
+    ok_pac = False
+    detalle_pac = ""
+    if dest_pac:
+        botones_html = ""
+        if evento != "cancelled":
+            links_cal = []
+            if google_calendar_url:
+                links_cal.append(
+                    f"<a href='{esc(google_calendar_url)}' style='display:inline-block;background:#8525DE;color:#FFFFFF;text-decoration:none;font-weight:700;padding:10px 16px;border-radius:10px;margin:4px 8px 4px 0;font-size:13px;'>Agregar a Google Calendar</a>"
+                )
+            if ics_url:
+                links_cal.append(
+                    f"<a href='{esc(ics_url)}' style='display:inline-block;background:#F3E8FF;color:#6B21A8;text-decoration:none;font-weight:700;padding:10px 16px;border-radius:10px;margin:4px 8px 4px 0;font-size:13px;'>Apple Calendar / .ics</a>"
+                )
+            if manage_url:
+                links_cal.append(
+                    f"<a href='{esc(manage_url)}' style='display:inline-block;background:#F8FAFC;color:#0F172A;border:1px solid #CBD5E1;text-decoration:none;font-weight:600;padding:9px 14px;border-radius:10px;margin:4px 0;font-size:13px;'>Reagendar o cancelar</a>"
+                )
+            if links_cal:
+                botones_html = f"<div style='margin-top:18px;'>{''.join(links_cal)}</div>"
+
+        transfer_html = ""
+        if datos_transferencia and evento != "cancelled":
+            transfer_html = (
+                "<div style='margin-top:16px;padding:12px 14px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:10px;font-size:13px;'>"
+                "<strong>Datos para transferencia bancaria (opcional según acuerdo con tu profesional):</strong><br>"
+                f"{esc(datos_transferencia).replace(chr(10), '<br>')}"
+                "</div>"
+            )
+
+        ubic_label = "Enlace de sesión Online" if modalidad == "Online" else "Dirección"
+        ubic_row = (
+            f"<tr><td style='padding:6px 0;color:#64748B;'>{ubic_label}</td><td style='padding:6px 0;font-weight:600;'>{esc(ubicacion_o_link)}</td></tr>"
+            if ubicacion_o_link and evento != "cancelled"
+            else ""
+        )
+        precio_row = (
+            f"<tr><td style='padding:6px 0;color:#64748B;'>Arancel referencial</td><td style='padding:6px 0;font-weight:600;'>${precio:,} CLP</td></tr>".replace(",", ".")
+            if precio > 0 and evento != "cancelled"
+            else ""
+        )
+        esp_txt = f" · {esc(especialidad)}" if especialidad else ""
+
+        cuerpo_html_pac = (
+            "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8FAFC;padding:24px;'>"
+            "<div style='max-width:580px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;overflow:hidden;'>"
+            "<div style='background:linear-gradient(135deg,#8525DE,#D94690);padding:20px 24px;color:#FFFFFF;'>"
+            f"<div style='font-size:12px;text-transform:uppercase;letter-spacing:0.8px;opacity:0.9;'>{esc(prof_mostrar)}{esp_txt}</div>"
+            f"<div style='font-size:20px;font-weight:800;margin-top:4px;'>{esc(titulo_pac)}</div>"
+            f"<div style='font-size:13px;opacity:0.92;margin-top:2px;'>{esc(subtitulo_pac)}</div>"
+            "</div>"
+            "<div style='padding:22px 24px;font-size:14px;line-height:1.6;color:#1E293B;'>"
+            f"<p style='margin-top:0;'>Hola <strong>{esc(pac_mostrar)}</strong>,</p>"
+            "<table style='width:100%;border-collapse:collapse;font-size:14px;'>"
+            f"<tr><td style='padding:6px 0;color:#64748B;width:150px;'>Prestación</td><td style='padding:6px 0;font-weight:600;'>{esc(srv_mostrar)}</td></tr>"
+            f"<tr><td style='padding:6px 0;color:#64748B;'>Fecha y hora</td><td style='padding:6px 0;font-weight:700;color:#6B21A8;'>{esc(fecha_texto)} · {esc(hora_texto)} hrs ({duracion_min} min)</td></tr>"
+            f"<tr><td style='padding:6px 0;color:#64748B;'>Modalidad</td><td style='padding:6px 0;font-weight:600;'>{esc(modalidad)}</td></tr>"
+            f"{ubic_row}{precio_row}"
+            "</table>"
+            f"{transfer_html}{botones_html}"
+            "</div>"
+            "<div style='padding:12px 24px;background:#F8FAFC;border-top:1px solid #E2E8F0;font-size:12px;color:#64748B;'>"
+            "Agenda gestionada con <strong>Sincronía Salud</strong>"
+            "</div></div></body></html>"
+        )
+        texto_lines = [
+            f"Hola {pac_mostrar},",
+            f"{titulo_pac}: {srv_mostrar} con {prof_mostrar}.",
+            f"Fecha y hora: {fecha_texto} a las {hora_texto} hrs ({duracion_min} min) - Modalidad: {modalidad}.",
+        ]
+        if ubicacion_o_link and evento != "cancelled":
+            texto_lines.append(f"{ubic_label}: {ubicacion_o_link}")
+        if datos_transferencia and evento != "cancelled":
+            texto_lines.append(f"\nDatos transferencia:\n{datos_transferencia}")
+        if manage_url and evento != "cancelled":
+            texto_lines.append(f"\nGestionar, reagendar o cancelar: {manage_url}")
+        ok_pac, detalle_pac = await _despachar_correo_simple(
+            destinatario=dest_pac,
+            asunto=_sanitizar_linea(asunto_pac),
+            cuerpo_texto="\n".join(texto_lines),
+            cuerpo_html=cuerpo_html_pac,
+            sender_name=prof_mostrar,
+            reply_to=reply_prof,
+            client=client,
+        )
+
+    if notificar_profesional and reply_prof and reply_prof.lower() != dest_pac.lower():
+        notas_row = f"<br><strong>Notas del paciente:</strong> {esc(notas)}" if notas else ""
+        cuerpo_prof_html = (
+            "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8FAFC;padding:24px;'>"
+            "<div style='max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;padding:22px 24px;font-size:14px;line-height:1.6;'>"
+            f"<h2 style='margin-top:0;color:#6B21A8;'>{esc(asunto_prof)}</h2>"
+            f"<p><strong>Paciente:</strong> {esc(pac_mostrar)}"
+            f"{f' (RUT {esc(rut_paciente)})' if rut_paciente else ''}<br>"
+            f"<strong>Correo:</strong> {esc(dest_pac) or 'No indicado'} · <strong>Teléfono:</strong> {esc(telefono_paciente) or 'No indicado'}<br>"
+            f"<strong>Servicio:</strong> {esc(srv_mostrar)} ({modalidad}, {duracion_min} min)<br>"
+            f"<strong>Fecha y hora:</strong> {esc(fecha_texto)} · {esc(hora_texto)} hrs{notas_row}</p>"
+            "<p style='color:#64748B;font-size:12px;margin-bottom:0;'>La cita ya fue agregada a tu agenda de Sincronía (Web, iPhone y Google Calendar si está conectado).</p>"
+            "</div></body></html>"
+        )
+        cuerpo_prof_txt = (
+            f"{asunto_prof}\n"
+            f"Paciente: {pac_mostrar} {f'(RUT {rut_paciente})' if rut_paciente else ''}\n"
+            f"Contacto: {dest_pac} | {telefono_paciente}\n"
+            f"Servicio: {srv_mostrar} ({modalidad}, {duracion_min} min)\n"
+            f"Horario: {fecha_texto} {hora_texto} hrs\n"
+            f"{f'Notas: {notas}' if notas else ''}"
+        )
+        try:
+            await _despachar_correo_simple(
+                destinatario=reply_prof,
+                asunto=_sanitizar_linea(asunto_prof),
+                cuerpo_texto=cuerpo_prof_txt,
+                cuerpo_html=cuerpo_prof_html,
+                sender_name="Sincronía Agenda Pública",
+                reply_to=dest_pac,
+                client=client,
+            )
+        except Exception as exc:
+            print(f"Fallo no bloqueante enviando aviso de reserva pública al profesional: {exc}", flush=True)
+
+    return ok_pac, detalle_pac

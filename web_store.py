@@ -14,6 +14,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from public_booking import (
+    BookingError,
+    build_default_booking_settings,
+    compute_available_slots,
+    generate_manage_token,
+    hash_manage_token,
+    normalize_booking_slug,
+    sanitize_booking_settings_payload,
+    suggest_booking_slug,
+    validate_slot_still_available,
+)
 from tenant_store import inicio_dia_chile, mascarar_rut, resolver_database_path
 
 
@@ -502,6 +513,58 @@ class WebStore:
                 PRIMARY KEY (user_id, source, external_id)
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS web_booking_settings (
+                user_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                slug TEXT NOT NULL DEFAULT '',
+                headline TEXT NOT NULL DEFAULT '',
+                bio TEXT NOT NULL DEFAULT '',
+                timezone TEXT NOT NULL DEFAULT 'America/Santiago',
+                modalities_json TEXT NOT NULL DEFAULT '["Online","Presencial"]',
+                services_json TEXT NOT NULL DEFAULT '[]',
+                weekly_schedule_json TEXT NOT NULL DEFAULT '{}',
+                buffer_minutes INTEGER NOT NULL DEFAULT 10,
+                slot_step_minutes INTEGER NOT NULL DEFAULT 30,
+                min_notice_hours INTEGER NOT NULL DEFAULT 2,
+                max_advance_days INTEGER NOT NULL DEFAULT 30,
+                cancel_notice_hours INTEGER NOT NULL DEFAULT 24,
+                require_rut INTEGER NOT NULL DEFAULT 1,
+                show_prices INTEGER NOT NULL DEFAULT 1,
+                show_transfer_details INTEGER NOT NULL DEFAULT 0,
+                notify_email INTEGER NOT NULL DEFAULT 1,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_web_booking_settings_slug
+            ON web_booking_settings (slug)
+            WHERE slug <> ''
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_public_bookings (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                appointment_id TEXT NOT NULL,
+                patient_id TEXT NOT NULL,
+                manage_token_hash TEXT NOT NULL UNIQUE,
+                service_id TEXT NOT NULL DEFAULT '',
+                service_name TEXT NOT NULL DEFAULT '',
+                precio INTEGER NOT NULL DEFAULT 0,
+                patient_name TEXT NOT NULL,
+                patient_rut TEXT NOT NULL DEFAULT '',
+                patient_email TEXT NOT NULL DEFAULT '',
+                patient_phone TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'confirmed',
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_web_public_bookings_user
+            ON web_public_bookings (user_id, created_at)
+            """,
         ]
         with self._tx() as conn:
             for stmt in statements:
@@ -542,6 +605,8 @@ class WebStore:
     def reset_for_tests(self) -> None:
         with self._tx() as conn:
             for table in (
+                "web_public_bookings",
+                "web_booking_settings",
                 "web_external_calendar_events",
                 "web_calendar_event_links",
                 "web_calendar_settings",
@@ -716,6 +781,8 @@ class WebStore:
             if not row:
                 return False
             for table in (
+                "web_public_bookings",
+                "web_booking_settings",
                 "web_external_calendar_events",
                 "web_calendar_event_links",
                 "web_calendar_settings",
@@ -2529,34 +2596,42 @@ class WebStore:
                     ),
                 )
 
+    def _list_external_calendar_events_tx(
+        self,
+        conn: Any,
+        user_id: str,
+        source: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        if source:
+            rows = self._fetchall(
+                conn,
+                "SELECT * FROM web_external_calendar_events WHERE user_id = ? AND source = ? ORDER BY start_iso ASC",
+                (user_id, source),
+            )
+        else:
+            rows = self._fetchall(
+                conn,
+                "SELECT * FROM web_external_calendar_events WHERE user_id = ? ORDER BY start_iso ASC",
+                (user_id,),
+            )
+        return [
+            {
+                "id": f"{r['source']}:{r['external_id']}",
+                "externalId": str(r["external_id"]),
+                "source": str(r["source"]),
+                "calendarId": str(r.get("calendar_id") or ""),
+                "calendarName": str(r.get("calendar_name") or ""),
+                "title": str(r.get("title") or "Ocupado"),
+                "start": str(r["start_iso"]),
+                "end": str(r["end_iso"]),
+                "allDay": bool(r.get("all_day", 0)),
+            }
+            for r in rows
+        ]
+
     def list_external_calendar_events(self, user_id: str, source: Optional[str] = None) -> list[dict[str, Any]]:
         with self._tx() as conn:
-            if source:
-                rows = self._fetchall(
-                    conn,
-                    "SELECT * FROM web_external_calendar_events WHERE user_id = ? AND source = ? ORDER BY start_iso ASC",
-                    (user_id, source),
-                )
-            else:
-                rows = self._fetchall(
-                    conn,
-                    "SELECT * FROM web_external_calendar_events WHERE user_id = ? ORDER BY start_iso ASC",
-                    (user_id,),
-                )
-            return [
-                {
-                    "id": f"{r['source']}:{r['external_id']}",
-                    "externalId": str(r["external_id"]),
-                    "source": str(r["source"]),
-                    "calendarId": str(r.get("calendar_id") or ""),
-                    "calendarName": str(r.get("calendar_name") or ""),
-                    "title": str(r.get("title") or "Ocupado"),
-                    "start": str(r["start_iso"]),
-                    "end": str(r["end_iso"]),
-                    "allDay": bool(r.get("all_day", 0)),
-                }
-                for r in rows
-            ]
+            return self._list_external_calendar_events_tx(conn, user_id, source)
 
     def get_admin_metrics(self, now_ts: Optional[float] = None, recent_limit: int = 30) -> dict[str, Any]:
         """Retorna métricas agregadas y enmascaradas de Cuenta Sincronía y datos sincronizados."""
@@ -2788,3 +2863,676 @@ class WebStore:
             },
             "cuentas_recientes": cuentas_recientes,
         }
+
+    # --- Agenda Pública (Nivel 1: reservas online sin intermediación de pagos) ---
+    def _lock_user_for_booking_tx(self, conn: Any, user_id: str) -> None:
+        if self.is_postgres:
+            self._exec(conn, "SELECT user_id FROM web_accounts WHERE user_id = ? FOR UPDATE", (user_id,))
+
+    def _get_profile_bundle_tx(self, conn: Any, user_id: str) -> dict[str, Any]:
+        row = self._ensure_profile_row(conn, user_id)
+        perfil = {**DEFAULT_PERFIL_PROFESIONAL, **json.loads(row["profile_json"])}
+        glosas = {**DEFAULT_GLOSAS_BOLETA, **json.loads(row["glosas_json"])}
+        plantillas = {**DEFAULT_PLANTILLAS_MENSAJES, **json.loads(row["plantillas_json"])}
+        return {"profesional": perfil, "glosasBoleta": glosas, "plantillasMensajes": plantillas}
+
+    def _list_appointments_tx(self, conn: Any, user_id: str) -> list[dict[str, Any]]:
+        rows = self._fetchall(
+            conn,
+            "SELECT * FROM web_appointments WHERE user_id = ? ORDER BY fecha DESC",
+            (user_id,),
+        )
+        return [self._row_to_appointment(r) for r in rows]
+
+    def _list_blocks_tx(self, conn: Any, user_id: str) -> list[dict[str, Any]]:
+        rows = self._fetchall(
+            conn,
+            "SELECT * FROM web_agenda_blocks WHERE user_id = ? ORDER BY fecha_inicio ASC",
+            (user_id,),
+        )
+        return [self._row_to_block(r) for r in rows]
+
+    def _serialize_booking_settings_row(
+        self,
+        row: Optional[dict[str, Any]],
+        user_id: str,
+        profile: dict[str, Any],
+        email: str,
+    ) -> dict[str, Any]:
+        defaults = build_default_booking_settings(user_id, profile, email)
+        if row is None:
+            return defaults
+
+        def _load_json(raw_val: Any, fallback: Any) -> Any:
+            try:
+                parsed = json.loads(str(raw_val or ""))
+                return parsed if isinstance(parsed, type(fallback)) else fallback
+            except ValueError:
+                return fallback
+
+        modalities = [m for m in _load_json(row.get("modalities_json"), []) if m in ("Online", "Presencial")]
+        services = _load_json(row.get("services_json"), [])
+        schedule = _load_json(row.get("weekly_schedule_json"), {})
+        return {
+            "enabled": bool(row.get("enabled", 0)),
+            "slug": str(row.get("slug") or ""),
+            "suggestedSlug": defaults["suggestedSlug"],
+            "headline": str(row.get("headline") or "") or defaults["headline"],
+            "bio": str(row.get("bio") or ""),
+            "timezone": str(row.get("timezone") or defaults["timezone"]),
+            "modalities": modalities or defaults["modalities"],
+            "services": services or defaults["services"],
+            "weeklySchedule": schedule if isinstance(schedule, dict) and schedule else defaults["weeklySchedule"],
+            "bufferMinutes": int(row.get("buffer_minutes") if row.get("buffer_minutes") is not None else 10),
+            "slotStepMinutes": int(row.get("slot_step_minutes") if row.get("slot_step_minutes") is not None else 30),
+            "minNoticeHours": int(row.get("min_notice_hours") if row.get("min_notice_hours") is not None else 2),
+            "maxAdvanceDays": int(row.get("max_advance_days") if row.get("max_advance_days") is not None else 30),
+            "cancelNoticeHours": int(row.get("cancel_notice_hours") if row.get("cancel_notice_hours") is not None else 24),
+            "requireRut": bool(row.get("require_rut", 1)),
+            "showPrices": bool(row.get("show_prices", 1)),
+            "showTransferDetails": bool(row.get("show_transfer_details", 0)),
+            "notifyEmail": bool(row.get("notify_email", 1)),
+            "updatedAt": float(row["updated_at"]) if row.get("updated_at") is not None else None,
+        }
+
+    def get_booking_settings(self, user_id: str) -> dict[str, Any]:
+        with self._tx() as conn:
+            acc = self._fetchone(conn, "SELECT email FROM web_accounts WHERE user_id = ?", (user_id,))
+            email = str((acc or {}).get("email") or "")
+            profile = self._get_profile_bundle_tx(conn, user_id)
+            row = self._fetchone(conn, "SELECT * FROM web_booking_settings WHERE user_id = ?", (user_id,))
+            return self._serialize_booking_settings_row(row, user_id, profile, email)
+
+    def is_booking_slug_available(self, user_id: str, raw_slug: str) -> tuple[bool, str, str]:
+        try:
+            slug = normalize_booking_slug(raw_slug)
+        except BookingError as exc:
+            return False, "", exc.message
+        with self._tx() as conn:
+            holder = self._fetchone(
+                conn,
+                "SELECT user_id FROM web_booking_settings WHERE slug = ? AND user_id <> ?",
+                (slug, user_id),
+            )
+            if holder:
+                return False, slug, f"El enlace '/{slug}' ya está siendo utilizado por otro profesional."
+            return True, slug, "Enlace disponible."
+
+    def update_booking_settings(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
+        with self._tx() as conn:
+            acc = self._fetchone(conn, "SELECT email FROM web_accounts WHERE user_id = ?", (user_id,))
+            if not acc:
+                raise BookingError(404, "Cuenta no encontrada.")
+            email = str(acc.get("email") or "")
+            profile = self._get_profile_bundle_tx(conn, user_id)
+            existing_row = self._fetchone(conn, "SELECT * FROM web_booking_settings WHERE user_id = ?", (user_id,))
+            current = self._serialize_booking_settings_row(existing_row, user_id, profile, email)
+            cleaned = sanitize_booking_settings_payload(payload, profile, current=current)
+
+            if cleaned["slug"]:
+                holder = self._fetchone(
+                    conn,
+                    "SELECT user_id FROM web_booking_settings WHERE slug = ? AND user_id <> ?",
+                    (cleaned["slug"], user_id),
+                )
+                if holder:
+                    raise BookingError(409, f"El enlace '/{cleaned['slug']}' ya está en uso. Prueba con otra variación.")
+
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_booking_settings (
+                    user_id, enabled, slug, headline, bio, timezone, modalities_json,
+                    services_json, weekly_schedule_json, buffer_minutes, slot_step_minutes,
+                    min_notice_hours, max_advance_days, cancel_notice_hours,
+                    require_rut, show_prices, show_transfer_details, notify_email, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    slug = excluded.slug,
+                    headline = excluded.headline,
+                    bio = excluded.bio,
+                    timezone = excluded.timezone,
+                    modalities_json = excluded.modalities_json,
+                    services_json = excluded.services_json,
+                    weekly_schedule_json = excluded.weekly_schedule_json,
+                    buffer_minutes = excluded.buffer_minutes,
+                    slot_step_minutes = excluded.slot_step_minutes,
+                    min_notice_hours = excluded.min_notice_hours,
+                    max_advance_days = excluded.max_advance_days,
+                    cancel_notice_hours = excluded.cancel_notice_hours,
+                    require_rut = excluded.require_rut,
+                    show_prices = excluded.show_prices,
+                    show_transfer_details = excluded.show_transfer_details,
+                    notify_email = excluded.notify_email,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    user_id,
+                    1 if cleaned["enabled"] else 0,
+                    cleaned["slug"],
+                    cleaned["headline"],
+                    cleaned["bio"],
+                    cleaned["timezone"],
+                    json.dumps(cleaned["modalities"]),
+                    json.dumps(cleaned["services"]),
+                    json.dumps(cleaned["weeklySchedule"]),
+                    int(cleaned["bufferMinutes"]),
+                    int(cleaned["slotStepMinutes"]),
+                    int(cleaned["minNoticeHours"]),
+                    int(cleaned["maxAdvanceDays"]),
+                    int(cleaned["cancelNoticeHours"]),
+                    1 if cleaned["requireRut"] else 0,
+                    1 if cleaned["showPrices"] else 0,
+                    1 if cleaned["showTransferDetails"] else 0,
+                    1 if cleaned["notifyEmail"] else 0,
+                    now,
+                ),
+            )
+            saved = self._fetchone(conn, "SELECT * FROM web_booking_settings WHERE user_id = ?", (user_id,))
+            return self._serialize_booking_settings_row(saved, user_id, profile, email)
+
+    def _row_to_public_booking(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "appointmentId": row["appointment_id"],
+            "patientId": row["patient_id"],
+            "serviceId": row["service_id"],
+            "serviceName": row["service_name"],
+            "precio": int(row["precio"]),
+            "patientName": row["patient_name"],
+            "patientRut": row["patient_rut"],
+            "patientEmail": row["patient_email"],
+            "patientPhone": row["patient_phone"],
+            "notes": row["notes"],
+            "status": row["status"],
+            "createdAt": float(row["created_at"]),
+            "updatedAt": float(row["updated_at"]),
+        }
+
+    def list_public_bookings(self, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        clamped = max(1, min(int(limit), 200))
+        with self._tx() as conn:
+            rows = self._fetchall(
+                conn,
+                f"SELECT * FROM web_public_bookings WHERE user_id = ? ORDER BY created_at DESC LIMIT {clamped}",
+                (user_id,),
+            )
+            appts = {a["id"]: a for a in self._list_appointments_tx(conn, user_id)}
+            items = []
+            for r in rows:
+                item = self._row_to_public_booking(r)
+                appt = appts.get(item["appointmentId"])
+                if appt:
+                    item["fecha"] = appt["fecha"]
+                    item["duracion"] = appt["duracion"]
+                    item["modalidad"] = appt["modalidad"]
+                    item["appointmentEstado"] = appt["estado"]
+                items.append(item)
+            return items
+
+    def _resolve_public_slug_tx(self, conn: Any, slug: str) -> tuple[str, dict[str, Any], dict[str, Any], str]:
+        try:
+            clean_slug = normalize_booking_slug(slug)
+        except BookingError as exc:
+            raise BookingError(404, "Esta agenda pública no existe.") from exc
+
+        row = self._fetchone(conn, "SELECT * FROM web_booking_settings WHERE slug = ?", (clean_slug,))
+        if not row or not bool(row.get("enabled", 0)):
+            raise BookingError(404, "Esta agenda pública no se encuentra activa o no existe.")
+        user_id = str(row["user_id"])
+        acc = self._fetchone(conn, "SELECT email, full_name FROM web_accounts WHERE user_id = ?", (user_id,))
+        if not acc:
+            raise BookingError(404, "Profesional no encontrado.")
+        email = str(acc.get("email") or "")
+        profile = self._get_profile_bundle_tx(conn, user_id)
+        if not str(profile["profesional"].get("nombre") or "").strip():
+            profile["profesional"]["nombre"] = str(acc.get("full_name") or "").strip() or "Profesional Sincronía"
+        settings = self._serialize_booking_settings_row(row, user_id, profile, email)
+        return user_id, settings, profile, email
+
+    def get_public_booking_page_data(self, slug: str) -> dict[str, Any]:
+        with self._tx() as conn:
+            user_id, settings, profile, account_email = self._resolve_public_slug_tx(conn, slug)
+            prof = profile["profesional"]
+            has_bank = bool(str(prof.get("nombreBanco") or "").strip() and str(prof.get("numeroCuenta") or "").strip())
+            return {
+                "slug": settings["slug"],
+                "timezone": settings["timezone"],
+                "professional": {
+                    "nombre": prof.get("nombre") or "Profesional Sincronía",
+                    "profesion": prof.get("profesion") or "",
+                    "headline": settings["headline"] or prof.get("profesion") or "",
+                    "bio": settings["bio"],
+                    "fotoDataBase64": prof.get("fotoDataBase64") or "",
+                    "direccionConsulta": prof.get("direccionConsulta") or "" if "Presencial" in settings["modalities"] else "",
+                    "hasOnline": "Online" in settings["modalities"],
+                    "hasPresencial": "Presencial" in settings["modalities"],
+                    "instagram": prof.get("instagram") or "",
+                    "hasTransferDetails": bool(settings["showTransferDetails"] and has_bank),
+                },
+                "modalities": settings["modalities"],
+                "services": settings["services"],
+                "bufferMinutes": settings["bufferMinutes"],
+                "minNoticeHours": settings["minNoticeHours"],
+                "maxAdvanceDays": settings["maxAdvanceDays"],
+                "cancelNoticeHours": settings["cancelNoticeHours"],
+                "requireRut": settings["requireRut"],
+                "showPrices": settings["showPrices"],
+                "_ownerUserId": user_id,
+                "_accountEmail": account_email,
+            }
+
+    def get_public_availability(
+        self,
+        slug: str,
+        *,
+        service_id: Optional[str] = None,
+        modality: Optional[str] = None,
+        start_date_str: Optional[str] = None,
+        days: int = 7,
+        now_ts: Optional[float] = None,
+        exclude_appointment_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._tx() as conn:
+            user_id, settings, _, _ = self._resolve_public_slug_tx(conn, slug)
+            appts = self._list_appointments_tx(conn, user_id)
+            blocks = self._list_blocks_tx(conn, user_id)
+            ext_events = self._list_external_calendar_events_tx(conn, user_id)
+            return compute_available_slots(
+                settings,
+                appts,
+                blocks,
+                ext_events,
+                service_id=service_id,
+                modality=modality,
+                start_date_str=start_date_str,
+                days=days,
+                now_ts=now_ts,
+                exclude_appointment_id=exclude_appointment_id,
+            )
+
+    def _find_or_create_patient_tx(
+        self,
+        conn: Any,
+        user_id: str,
+        *,
+        nombre: str,
+        rut: str,
+        correo: str,
+        telefono: str,
+        modalidad: str,
+        valor_sesion: int,
+        is_minor: bool,
+        guardian_name: str,
+        guardian_phone: str,
+        now: float,
+    ) -> dict[str, Any]:
+        clean_rut_norm = re.sub(r"[^0-9kK]", "", rut or "").upper()
+        clean_email_norm = (correo or "").strip().lower()
+        rows = self._fetchall(conn, "SELECT * FROM web_patients WHERE user_id = ?", (user_id,))
+
+        matched: Optional[dict[str, Any]] = None
+        if clean_rut_norm:
+            for row in rows:
+                row_rut_norm = re.sub(r"[^0-9kK]", "", str(row.get("rut") or "")).upper()
+                if row_rut_norm and row_rut_norm == clean_rut_norm:
+                    matched = row
+                    break
+        if matched is None and clean_email_norm:
+            for row in rows:
+                if str(row.get("correo") or "").strip().lower() == clean_email_norm:
+                    matched = row
+                    break
+
+        if matched is not None:
+            existing_data = self._row_to_patient(matched)
+            merged = dict(existing_data)
+            if not str(merged.get("rut") or "").strip() and rut:
+                merged["rut"] = rut
+            if not str(merged.get("correo") or "").strip() and correo:
+                merged["correo"] = correo
+            if not str(merged.get("telefono") or "").strip() and telefono:
+                merged["telefono"] = telefono
+            if is_minor:
+                if not str(merged.get("adultoResponsable") or "").strip() and guardian_name:
+                    merged["adultoResponsable"] = guardian_name
+                if not str(merged.get("telefonoApoderado") or "").strip() and guardian_phone:
+                    merged["telefonoApoderado"] = guardian_phone
+            merged["esActivo"] = True
+            return self._upsert_patient_tx(conn, user_id, merged, existing_data["id"], now, existing=matched)
+
+        new_pid = str(uuid.uuid4()).upper()
+        now_iso = datetime.fromtimestamp(now, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        return self._upsert_patient_tx(
+            conn,
+            user_id,
+            {
+                "id": new_pid,
+                "nombre": nombre,
+                "rut": rut,
+                "direccion": "",
+                "adultoResponsable": guardian_name if is_minor else "",
+                "telefono": telefono,
+                "correo": correo,
+                "valorSesion": max(0, int(valor_sesion or 35000)),
+                "modalidad": modalidad,
+                "fechaRegistro": now_iso,
+                "fechaPrimeraSesion": now_iso,
+                "esActivo": True,
+                "esMenorDeEdad": bool(is_minor),
+                "parentescoApoderado": "Apoderado" if is_minor else "Madre",
+                "telefonoApoderado": guardian_phone if is_minor else "",
+                "boletaAOtro": False,
+                "nombreBoleta": "",
+                "rutBoleta": "",
+                "correoBoleta": "",
+            },
+            new_pid,
+            now,
+            existing=None,
+        )
+
+    def create_public_booking(
+        self,
+        slug: str,
+        *,
+        start_iso: str,
+        service_id: Optional[str],
+        modality: Optional[str],
+        patient_name: str,
+        patient_rut: str,
+        patient_email: str,
+        patient_phone: str,
+        notes: str = "",
+        is_minor: bool = False,
+        guardian_name: str = "",
+        guardian_phone: str = "",
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            user_id, settings, profile, account_email = self._resolve_public_slug_tx(conn, slug)
+            self._lock_user_for_booking_tx(conn, user_id)
+
+            appts = self._list_appointments_tx(conn, user_id)
+            blocks = self._list_blocks_tx(conn, user_id)
+            ext_events = self._list_external_calendar_events_tx(conn, user_id)
+
+            canonical_iso, service, final_modality = validate_slot_still_available(
+                settings,
+                appts,
+                blocks,
+                ext_events,
+                start_iso=start_iso,
+                service_id=service_id,
+                modality=modality,
+                now_ts=now,
+            )
+
+            patient = self._find_or_create_patient_tx(
+                conn,
+                user_id,
+                nombre=patient_name.strip(),
+                rut=patient_rut.strip(),
+                correo=patient_email.strip(),
+                telefono=patient_phone.strip(),
+                modalidad=final_modality,
+                valor_sesion=int(service.get("precio") or 35000),
+                is_minor=is_minor,
+                guardian_name=guardian_name.strip(),
+                guardian_phone=guardian_phone.strip(),
+                now=now,
+            )
+
+            prof = profile["profesional"]
+            link_reunion = str(prof.get("linkReunionVirtual") or "").strip() if final_modality == "Online" else ""
+            service_name = str(service.get("nombre") or "Sesión").strip()
+            note_lines = [f"[Reserva online] {service_name}"]
+            if notes.strip():
+                note_lines.append(notes.strip())
+
+            aid = str(uuid.uuid4()).upper()
+            appt = self._upsert_appointment_tx(
+                conn,
+                user_id,
+                {
+                    "id": aid,
+                    "pacienteID": patient["id"],
+                    "nombrePaciente": patient["nombre"],
+                    "fecha": canonical_iso,
+                    "duracion": int(service.get("duracion") or 50),
+                    "modalidad": final_modality,
+                    "estado": "Agendada",
+                    "notas": "\n".join(note_lines)[:500],
+                    "linkReunion": link_reunion,
+                },
+                aid,
+                now,
+                existing=None,
+            )
+
+            raw_token = generate_manage_token()
+            token_hash = hash_manage_token(raw_token)
+            bid = str(uuid.uuid4()).upper()
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_public_bookings (
+                    id, user_id, appointment_id, patient_id, manage_token_hash,
+                    service_id, service_name, precio, patient_name, patient_rut,
+                    patient_email, patient_phone, notes, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?)
+                """,
+                (
+                    bid,
+                    user_id,
+                    appt["id"],
+                    patient["id"],
+                    token_hash,
+                    str(service.get("id") or ""),
+                    service_name,
+                    int(service.get("precio") or 0),
+                    patient["nombre"],
+                    patient_rut.strip(),
+                    patient_email.strip(),
+                    patient_phone.strip(),
+                    notes.strip()[:500],
+                    now,
+                    now,
+                ),
+            )
+            booking_row = self._fetchone(conn, "SELECT * FROM web_public_bookings WHERE id = ?", (bid,))
+            assert booking_row is not None
+            return {
+                "ownerUserId": user_id,
+                "accountEmail": account_email,
+                "settings": settings,
+                "profile": profile,
+                "patient": patient,
+                "appointment": appt,
+                "booking": self._row_to_public_booking(booking_row),
+                "manageToken": raw_token,
+            }
+
+    def _load_booking_for_manage_tx(
+        self,
+        conn: Any,
+        slug: str,
+        raw_token: str,
+    ) -> tuple[str, dict[str, Any], dict[str, Any], str, dict[str, Any], dict[str, Any]]:
+        user_id, settings, profile, account_email = self._resolve_public_slug_tx(conn, slug)
+        token_hash = hash_manage_token(raw_token)
+        booking_row = self._fetchone(
+            conn,
+            "SELECT * FROM web_public_bookings WHERE user_id = ? AND manage_token_hash = ?",
+            (user_id, token_hash),
+        )
+        if not booking_row:
+            raise BookingError(404, "Enlace de reserva inválido o expirado.")
+        appt_row = self._fetchone(
+            conn,
+            "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?",
+            (user_id, booking_row["appointment_id"]),
+        )
+        if not appt_row:
+            raise BookingError(404, "La cita asociada ya no existe en la agenda.")
+        return (
+            user_id,
+            settings,
+            profile,
+            account_email,
+            self._row_to_public_booking(booking_row),
+            self._row_to_appointment(appt_row),
+        )
+
+    def _check_manage_allowed(self, settings: dict[str, Any], booking: dict[str, Any], appt: dict[str, Any], now: float) -> tuple[bool, str]:
+        if booking["status"] == "cancelled" or appt["estado"] == "Cancelada":
+            return False, "Esta reserva ya fue cancelada."
+        if appt["estado"] == "Realizada":
+            return False, "Esta sesión ya figura como realizada."
+        appt_ts = parse_iso_timestamp(appt["fecha"])
+        if appt_ts <= now:
+            return False, "La hora de esta sesión ya pasó."
+        notice_h = int(settings.get("cancelNoticeHours") if settings.get("cancelNoticeHours") is not None else 24)
+        if notice_h < 0:
+            return False, "El profesional no permite cambios online para esta reserva; contáctalo directamente."
+        if notice_h > 0 and (appt_ts - now) < notice_h * 3600.0:
+            return False, f"Las modificaciones online deben hacerse con al menos {notice_h} hora(s) de anticipación."
+        return True, ""
+
+    def get_public_booking_by_token(self, slug: str, raw_token: str, now_ts: Optional[float] = None) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            user_id, settings, profile, account_email, booking, appt = self._load_booking_for_manage_tx(conn, slug, raw_token)
+            can_modify, reason = self._check_manage_allowed(settings, booking, appt, now)
+            return {
+                "ownerUserId": user_id,
+                "accountEmail": account_email,
+                "settings": settings,
+                "profile": profile,
+                "booking": booking,
+                "appointment": appt,
+                "canModify": can_modify,
+                "modifyDisabledReason": reason,
+            }
+
+    def reschedule_public_booking(
+        self,
+        slug: str,
+        raw_token: str,
+        *,
+        new_start_iso: str,
+        modality: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            user_id, settings, profile, account_email, booking, appt = self._load_booking_for_manage_tx(conn, slug, raw_token)
+            self._lock_user_for_booking_tx(conn, user_id)
+
+            can_modify, reason = self._check_manage_allowed(settings, booking, appt, now)
+            if not can_modify:
+                raise BookingError(409, reason)
+
+            appts = self._list_appointments_tx(conn, user_id)
+            blocks = self._list_blocks_tx(conn, user_id)
+            ext_events = self._list_external_calendar_events_tx(conn, user_id)
+
+            canonical_iso, service, final_modality = validate_slot_still_available(
+                settings,
+                appts,
+                blocks,
+                ext_events,
+                start_iso=new_start_iso,
+                service_id=booking.get("serviceId") or None,
+                modality=modality or appt.get("modalidad"),
+                now_ts=now,
+                exclude_appointment_id=appt["id"],
+            )
+
+            prof = profile["profesional"]
+            link_reunion = str(prof.get("linkReunionVirtual") or "").strip() if final_modality == "Online" else ""
+            appt_row = self._fetchone(
+                conn,
+                "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?",
+                (user_id, appt["id"]),
+            )
+            updated_appt = self._upsert_appointment_tx(
+                conn,
+                user_id,
+                {
+                    **appt,
+                    "fecha": canonical_iso,
+                    "duracion": int(service.get("duracion") or appt["duracion"]),
+                    "modalidad": final_modality,
+                    "linkReunion": link_reunion,
+                },
+                appt["id"],
+                now,
+                existing=appt_row,
+            )
+            self._exec(
+                conn,
+                "UPDATE web_public_bookings SET status = 'rescheduled', updated_at = ? WHERE id = ?",
+                (now, booking["id"]),
+            )
+            updated_row = self._fetchone(conn, "SELECT * FROM web_public_bookings WHERE id = ?", (booking["id"],))
+            assert updated_row is not None
+            return {
+                "ownerUserId": user_id,
+                "accountEmail": account_email,
+                "settings": settings,
+                "profile": profile,
+                "booking": self._row_to_public_booking(updated_row),
+                "appointment": updated_appt,
+            }
+
+    def cancel_public_booking(
+        self,
+        slug: str,
+        raw_token: str,
+        *,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            user_id, settings, profile, account_email, booking, appt = self._load_booking_for_manage_tx(conn, slug, raw_token)
+            self._lock_user_for_booking_tx(conn, user_id)
+
+            can_modify, reason = self._check_manage_allowed(settings, booking, appt, now)
+            if not can_modify:
+                raise BookingError(409, reason)
+
+            appt_row = self._fetchone(
+                conn,
+                "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?",
+                (user_id, appt["id"]),
+            )
+            updated_appt = self._upsert_appointment_tx(
+                conn,
+                user_id,
+                {
+                    **appt,
+                    "estado": "Cancelada",
+                },
+                appt["id"],
+                now,
+                existing=appt_row,
+            )
+            self._exec(
+                conn,
+                "UPDATE web_public_bookings SET status = 'cancelled', updated_at = ? WHERE id = ?",
+                (now, booking["id"]),
+            )
+            updated_row = self._fetchone(conn, "SELECT * FROM web_public_bookings WHERE id = ?", (booking["id"],))
+            assert updated_row is not None
+            return {
+                "ownerUserId": user_id,
+                "accountEmail": account_email,
+                "settings": settings,
+                "profile": profile,
+                "booking": self._row_to_public_booking(updated_row),
+                "appointment": updated_appt,
+            }

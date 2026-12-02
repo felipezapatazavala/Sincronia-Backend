@@ -33,10 +33,21 @@ from calendar_sync import (
     verify_google_oauth_state,
 )
 
-from email_service import enviar_boleta_por_correo, enviar_codigo_acceso_email, enviar_mensaje_paciente_email
+from email_service import (
+    enviar_boleta_por_correo,
+    enviar_codigo_acceso_email,
+    enviar_mensaje_paciente_email,
+    enviar_notificacion_reserva_publica,
+)
 from google_play_billing import GooglePlayBillingError, verify_and_acknowledge_subscription
+from public_booking import (
+    BookingError,
+    build_google_calendar_patient_url,
+    build_patient_booking_ics,
+    format_local_datetime_es,
+)
 from rate_limiter import SlidingWindowRateLimiter, exigir_rate_limit, extraer_ip_cliente, headers_rate_limit
-from rut_utils import calcular_montos_bhe, calcular_montos_tributarios, es_rut_valido, formatear_rut_api
+from rut_utils import calcular_montos_bhe, calcular_montos_tributarios, es_rut_valido, formatear_rut_api, formatear_rut_visual
 from security import (
     AuthenticatedPrincipal,
     autenticar_admin,
@@ -306,6 +317,51 @@ class EmitWebBHERequest(BaseModel):
     tipoDocumento: Optional[Literal["bhe", "eboleta_exenta", "eboleta_afecta"]] = None
     tipoRetencion: Optional[Literal["emisor", "receptor", "sin_retencion"]] = None
     rutLogin: Optional[str] = Field(default=None, max_length=32)
+
+
+class BookingSettingsUpdateRequest(BaseModel):
+    enabled: Optional[bool] = None
+    slug: Optional[str] = Field(default=None, max_length=64)
+    headline: Optional[str] = Field(default=None, max_length=160)
+    bio: Optional[str] = Field(default=None, max_length=800)
+    timezone: Optional[str] = Field(default=None, max_length=64)
+    modalities: Optional[list[str]] = None
+    services: Optional[list[dict[str, Any]]] = None
+    weeklySchedule: Optional[dict[str, Any]] = None
+    bufferMinutes: Optional[int] = Field(default=None, ge=0, le=60)
+    slotStepMinutes: Optional[int] = Field(default=None, ge=15, le=120)
+    minNoticeHours: Optional[int] = Field(default=None, ge=0, le=168)
+    maxAdvanceDays: Optional[int] = Field(default=None, ge=1, le=120)
+    cancelNoticeHours: Optional[int] = Field(default=None, ge=-1, le=168)
+    requireRut: Optional[bool] = None
+    showPrices: Optional[bool] = None
+    showTransferDetails: Optional[bool] = None
+    notifyEmail: Optional[bool] = None
+
+
+class PublicBookAppointmentRequest(BaseModel):
+    startIso: str = Field(min_length=10, max_length=64)
+    serviceId: Optional[str] = Field(default=None, max_length=48)
+    modality: Optional[Literal["Online", "Presencial"]] = None
+    patientName: str = Field(min_length=2, max_length=120)
+    patientRut: str = Field(default="", max_length=32)
+    patientEmail: str = Field(min_length=5, max_length=254)
+    patientPhone: str = Field(min_length=6, max_length=32)
+    notes: str = Field(default="", max_length=500)
+    isMinor: bool = False
+    guardianName: str = Field(default="", max_length=120)
+    guardianPhone: str = Field(default="", max_length=32)
+    website: str = Field(default="", max_length=200)
+
+
+class PublicRescheduleRequest(BaseModel):
+    token: str = Field(min_length=12, max_length=128)
+    newStartIso: str = Field(min_length=10, max_length=64)
+    modality: Optional[Literal["Online", "Presencial"]] = None
+
+
+class PublicCancelRequest(BaseModel):
+    token: str = Field(min_length=12, max_length=128)
 
 
 class AnnulWebBHERequest(BaseModel):
@@ -2647,5 +2703,495 @@ def build_web_router(
         web_store = get_web_store()
         web_store.clear_google_calendar_connection(account.user_id)
         return _serialize_calendar_status(web_store, account.user_id, request=request)
+
+    # --- Agenda Pública (Nivel 1: auto-agendamiento para pacientes sin intermediación de pagos) ---
+    def _booking_public_url(slug: str, request: Optional[Request] = None) -> str:
+        clean = (slug or "").strip()
+        if not clean:
+            return ""
+        return f"{_calendar_public_base_url(request)}/agendar/{clean}"
+
+    def _serialize_clinician_booking_settings(
+        settings: dict[str, Any],
+        request: Optional[Request] = None,
+    ) -> dict[str, Any]:
+        slug = str(settings.get("slug") or "").strip()
+        return {
+            **settings,
+            "publicUrl": _booking_public_url(slug, request=request),
+            "suggestedPublicUrl": _booking_public_url(str(settings.get("suggestedSlug") or ""), request=request),
+        }
+
+    def _format_transfer_details(prof: dict[str, Any]) -> str:
+        banco = str(prof.get("nombreBanco") or "").strip()
+        cuenta = str(prof.get("numeroCuenta") or "").strip()
+        if not (banco and cuenta):
+            return ""
+        lines = [
+            f"Titular: {str(prof.get('titularCuenta') or prof.get('nombre') or '').strip()}",
+            f"RUT: {str(prof.get('rutBanco') or '').strip()}",
+            f"Banco: {banco}",
+            f"Tipo de cuenta: {str(prof.get('tipoCuenta') or 'Cuenta Corriente').strip()}",
+            f"N° de cuenta: {cuenta}",
+        ]
+        correo = str(prof.get("correo") or "").strip()
+        if correo:
+            lines.append(f"Correo comprobante: {correo}")
+        return "\n".join(line for line in lines if not line.endswith(": "))
+
+    def _serialize_public_confirmation(
+        *,
+        result: dict[str, Any],
+        slug: str,
+        raw_token: str,
+        request: Optional[Request] = None,
+        can_modify: Optional[bool] = None,
+        modify_disabled_reason: str = "",
+    ) -> dict[str, Any]:
+        settings = result["settings"]
+        prof = result["profile"]["profesional"]
+        appt = result["appointment"]
+        booking = result["booking"]
+        base_url = _calendar_public_base_url(request)
+        tz_name = str(settings.get("timezone") or "America/Santiago")
+        fecha_txt, hora_txt = format_local_datetime_es(appt["fecha"], tz_name)
+        mod = appt["modalidad"]
+        ubic = (
+            str(appt.get("linkReunion") or prof.get("linkReunionVirtual") or "").strip()
+            if mod == "Online"
+            else str(prof.get("direccionConsulta") or "").strip()
+        )
+        token_q = quote(raw_token, safe="")
+        slug_q = quote(slug, safe="")
+        manage_url = f"{base_url}/agendar/{slug_q}?token={token_q}"
+        ics_url = f"{base_url}/api/v1/web/public/booking/{slug_q}/ics?token={token_q}"
+        google_url = build_google_calendar_patient_url(appt, prof, booking.get("serviceName") or "")
+        transfer_txt = (
+            _format_transfer_details(prof)
+            if settings.get("showTransferDetails") and booking["status"] != "cancelled"
+            else ""
+        )
+        return {
+            "ok": True,
+            "slug": slug,
+            "timezone": tz_name,
+            "booking": booking,
+            "appointment": {
+                "id": appt["id"],
+                "fecha": appt["fecha"],
+                "fechaTexto": fecha_txt,
+                "horaTexto": hora_txt,
+                "duracion": appt["duracion"],
+                "modalidad": mod,
+                "estado": appt["estado"],
+                "ubicacionOEnlace": ubic if booking["status"] != "cancelled" else "",
+            },
+            "professional": {
+                "nombre": str(prof.get("nombre") or "Profesional Sincronía"),
+                "profesion": str(prof.get("profesion") or ""),
+                "headline": str(settings.get("headline") or prof.get("profesion") or ""),
+                "direccionConsulta": str(prof.get("direccionConsulta") or "") if mod == "Presencial" else "",
+                "telefono": str(prof.get("telefono") or ""),
+            },
+            "cancelNoticeHours": int(settings.get("cancelNoticeHours") if settings.get("cancelNoticeHours") is not None else 24),
+            "canModify": can_modify if can_modify is not None else (booking["status"] != "cancelled"),
+            "modifyDisabledReason": modify_disabled_reason,
+            "manageToken": raw_token,
+            "manageUrl": manage_url,
+            "icsDownloadUrl": ics_url,
+            "googleCalendarUrl": google_url,
+            "transferDetails": transfer_txt,
+        }
+
+    def _dispatch_booking_side_effects(
+        *,
+        background_tasks: BackgroundTasks,
+        web_store: WebStore,
+        evento: str,
+        result: dict[str, Any],
+        confirmation: dict[str, Any],
+    ) -> None:
+        owner_user_id = result["ownerUserId"]
+        prof = result["profile"]["profesional"]
+        settings = result["settings"]
+        booking = result["booking"]
+        appt_info = confirmation["appointment"]
+        prof_email = str(prof.get("correo") or result.get("accountEmail") or "").strip()
+
+        background_tasks.add_task(sync_user_google_calendar, web_store, owner_user_id)
+        background_tasks.add_task(
+            enviar_notificacion_reserva_publica,
+            evento=evento,
+            destinatario_paciente=booking.get("patientEmail") or "",
+            correo_profesional=prof_email,
+            nombre_profesional=str(prof.get("nombre") or "Profesional Sincronía"),
+            especialidad=str(prof.get("profesion") or ""),
+            nombre_paciente=booking.get("patientName") or "Paciente",
+            rut_paciente=booking.get("patientRut") or "",
+            telefono_paciente=booking.get("patientPhone") or "",
+            servicio=booking.get("serviceName") or "Sesión Profesional",
+            precio=int(booking.get("precio") or 0) if settings.get("showPrices", True) else 0,
+            fecha_texto=appt_info["fechaTexto"],
+            hora_texto=appt_info["horaTexto"],
+            duracion_min=int(appt_info["duracion"]),
+            modalidad=appt_info["modalidad"],
+            ubicacion_o_link=appt_info["ubicacionOEnlace"],
+            manage_url=confirmation["manageUrl"],
+            google_calendar_url=confirmation["googleCalendarUrl"],
+            ics_url=confirmation["icsDownloadUrl"],
+            datos_transferencia=confirmation["transferDetails"],
+            notas=booking.get("notes") or "",
+            notificar_profesional=bool(settings.get("notifyEmail", True)),
+        )
+
+    @router.get("/booking/settings")
+    async def get_web_booking_settings(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        settings = web_store.get_booking_settings(account.user_id)
+        bookings = web_store.list_public_bookings(account.user_id, limit=30)
+        return {
+            **_serialize_clinician_booking_settings(settings, request=request),
+            "bookings": bookings,
+        }
+
+    @router.get("/booking/slug-check")
+    async def check_web_booking_slug(
+        slug: str,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        available, normalized, msg = web_store.is_booking_slug_available(account.user_id, slug)
+        return {
+            "available": available,
+            "slug": normalized,
+            "message": msg,
+            "publicUrl": _booking_public_url(normalized, request=request) if normalized else "",
+        }
+
+    @router.put("/booking/settings")
+    async def update_web_booking_settings(
+        req: BookingSettingsUpdateRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        payload = req.model_dump(exclude_none=True)
+        try:
+            updated = web_store.update_booking_settings(account.user_id, payload)
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        bookings = web_store.list_public_bookings(account.user_id, limit=30)
+        return {
+            **_serialize_clinician_booking_settings(updated, request=request),
+            "bookings": bookings,
+        }
+
+    @router.get("/booking/bookings")
+    async def list_web_public_bookings(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        return {"items": get_web_store().list_public_bookings(account.user_id, limit=100)}
+
+    @router.get("/public/booking/{slug}")
+    async def get_public_booking_profile_route(slug: str, request: Request, response: Response):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"public_booking_read:{client_ip}",
+            limit=_env_int("RATE_LIMIT_PUBLIC_READ_PER_MIN", 90),
+            window_seconds=60,
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        web_store = get_web_store()
+        try:
+            data = web_store.get_public_booking_page_data(slug)
+            avail = web_store.get_public_availability(slug, days=7)
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        data.pop("_ownerUserId", None)
+        data.pop("_accountEmail", None)
+        return {
+            **data,
+            "publicUrl": _booking_public_url(data["slug"], request=request),
+            "initialAvailability": avail,
+        }
+
+    @router.get("/public/booking/{slug}/availability")
+    async def get_public_booking_availability_route(
+        slug: str,
+        request: Request,
+        response: Response,
+        serviceId: Optional[str] = None,
+        modality: Optional[str] = None,
+        startDate: Optional[str] = None,
+        days: int = 7,
+        excludeAppointmentId: Optional[str] = None,
+    ):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"public_booking_read:{client_ip}",
+            limit=_env_int("RATE_LIMIT_PUBLIC_READ_PER_MIN", 90),
+            window_seconds=60,
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        try:
+            return get_web_store().get_public_availability(
+                slug,
+                service_id=serviceId,
+                modality=modality,
+                start_date_str=startDate,
+                days=days,
+                exclude_appointment_id=excludeAppointmentId,
+            )
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @router.post("/public/booking/{slug}/book")
+    async def create_public_booking_route(
+        slug: str,
+        req: PublicBookAppointmentRequest,
+        background_tasks: BackgroundTasks,
+        request: Request,
+        response: Response,
+    ):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"public_booking_write:{client_ip}",
+            limit=_env_int("RATE_LIMIT_PUBLIC_BOOK_PER_10MIN", 12),
+            window_seconds=600,
+            mensaje="Demasiadas reservas seguidas desde esta red. Intenta nuevamente en unos minutos.",
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        if (req.website or "").strip():
+            raise HTTPException(status_code=422, detail="Solicitud rechazada.")
+
+        nombre_clean = limpiar_y_validar_texto_linea(req.patientName, "patientName")
+        if len(nombre_clean) < 2:
+            raise HTTPException(status_code=422, detail="Ingresa tu nombre completo.")
+
+        email_clean = validar_email_opcional(req.patientEmail, "patientEmail")
+        if not email_clean:
+            raise HTTPException(status_code=422, detail="Ingresa un correo electrónico válido.")
+
+        phone_clean = limpiar_y_validar_texto_linea(req.patientPhone, "patientPhone")
+        if len(re.sub(r"[^0-9+]", "", phone_clean)) < 6:
+            raise HTTPException(status_code=422, detail="Ingresa un teléfono o WhatsApp válido.")
+
+        web_store = get_web_store()
+        try:
+            page_info = web_store.get_public_booking_page_data(slug)
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        rut_raw = limpiar_y_validar_texto_linea(req.patientRut, "patientRut")
+        if page_info.get("requireRut") and not rut_raw:
+            raise HTTPException(status_code=422, detail="El RUT chileno es obligatorio para reservar con este profesional.")
+        rut_fmt = ""
+        if rut_raw:
+            if not es_rut_valido(rut_raw):
+                raise HTTPException(status_code=422, detail="El RUT ingresado no es válido (revisa dígito verificador).")
+            rut_fmt = formatear_rut_visual(rut_raw)
+
+        guardian_name = limpiar_y_validar_texto_linea(req.guardianName, "guardianName")
+        guardian_phone = limpiar_y_validar_texto_linea(req.guardianPhone, "guardianPhone")
+        if req.isMinor and len(guardian_name) < 2:
+            raise HTTPException(status_code=422, detail="Ingresa el nombre del adulto responsable para pacientes menores de edad.")
+
+        notes_clean = (req.notes or "").replace("\x00", "").strip()[:500]
+        try:
+            result = web_store.create_public_booking(
+                slug,
+                start_iso=req.startIso,
+                service_id=req.serviceId,
+                modality=req.modality,
+                patient_name=nombre_clean,
+                patient_rut=rut_fmt,
+                patient_email=email_clean,
+                patient_phone=phone_clean,
+                notes=notes_clean,
+                is_minor=req.isMinor,
+                guardian_name=guardian_name,
+                guardian_phone=guardian_phone,
+            )
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        confirmation = _serialize_public_confirmation(
+            result=result,
+            slug=page_info["slug"],
+            raw_token=result["manageToken"],
+            request=request,
+        )
+        _dispatch_booking_side_effects(
+            background_tasks=background_tasks,
+            web_store=web_store,
+            evento="confirmed",
+            result=result,
+            confirmation=confirmation,
+        )
+        return confirmation
+
+    @router.get("/public/booking/{slug}/manage")
+    async def get_public_booking_manage_route(
+        slug: str,
+        token: str,
+        request: Request,
+        response: Response,
+    ):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"public_booking_read:{client_ip}",
+            limit=_env_int("RATE_LIMIT_PUBLIC_READ_PER_MIN", 90),
+            window_seconds=60,
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        try:
+            res = get_web_store().get_public_booking_by_token(slug, token)
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        return _serialize_public_confirmation(
+            result=res,
+            slug=res["settings"]["slug"],
+            raw_token=token,
+            request=request,
+            can_modify=res["canModify"],
+            modify_disabled_reason=res["modifyDisabledReason"],
+        )
+
+    @router.post("/public/booking/{slug}/manage/reschedule")
+    async def reschedule_public_booking_route(
+        slug: str,
+        req: PublicRescheduleRequest,
+        background_tasks: BackgroundTasks,
+        request: Request,
+        response: Response,
+    ):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"public_booking_write:{client_ip}",
+            limit=_env_int("RATE_LIMIT_PUBLIC_BOOK_PER_10MIN", 12),
+            window_seconds=600,
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        web_store = get_web_store()
+        try:
+            result = web_store.reschedule_public_booking(
+                slug,
+                req.token,
+                new_start_iso=req.newStartIso,
+                modality=req.modality,
+            )
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        confirmation = _serialize_public_confirmation(
+            result=result,
+            slug=result["settings"]["slug"],
+            raw_token=req.token,
+            request=request,
+        )
+        _dispatch_booking_side_effects(
+            background_tasks=background_tasks,
+            web_store=web_store,
+            evento="rescheduled",
+            result=result,
+            confirmation=confirmation,
+        )
+        return confirmation
+
+    @router.post("/public/booking/{slug}/manage/cancel")
+    async def cancel_public_booking_route(
+        slug: str,
+        req: PublicCancelRequest,
+        background_tasks: BackgroundTasks,
+        request: Request,
+        response: Response,
+    ):
+        client_ip = extraer_ip_cliente(request)
+        rate_res = exigir_rate_limit(
+            rate_limiter,
+            bucket=f"public_booking_write:{client_ip}",
+            limit=_env_int("RATE_LIMIT_PUBLIC_BOOK_PER_10MIN", 12),
+            window_seconds=600,
+        )
+        for k, v in headers_rate_limit(rate_res).items():
+            response.headers[k] = v
+
+        web_store = get_web_store()
+        try:
+            result = web_store.cancel_public_booking(slug, req.token)
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        confirmation = _serialize_public_confirmation(
+            result=result,
+            slug=result["settings"]["slug"],
+            raw_token=req.token,
+            request=request,
+            can_modify=False,
+            modify_disabled_reason="Esta reserva fue cancelada.",
+        )
+        _dispatch_booking_side_effects(
+            background_tasks=background_tasks,
+            web_store=web_store,
+            evento="cancelled",
+            result=result,
+            confirmation=confirmation,
+        )
+        return confirmation
+
+    @router.get("/public/booking/{slug}/ics")
+    async def download_public_booking_ics_route(slug: str, token: str):
+        try:
+            res = get_web_store().get_public_booking_by_token(slug, token)
+        except BookingError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        if res["booking"]["status"] == "cancelled" or res["appointment"]["estado"] == "Cancelada":
+            raise HTTPException(status_code=409, detail="Esta reserva fue cancelada.")
+
+        ics_body = build_patient_booking_ics(
+            res["appointment"],
+            res["profile"]["profesional"],
+            service_name=res["booking"].get("serviceName") or "",
+        )
+        short_id = str(res["appointment"]["id"])[:8].lower()
+        return Response(
+            content=ics_body.encode("utf-8"),
+            media_type="text/calendar; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="cita-sincronia-{short_id}.ics"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     return router

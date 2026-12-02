@@ -1,0 +1,636 @@
+"""Lógica de dominio para Agenda Pública (Nivel 1: reservas online sin intermediación de pagos)."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+import time
+import unicodedata
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+DEFAULT_TIMEZONE = "America/Santiago"
+
+ALLOWED_TIMEZONES = (
+    "America/Santiago",
+    "America/Argentina/Buenos_Aires",
+    "America/Bogota",
+    "America/Lima",
+    "America/Mexico_City",
+    "America/Montevideo",
+    "Europe/Madrid",
+    "UTC",
+)
+
+RESERVED_SLUGS = frozenset(
+    {
+        "api",
+        "app",
+        "admin",
+        "agendar",
+        "agenda",
+        "auth",
+        "login",
+        "logout",
+        "register",
+        "soporte",
+        "support",
+        "privacidad",
+        "privacy",
+        "terminos",
+        "terms",
+        "eliminar-cuenta",
+        "health",
+        "static",
+        "assets",
+        "web",
+        "calendar",
+        "billing",
+        "sync",
+        "www",
+        "sincronia",
+        "robots",
+        "sitemap",
+        "favicon",
+        "monitor",
+    }
+)
+
+DEFAULT_WEEKLY_SCHEDULE: dict[str, list[dict[str, str]]] = {
+    "1": [{"start": "09:00", "end": "13:00"}, {"start": "15:00", "end": "19:00"}],
+    "2": [{"start": "09:00", "end": "13:00"}, {"start": "15:00", "end": "19:00"}],
+    "3": [{"start": "09:00", "end": "13:00"}, {"start": "15:00", "end": "19:00"}],
+    "4": [{"start": "09:00", "end": "13:00"}, {"start": "15:00", "end": "19:00"}],
+    "5": [{"start": "09:00", "end": "13:00"}, {"start": "15:00", "end": "18:00"}],
+    "6": [],
+    "7": [],
+}
+
+WEEKDAY_NAMES_ES = {
+    1: "Lunes",
+    2: "Martes",
+    3: "Miércoles",
+    4: "Jueves",
+    5: "Viernes",
+    6: "Sábado",
+    7: "Domingo",
+}
+
+MONTH_NAMES_ES = {
+    1: "enero",
+    2: "febrero",
+    3: "marzo",
+    4: "abril",
+    5: "mayo",
+    6: "junio",
+    7: "julio",
+    8: "agosto",
+    9: "septiembre",
+    10: "octubre",
+    11: "noviembre",
+    12: "diciembre",
+}
+
+
+class BookingError(ValueError):
+    """Error controlado en configuración o reserva de agenda pública."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+def hash_manage_token(raw_token: str) -> str:
+    return hashlib.sha256((raw_token or "").strip().encode("utf-8")).hexdigest()
+
+
+def generate_manage_token() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def _strip_accents(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value or "")
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def normalize_booking_slug(raw: str) -> str:
+    cleaned = _strip_accents(raw).lower().strip()
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", cleaned)
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    if len(cleaned) < 3 or len(cleaned) > 48:
+        raise BookingError(422, "El enlace personalizado debe tener entre 3 y 48 caracteres (letras minúsculas, números o guiones).")
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{1,46}[a-z0-9])", cleaned):
+        raise BookingError(422, "El enlace debe comenzar y terminar con letra o número.")
+    if cleaned in RESERVED_SLUGS:
+        raise BookingError(422, f"El nombre '/{cleaned}' está reservado por el sistema. Elige otro enlace.")
+    return cleaned
+
+
+def suggest_booking_slug(nombre: str, email: str, user_id: str) -> str:
+    candidates = [nombre, (email or "").split("@", 1)[0], f"consulta-{user_id[-6:]}"]
+    for raw in candidates:
+        if not (raw or "").strip():
+            continue
+        try:
+            return normalize_booking_slug(raw)
+        except BookingError:
+            continue
+    return f"consulta-{user_id[-6:].lower()}"
+
+
+def _parse_hhmm(raw: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d{2}):(\d{2})", (raw or "").strip())
+    if not match:
+        raise BookingError(422, f"Hora inválida '{raw}'. Usa formato HH:MM (ej. 09:00).")
+    hh = int(match.group(1))
+    mm = int(match.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise BookingError(422, f"Hora fuera de rango: '{raw}'.")
+    return hh, mm
+
+
+def default_services_from_profile(prof: dict[str, Any]) -> list[dict[str, Any]]:
+    profesion = str(prof.get("profesion") or "").strip()
+    nombre_srv = f"Sesión de {profesion}" if profesion else "Sesión / Consulta Profesional"
+    return [
+        {
+            "id": "srv_consulta",
+            "nombre": nombre_srv[:80],
+            "duracion": 50,
+            "precio": 35000,
+            "modalidades": ["Online", "Presencial"],
+            "descripcion": "",
+        }
+    ]
+
+
+def build_default_booking_settings(
+    user_id: str,
+    profile: dict[str, Any],
+    email: str = "",
+) -> dict[str, Any]:
+    prof = profile.get("profesional") if isinstance(profile, dict) else {}
+    if not isinstance(prof, dict):
+        prof = {}
+    profesion = str(prof.get("profesion") or "").strip()
+    return {
+        "enabled": False,
+        "slug": "",
+        "suggestedSlug": suggest_booking_slug(str(prof.get("nombre") or ""), email, user_id),
+        "headline": profesion[:160],
+        "bio": "",
+        "timezone": DEFAULT_TIMEZONE,
+        "modalities": ["Online", "Presencial"],
+        "services": default_services_from_profile(prof),
+        "weeklySchedule": {k: [dict(w) for w in v] for k, v in DEFAULT_WEEKLY_SCHEDULE.items()},
+        "bufferMinutes": 10,
+        "slotStepMinutes": 30,
+        "minNoticeHours": 2,
+        "maxAdvanceDays": 30,
+        "cancelNoticeHours": 24,
+        "requireRut": True,
+        "showPrices": True,
+        "showTransferDetails": False,
+        "notifyEmail": True,
+        "updatedAt": None,
+    }
+
+
+def sanitize_booking_settings_payload(
+    payload: dict[str, Any],
+    profile: dict[str, Any],
+    *,
+    current: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    base = dict(current) if current else {}
+    enabled = bool(payload.get("enabled", base.get("enabled", False)))
+
+    raw_slug = payload.get("slug", base.get("slug", ""))
+    slug_str = str(raw_slug or "").strip()
+    if slug_str:
+        slug = normalize_booking_slug(slug_str)
+    elif enabled:
+        raise BookingError(422, "Define un enlace personalizado (slug) antes de activar tu Agenda Pública.")
+    else:
+        slug = ""
+
+    tz_name = str(payload.get("timezone", base.get("timezone", DEFAULT_TIMEZONE)) or DEFAULT_TIMEZONE).strip()
+    if tz_name not in ALLOWED_TIMEZONES:
+        try:
+            ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError as exc:
+            raise BookingError(422, f"Zona horaria no reconocida: {tz_name}.") from exc
+
+    raw_modalities = payload.get("modalities", base.get("modalities", ["Online", "Presencial"]))
+    modalities = [m for m in (raw_modalities if isinstance(raw_modalities, list) else []) if m in ("Online", "Presencial")]
+    modalities = list(dict.fromkeys(modalities))
+    if not modalities:
+        modalities = ["Online", "Presencial"]
+
+    prof = profile.get("profesional") if isinstance(profile, dict) else {}
+    if not isinstance(prof, dict):
+        prof = {}
+
+    raw_services = payload.get("services", base.get("services"))
+    services: list[dict[str, Any]] = []
+    if isinstance(raw_services, list):
+        for idx, item in enumerate(raw_services[:12]):
+            if not isinstance(item, dict):
+                continue
+            nombre = str(item.get("nombre") or "").strip()
+            if not nombre:
+                continue
+            sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("id") or ""))[:40] or f"srv_{idx + 1}"
+            try:
+                duracion = int(item.get("duracion", 50))
+            except (TypeError, ValueError):
+                duracion = 50
+            duracion = max(15, min(240, duracion))
+            try:
+                precio = int(item.get("precio", 0))
+            except (TypeError, ValueError):
+                precio = 0
+            precio = max(0, min(10_000_000, precio))
+            srv_mods = [m for m in (item.get("modalidades") or modalities) if m in modalities]
+            if not srv_mods:
+                srv_mods = list(modalities)
+            services.append(
+                {
+                    "id": sid,
+                    "nombre": nombre[:80],
+                    "duracion": duracion,
+                    "precio": precio,
+                    "modalidades": list(dict.fromkeys(srv_mods)),
+                    "descripcion": str(item.get("descripcion") or "").strip()[:240],
+                }
+            )
+    if not services:
+        services = default_services_from_profile(prof)
+        for srv in services:
+            srv["modalidades"] = list(modalities)
+
+    raw_schedule = payload.get("weeklySchedule", base.get("weeklySchedule", DEFAULT_WEEKLY_SCHEDULE))
+    schedule: dict[str, list[dict[str, str]]] = {}
+    for day_key in ("1", "2", "3", "4", "5", "6", "7"):
+        day_windows = raw_schedule.get(day_key, []) if isinstance(raw_schedule, dict) else []
+        cleaned_windows: list[dict[str, str]] = []
+        if isinstance(day_windows, list):
+            for win in day_windows[:4]:
+                if not isinstance(win, dict):
+                    continue
+                sh, sm = _parse_hhmm(str(win.get("start") or ""))
+                eh, em = _parse_hhmm(str(win.get("end") or ""))
+                if (sh * 60 + sm) >= (eh * 60 + em):
+                    raise BookingError(
+                        422,
+                        f"En el día {WEEKDAY_NAMES_ES[int(day_key)]}, la hora de inicio ({sh:02d}:{sm:02d}) debe ser menor que la de término ({eh:02d}:{em:02d}).",
+                    )
+                cleaned_windows.append({"start": f"{sh:02d}:{sm:02d}", "end": f"{eh:02d}:{em:02d}"})
+        cleaned_windows.sort(key=lambda w: w["start"])
+        schedule[day_key] = cleaned_windows
+
+    if enabled and not any(schedule.values()):
+        raise BookingError(422, "Configura al menos un bloque horario semanal antes de activar la Agenda Pública.")
+
+    def _clamp_int(key: str, default: int, lo: int, hi: int) -> int:
+        raw_val = payload.get(key, base.get(key, default))
+        try:
+            val = int(raw_val)
+        except (TypeError, ValueError):
+            val = default
+        return max(lo, min(hi, val))
+
+    return {
+        "enabled": enabled,
+        "slug": slug,
+        "headline": str(payload.get("headline", base.get("headline", "")) or "").strip()[:160],
+        "bio": str(payload.get("bio", base.get("bio", "")) or "").strip()[:800],
+        "timezone": tz_name,
+        "modalities": modalities,
+        "services": services,
+        "weeklySchedule": schedule,
+        "bufferMinutes": _clamp_int("bufferMinutes", 10, 0, 60),
+        "slotStepMinutes": _clamp_int("slotStepMinutes", 30, 15, 120),
+        "minNoticeHours": _clamp_int("minNoticeHours", 2, 0, 168),
+        "maxAdvanceDays": _clamp_int("maxAdvanceDays", 30, 1, 120),
+        "cancelNoticeHours": _clamp_int("cancelNoticeHours", 24, -1, 168),
+        "requireRut": bool(payload.get("requireRut", base.get("requireRut", True))),
+        "showPrices": bool(payload.get("showPrices", base.get("showPrices", True))),
+        "showTransferDetails": bool(payload.get("showTransferDetails", base.get("showTransferDetails", False))),
+        "notifyEmail": bool(payload.get("notifyEmail", base.get("notifyEmail", True))),
+    }
+
+
+def _parse_ts(value: Any) -> Optional[float]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _build_busy_intervals(
+    appointments: list[dict[str, Any]],
+    blocks: list[dict[str, Any]],
+    external_events: list[dict[str, Any]],
+    *,
+    buffer_minutes: int,
+    exclude_appointment_id: Optional[str] = None,
+) -> list[tuple[float, float]]:
+    buf_sec = max(0, int(buffer_minutes)) * 60.0
+    excl = (exclude_appointment_id or "").strip().upper()
+    busy: list[tuple[float, float]] = []
+
+    for a in appointments:
+        aid = str(a.get("id") or "").strip().upper()
+        if excl and aid == excl:
+            continue
+        if str(a.get("estado") or "Agendada") == "Cancelada":
+            continue
+        s = _parse_ts(a.get("fecha"))
+        if s is None:
+            continue
+        dur = max(15, int(a.get("duracion") or 50)) * 60.0
+        busy.append((s - buf_sec, s + dur + buf_sec))
+
+    for b in blocks:
+        s = _parse_ts(b.get("fechaInicio"))
+        if s is None:
+            continue
+        dur = max(15, int(b.get("duracionMinutos") or 60)) * 60.0
+        busy.append((s, s + dur))
+
+    for ev in external_events:
+        if ev.get("allDay"):
+            continue
+        s = _parse_ts(ev.get("start"))
+        e = _parse_ts(ev.get("end"))
+        if s is None or e is None or e <= s:
+            continue
+        busy.append((s, e))
+
+    return busy
+
+
+def _format_day_label_es(d: date) -> str:
+    wd = WEEKDAY_NAMES_ES.get(d.isoweekday(), "")
+    mo = MONTH_NAMES_ES.get(d.month, "")
+    return f"{wd} {d.day} de {mo}"
+
+
+def format_local_datetime_es(iso_value: str, tz_name: str = DEFAULT_TIMEZONE) -> tuple[str, str]:
+    """Retorna (fecha_larga, hora_hh_mm) en la zona horaria del profesional."""
+    ts = _parse_ts(iso_value) or time.time()
+    try:
+        tz = ZoneInfo(tz_name or DEFAULT_TIMEZONE)
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo(DEFAULT_TIMEZONE)
+    local_dt = datetime.fromtimestamp(ts, tz=tz)
+    return _format_day_label_es(local_dt.date()), local_dt.strftime("%H:%M")
+
+
+def resolve_service_for_booking(
+    settings: dict[str, Any],
+    service_id: Optional[str] = None,
+    modality: Optional[str] = None,
+) -> tuple[dict[str, Any], str]:
+    services = settings.get("services") or []
+    if not services:
+        raise BookingError(409, "Este profesional aún no tiene servicios configurados.")
+    chosen = None
+    sid_clean = (service_id or "").strip()
+    if sid_clean:
+        for srv in services:
+            if srv.get("id") == sid_clean:
+                chosen = srv
+                break
+        if chosen is None:
+            raise BookingError(404, "El servicio seleccionado ya no está disponible.")
+    else:
+        chosen = services[0]
+
+    allowed_mods = [m for m in (chosen.get("modalidades") or settings.get("modalities") or []) if m in ("Online", "Presencial")]
+    if not allowed_mods:
+        allowed_mods = ["Online", "Presencial"]
+    mod_clean = (modality or "").strip()
+    if mod_clean:
+        if mod_clean not in allowed_mods:
+            raise BookingError(422, f"La modalidad '{mod_clean}' no está habilitada para este servicio.")
+        final_mod = mod_clean
+    else:
+        final_mod = allowed_mods[0]
+    return chosen, final_mod
+
+
+def compute_available_slots(
+    settings: dict[str, Any],
+    appointments: list[dict[str, Any]],
+    blocks: list[dict[str, Any]],
+    external_events: list[dict[str, Any]],
+    *,
+    service_id: Optional[str] = None,
+    modality: Optional[str] = None,
+    start_date_str: Optional[str] = None,
+    days: int = 7,
+    now_ts: Optional[float] = None,
+    exclude_appointment_id: Optional[str] = None,
+) -> dict[str, Any]:
+    now = now_ts if now_ts is not None else time.time()
+    try:
+        tz = ZoneInfo(settings.get("timezone") or DEFAULT_TIMEZONE)
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo(DEFAULT_TIMEZONE)
+
+    service, final_modality = resolve_service_for_booking(settings, service_id, modality)
+    dur_minutes = max(15, int(service.get("duracion") or 50))
+    step_minutes = max(15, int(settings.get("slotStepMinutes") or 30))
+    buffer_minutes = max(0, int(settings.get("bufferMinutes") or 0))
+    min_notice_hours = max(0, int(settings.get("minNoticeHours") or 0))
+    max_advance_days = max(1, int(settings.get("maxAdvanceDays") or 30))
+
+    local_now = datetime.fromtimestamp(now, tz=tz)
+    local_today = local_now.date()
+    max_day = local_today + timedelta(days=max_advance_days)
+
+    if start_date_str and start_date_str.strip():
+        try:
+            start_day = date.fromisoformat(start_date_str.strip()[:10])
+        except ValueError as exc:
+            raise BookingError(422, "Fecha inicial inválida. Usa formato YYYY-MM-DD.") from exc
+    else:
+        start_day = local_today
+
+    if start_day < local_today:
+        start_day = local_today
+
+    days_clamped = max(1, min(14, int(days)))
+    min_cutoff_ts = now + min_notice_hours * 3600.0
+    weekly = settings.get("weeklySchedule") or {}
+
+    busy_intervals = _build_busy_intervals(
+        appointments,
+        blocks,
+        external_events,
+        buffer_minutes=buffer_minutes,
+        exclude_appointment_id=exclude_appointment_id,
+    )
+
+    day_buckets: list[dict[str, Any]] = []
+    for offset in range(days_clamped):
+        cur_day = start_day + timedelta(days=offset)
+        if cur_day > max_day:
+            break
+        windows = weekly.get(str(cur_day.isoweekday()), []) or []
+        seen_starts: set[float] = set()
+        slots: list[dict[str, Any]] = []
+
+        for win in windows:
+            try:
+                sh, sm = _parse_hhmm(str(win.get("start") or ""))
+                eh, em = _parse_hhmm(str(win.get("end") or ""))
+            except BookingError:
+                continue
+            win_start = datetime(cur_day.year, cur_day.month, cur_day.day, sh, sm, tzinfo=tz)
+            win_end = datetime(cur_day.year, cur_day.month, cur_day.day, eh, em, tzinfo=tz)
+            cursor = win_start
+            while cursor + timedelta(minutes=dur_minutes) <= win_end:
+                slot_end_dt = cursor + timedelta(minutes=dur_minutes)
+                s_ts = cursor.timestamp()
+                e_ts = slot_end_dt.timestamp()
+                if s_ts >= min_cutoff_ts and s_ts not in seen_starts:
+                    has_conflict = any(s_ts < b_end and b_start < e_ts for b_start, b_end in busy_intervals)
+                    if not has_conflict:
+                        seen_starts.add(s_ts)
+                        utc_iso = cursor.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                        slots.append(
+                            {
+                                "startIso": utc_iso,
+                                "timeLabel": cursor.strftime("%H:%M"),
+                                "endTimeLabel": slot_end_dt.strftime("%H:%M"),
+                            }
+                        )
+                cursor += timedelta(minutes=step_minutes)
+
+        slots.sort(key=lambda item: item["startIso"])
+        day_buckets.append(
+            {
+                "date": cur_day.isoformat(),
+                "label": _format_day_label_es(cur_day),
+                "weekday": WEEKDAY_NAMES_ES.get(cur_day.isoweekday(), ""),
+                "slots": slots,
+            }
+        )
+
+    return {
+        "timezone": str(tz.key),
+        "service": service,
+        "modality": final_modality,
+        "startDate": start_day.isoformat(),
+        "maxDate": max_day.isoformat(),
+        "days": day_buckets,
+    }
+
+
+def validate_slot_still_available(
+    settings: dict[str, Any],
+    appointments: list[dict[str, Any]],
+    blocks: list[dict[str, Any]],
+    external_events: list[dict[str, Any]],
+    *,
+    start_iso: str,
+    service_id: Optional[str] = None,
+    modality: Optional[str] = None,
+    now_ts: Optional[float] = None,
+    exclude_appointment_id: Optional[str] = None,
+) -> tuple[str, dict[str, Any], str]:
+    """Verifica atómicamente que el horario solicitado siga libre dentro de la grilla del profesional."""
+    ts = _parse_ts(start_iso)
+    if ts is None:
+        raise BookingError(422, "El horario seleccionado no es válido.")
+
+    try:
+        tz = ZoneInfo(settings.get("timezone") or DEFAULT_TIMEZONE)
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo(DEFAULT_TIMEZONE)
+
+    target_date_str = datetime.fromtimestamp(ts, tz=tz).date().isoformat()
+    avail = compute_available_slots(
+        settings,
+        appointments,
+        blocks,
+        external_events,
+        service_id=service_id,
+        modality=modality,
+        start_date_str=target_date_str,
+        days=1,
+        now_ts=now_ts,
+        exclude_appointment_id=exclude_appointment_id,
+    )
+    canonical_iso = datetime.fromtimestamp(ts, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    day_entries = avail.get("days") or []
+    matched = any(
+        slot.get("startIso") == canonical_iso
+        for day_obj in day_entries
+        for slot in (day_obj.get("slots") or [])
+    )
+    if not matched:
+        raise BookingError(409, "Ese horario ya fue ocupado o quedó fuera de disponibilidad. Por favor elige otro cupo.")
+    return canonical_iso, avail["service"], avail["modality"]
+
+
+def build_google_calendar_patient_url(
+    appointment: dict[str, Any],
+    prof: dict[str, Any],
+    service_name: str = "",
+) -> str:
+    from urllib.parse import urlencode
+
+    ts = _parse_ts(appointment.get("fecha")) or time.time()
+    dur = max(15, int(appointment.get("duracion") or 50))
+    start_dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    end_dt = start_dt + timedelta(minutes=dur)
+    prof_name = str(prof.get("nombre") or "Profesional").strip()
+    mod = str(appointment.get("modalidad") or "Presencial")
+    title = f"Sesión con {prof_name}" + (f" · {service_name}" if service_name else "")
+    location = (
+        str(appointment.get("linkReunion") or prof.get("linkReunionVirtual") or "").strip()
+        if mod == "Online"
+        else str(prof.get("direccionConsulta") or "").strip()
+    )
+    details = f"Modalidad: {mod}"
+    if location:
+        details += f"\nUbicación / Enlace: {location}"
+    params = {
+        "action": "TEMPLATE",
+        "text": title,
+        "dates": f"{start_dt.strftime('%Y%m%dT%H%M%SZ')}/{end_dt.strftime('%Y%m%dT%H%M%SZ')}",
+        "details": details,
+    }
+    if location:
+        params["location"] = location
+    return f"https://calendar.google.com/calendar/render?{urlencode(params)}"
+
+
+def build_patient_booking_ics(
+    appointment: dict[str, Any],
+    prof: dict[str, Any],
+    service_name: str = "",
+) -> str:
+    """Genera un archivo .ics detallado orientado al paciente que reservó."""
+    from calendar_sync import build_single_appointment_ics
+
+    prof_name = str(prof.get("nombre") or "Profesional").strip()
+    appt_copy = dict(appointment)
+    appt_copy["nombrePaciente"] = prof_name
+    label = f"Cita con {prof_name}" + (f" ({service_name})" if service_name else "")
+    appt_copy["notas"] = label if not appt_copy.get("notas") else f"{label}\n{appt_copy['notas']}"
+    return build_single_appointment_ics(prof=prof, appointment=appt_copy, privacy_mode="detailed")
