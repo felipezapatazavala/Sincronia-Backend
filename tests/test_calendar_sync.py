@@ -279,7 +279,9 @@ class TestCalendarSync(unittest.TestCase):
         with patch.dict(os.environ, self.env, clear=False), patch("calendar_sync.httpx.AsyncClient", fake_client_cls):
             headers, pac, c1, _, _ = self._register_and_seed_agenda()
 
-            # 1. Start OAuth
+            # 1. Start OAuth (verifica permisos granulares B1 de mínimo privilegio)
+            from urllib.parse import parse_qs, unquote, urlparse
+
             r_start = self.client.post(
                 "/api/v1/web/calendar/google/oauth-start",
                 headers=headers,
@@ -288,10 +290,21 @@ class TestCalendarSync(unittest.TestCase):
             self.assertEqual(r_start.status_code, 200, r_start.text)
             auth_url = r_start.json()["authUrl"]
             self.assertIn("accounts.google.com/o/oauth2/v2/auth", auth_url)
-            state_param = auth_url.split("state=")[1].split("&")[0]
-            from urllib.parse import unquote
-
-            state_val = unquote(state_param)
+            parsed_auth = parse_qs(urlparse(auth_url).query)
+            requested_scopes = set(parsed_auth["scope"][0].split())
+            self.assertEqual(
+                requested_scopes,
+                {
+                    "openid",
+                    "email",
+                    "https://www.googleapis.com/auth/calendar.app.created",
+                    "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+                    "https://www.googleapis.com/auth/calendar.events.readonly",
+                },
+            )
+            self.assertNotIn("https://www.googleapis.com/auth/calendar", requested_scopes)
+            self.assertEqual(parsed_auth.get("include_granted_scopes"), ["false"])
+            state_val = unquote(parsed_auth["state"][0])
 
             # 2. Callback conecta cuenta, crea calendario "Sincronía" y sincroniza citas + eventos ocupados
             r_cb = self.client.get(
@@ -307,6 +320,22 @@ class TestCalendarSync(unittest.TestCase):
             self.assertEqual(st["googleEmail"], "doctora.google@gmail.com")
             self.assertEqual(st["googleCalendarId"], "sincronia-cal-123")
             self.assertEqual(st["googleCalendarName"], "Sincronía")
+            # Solo el calendario app-created queda editable; calendarios personales se devuelven en solo lectura
+            cals_resp = self.client.get("/api/v1/web/calendar/google/calendars", headers=headers)
+            self.assertEqual(cals_resp.status_code, 200)
+            cals_by_id = {c["id"]: c for c in cals_resp.json()["items"]}
+            self.assertFalse(cals_by_id["primary"]["canWrite"])
+            self.assertEqual(cals_by_id["primary"]["accessRole"], "reader")
+            self.assertTrue(cals_by_id["sincronia-cal-123"]["canWrite"])
+            self.assertEqual(cals_by_id["sincronia-cal-123"]["accessRole"], "owner")
+            # No permite redirigir escritura hacia "primary"
+            r_switch = self.client.put(
+                "/api/v1/web/calendar/settings",
+                headers=headers,
+                json={"googleCalendarId": "primary", "googleCalendarName": "Personal"},
+            )
+            self.assertEqual(r_switch.status_code, 200)
+            self.assertEqual(r_switch.json()["googleCalendarId"], "sincronia-cal-123")
             # Eventos en Google Sincronía: 1 cita activa + 1 bloqueo (cancelada omitida)
             self.assertEqual(len(fake_state.events_by_cal["sincronia-cal-123"]), 2)
             # Eventos externos importados: solo g-ext-1 y g-ext-allday (g-echo-loop filtrado)
@@ -448,6 +477,46 @@ class TestCalendarSync(unittest.TestCase):
             )
             self.assertEqual(r_exp.status_code, 200, r_exp.text)
             self.assertEqual(r_exp.json()["redirectUri"], expected_callback)
+
+    def test_migra_calendario_bloqueado_403_a_app_created(self):
+        fake_state = _FakeGoogleState()
+        fake_state.calendars.append(
+            {
+                "id": "manual-old-sincronia-id",
+                "summary": "Sincronía",
+                "description": "Calendario manual previo",
+                "primary": False,
+                "selected": True,
+                "accessRole": "owner",
+            }
+        )
+        fake_state.events_by_cal["manual-old-sincronia-id"] = {}
+
+        class _RejectOldManualCalClient(_make_fake_httpx_client_cls(fake_state)):
+            async def post(self, url: str, data=None, json=None, headers=None):
+                if "/calendars/manual-old-sincronia-id/events" in url or "/calendars/primary/events" in url:
+                    return _FakeResponse(403, {"error": {"message": "Insufficient Permission"}})
+                return await super().post(url, data=data, json=json, headers=headers)
+
+        with patch.dict(os.environ, self.env, clear=False), patch(
+            "calendar_sync.httpx.AsyncClient", _RejectOldManualCalClient
+        ):
+            headers, _, _, _, _ = self._register_and_seed_agenda()
+            # Simular usuario previo conectado con calendario manual "manual-old-sincronia-id"
+            r_start = self.client.post("/api/v1/web/calendar/google/oauth-start", headers=headers, json={"platform": "web"})
+            from urllib.parse import parse_qs, unquote, urlparse
+
+            state_val = unquote(parse_qs(urlparse(r_start.json()["authUrl"]).query)["state"][0])
+            r_cb = self.client.get(
+                "/api/v1/web/calendar/google/callback",
+                params={"code": "fake-code", "state": state_val},
+                follow_redirects=False,
+            )
+            self.assertEqual(r_cb.status_code, 302)
+            # Debe haber migrado automáticamente al nuevo calendario app-created "sincronia-cal-123"
+            st = self.client.get("/api/v1/web/calendar/status", headers=headers).json()
+            self.assertEqual(st["googleCalendarId"], "sincronia-cal-123")
+            self.assertEqual(len(fake_state.events_by_cal["sincronia-cal-123"]), 2)
 
 
 if __name__ == "__main__":

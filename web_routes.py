@@ -2537,13 +2537,22 @@ def build_web_router(
     ):
         _, account = _require_web_user(request, response, authorization)
         web_store = get_web_store()
+        current_settings = web_store.get_calendar_settings(account.user_id)
+        current_target_id = (current_settings.get("googleCalendarId") or "").strip()
+        allowed_cal_id = None
+        allowed_cal_name = None
+        if req.googleCalendarId is not None and (
+            not current_settings.get("googleConnected") or req.googleCalendarId.strip() == current_target_id
+        ):
+            allowed_cal_id = req.googleCalendarId
+            allowed_cal_name = req.googleCalendarName
         web_store.update_calendar_settings(
             account.user_id,
             feed_enabled=req.feedEnabled,
             privacy_mode=req.privacyMode,
             include_blocks=req.includeBlocks,
-            google_calendar_id=req.googleCalendarId,
-            google_calendar_name=req.googleCalendarName,
+            google_calendar_id=allowed_cal_id,
+            google_calendar_name=allowed_cal_name,
             google_two_way=req.googleTwoWay,
             google_busy_calendar_ids=req.googleBusyCalendarIds,
         )
@@ -2742,9 +2751,19 @@ def build_web_router(
         _, account = _require_web_user(request, response, authorization)
         web_store = get_web_store()
         try:
-            access_token, _ = await ensure_valid_google_access_token(web_store, account.user_id)
+            access_token, settings = await ensure_valid_google_access_token(web_store, account.user_id)
+            target_id = (settings.get("googleCalendarId") or "").strip()
             calendars = await list_google_calendars(access_token)
-            return {"items": calendars}
+            # Solo el calendario secundario creado por Sincronía es editable bajo calendar.app.created.
+            scoped = [
+                {
+                    **cal,
+                    "canWrite": bool(target_id and cal["id"] == target_id),
+                    "accessRole": cal["accessRole"] if (target_id and cal["id"] == target_id) else "reader",
+                }
+                for cal in calendars
+            ]
+            return {"items": scoped}
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

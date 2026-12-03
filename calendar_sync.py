@@ -23,7 +23,20 @@ GOOGLE_OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 GOOGLE_CALENDAR_API_BASE = "https://www.googleapis.com/calendar/v3"
-GOOGLE_CALENDAR_SCOPES = "openid email https://www.googleapis.com/auth/calendar"
+# Least-privilege B1: gestiona únicamente el calendario dedicado creado por Sincronía
+# y mantiene acceso estricto de solo lectura sobre la lista y eventos personales para detectar topes.
+GOOGLE_CALENDAR_SCOPES = (
+    "openid email "
+    "https://www.googleapis.com/auth/calendar.app.created "
+    "https://www.googleapis.com/auth/calendar.calendarlist.readonly "
+    "https://www.googleapis.com/auth/calendar.events.readonly"
+)
+
+
+class GoogleCalendarApiError(RuntimeError):
+    def __init__(self, message: str, *, status_code: int = 0) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 PRIVACY_MODES = ("detailed", "initials", "private")
 
@@ -340,7 +353,7 @@ def build_google_authorize_url(
         "scope": GOOGLE_CALENDAR_SCOPES,
         "access_type": "offline",
         "prompt": "consent select_account",
-        "include_granted_scopes": "true",
+        "include_granted_scopes": "false",
         "state": state,
     }
     if login_hint.strip():
@@ -466,6 +479,7 @@ async def list_google_calendars(access_token: str) -> list[dict[str, Any]]:
             {
                 "id": cid,
                 "summary": str(item.get("summary") or cid),
+                "description": str(item.get("description") or ""),
                 "primary": bool(item.get("primary")),
                 "accessRole": str(item.get("accessRole") or "reader"),
                 "selected": bool(item.get("selected", True)),
@@ -475,35 +489,49 @@ async def list_google_calendars(access_token: str) -> list[dict[str, Any]]:
     return calendars
 
 
-async def ensure_sincronia_google_calendar(access_token: str) -> tuple[str, str]:
-    """Busca un calendario 'Sincronía' editable o lo crea; respalda en 'primary' si falla."""
-    try:
-        cals = await list_google_calendars(access_token)
-        for c in cals:
-            if c["summary"].strip().lower() in {"sincronía", "sincronia"} and c["accessRole"] in {"owner", "writer"}:
+async def ensure_sincronia_google_calendar(access_token: str, *, force_create: bool = False) -> tuple[str, str]:
+    """Busca o crea un calendario secundario dedicado 'Sincronía' propiedad de la app."""
+    if not force_create:
+        try:
+            cals = await list_google_calendars(access_token)
+            sincronia_candidates = [
+                c
+                for c in cals
+                if c["summary"].strip().lower() in {"sincronía", "sincronia"}
+                and c["accessRole"] in {"owner", "writer"}
+            ]
+            # Preferir calendario creado explícitamente por Sincronía si existe descripción coincidente
+            for c in sincronia_candidates:
+                if "agenda clínica sincronizada" in str(c.get("description") or "").lower():
+                    return c["id"], c["summary"]
+            if sincronia_candidates:
+                c = sincronia_candidates[0]
                 return c["id"], c["summary"]
+        except Exception as exc:
+            logger.warning("No se pudo inspeccionar calendarList antes de crear Sincronía (%s).", exc)
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(
-                f"{GOOGLE_CALENDAR_API_BASE}/calendars",
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "summary": "Sincronía",
-                    "description": "Agenda clínica sincronizada automáticamente desde Sincronía",
-                    "timeZone": "America/Santiago",
-                },
-            )
-        if resp.status_code in (200, 201):
-            created = resp.json()
-            cid = str(created.get("id") or "").strip()
-            if cid:
-                return cid, str(created.get("summary") or "Sincronía")
-    except Exception as exc:
-        logger.warning("No se pudo crear calendario dedicado Sincronía en Google (%s); se usará primary.", exc)
-    return "primary", "Principal (Google)"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            f"{GOOGLE_CALENDAR_API_BASE}/calendars",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "summary": "Sincronía",
+                "description": "Agenda clínica sincronizada automáticamente desde Sincronía",
+                "timeZone": "America/Santiago",
+            },
+        )
+    if resp.status_code in (200, 201):
+        created = resp.json()
+        cid = str(created.get("id") or "").strip()
+        if cid:
+            return cid, str(created.get("summary") or "Sincronía")
+    raise GoogleCalendarApiError(
+        f"No se pudo crear el calendario dedicado 'Sincronía' en Google Calendar (HTTP {resp.status_code}).",
+        status_code=resp.status_code,
+    )
 
 
 def _compute_entity_sync_hash(
@@ -573,7 +601,10 @@ async def _delete_google_event(client: httpx.AsyncClient, access_token: str, cal
         headers={"Authorization": f"Bearer {access_token}"},
     )
     if resp.status_code not in (200, 204, 404, 410):
-        raise RuntimeError(f"Error al eliminar evento en Google Calendar (HTTP {resp.status_code}).")
+        raise GoogleCalendarApiError(
+            f"Error al eliminar evento en Google Calendar (HTTP {resp.status_code}).",
+            status_code=resp.status_code,
+        )
 
 
 async def _upsert_google_event(
@@ -597,7 +628,10 @@ async def _upsert_google_event(
         if resp.status_code in (200, 201):
             return str(resp.json().get("id") or existing_event_id)
         if resp.status_code not in (404, 410):
-            raise RuntimeError(f"Error al actualizar evento en Google Calendar (HTTP {resp.status_code}).")
+            raise GoogleCalendarApiError(
+                f"Error al actualizar evento en Google Calendar (HTTP {resp.status_code}).",
+                status_code=resp.status_code,
+            )
 
     resp = await client.post(
         f"{GOOGLE_CALENDAR_API_BASE}/calendars/{cal_q}/events",
@@ -605,7 +639,10 @@ async def _upsert_google_event(
         json=body,
     )
     if resp.status_code not in (200, 201):
-        raise RuntimeError(f"Error al crear evento en Google Calendar (HTTP {resp.status_code}).")
+        raise GoogleCalendarApiError(
+            f"Error al crear evento en Google Calendar (HTTP {resp.status_code}).",
+            status_code=resp.status_code,
+        )
     eid = str(resp.json().get("id") or "").strip()
     if not eid:
         raise RuntimeError("Google Calendar no devolvió ID del evento creado.")
@@ -642,7 +679,14 @@ async def sync_user_google_calendar(
         pulled = 0
         try:
             access_token, settings = await ensure_valid_google_access_token(web_store, user_id)
-            target_cal_id = settings["googleCalendarId"] or "primary"
+            target_cal_id = (settings["googleCalendarId"] or "").strip()
+            if not target_cal_id or target_cal_id == "primary":
+                target_cal_id, new_cal_name = await ensure_sincronia_google_calendar(access_token, force_create=True)
+                settings = web_store.update_calendar_settings(
+                    user_id,
+                    google_calendar_id=target_cal_id,
+                    google_calendar_name=new_cal_name,
+                )
             privacy_mode = settings["privacyMode"]
             include_blocks = settings["includeBlocks"]
             prof = web_store.get_profile(user_id)["profesional"]
@@ -661,11 +705,18 @@ async def sync_user_google_calendar(
                 for b in blocks:
                     desired[("block", str(b["id"]).upper())] = b
 
+            migrated_app_cal = False
             async with httpx.AsyncClient(timeout=20.0) as client:
                 # 1. Eliminar en Google citas canceladas/borradas o cambios de calendario destino
                 for key, lnk in list(link_map.items()):
                     if key not in desired or lnk["calendarId"] != target_cal_id:
-                        await _delete_google_event(client, access_token, lnk["calendarId"], lnk["externalEventId"])
+                        try:
+                            await _delete_google_event(client, access_token, lnk["calendarId"], lnk["externalEventId"])
+                        except GoogleCalendarApiError as exc:
+                            # Si el vínculo antiguo apuntaba a un calendario personal sin permiso de escritura
+                            # tras migrar a calendar.app.created, limpiamos el vínculo local igualmente.
+                            if exc.status_code not in (403, 404, 410):
+                                raise
                         web_store.delete_calendar_event_link(user_id, "google", key[0], key[1])
                         link_map.pop(key, None)
                         deleted += 1
@@ -680,13 +731,41 @@ async def sync_user_google_calendar(
                         known_external_ids.add(existing["externalEventId"])
                         continue
                     body = _build_google_event_body(entity_type, entity_id, item, privacy_mode, prof)
-                    ext_id = await _upsert_google_event(
-                        client,
-                        access_token,
-                        target_cal_id,
-                        existing["externalEventId"] if existing else None,
-                        body,
-                    )
+                    try:
+                        ext_id = await _upsert_google_event(
+                            client,
+                            access_token,
+                            target_cal_id,
+                            existing["externalEventId"] if existing else None,
+                            body,
+                        )
+                    except GoogleCalendarApiError as exc:
+                        if exc.status_code in (403, 404) and not migrated_app_cal:
+                            migrated_app_cal = True
+                            old_cal_id = target_cal_id
+                            target_cal_id, new_cal_name = await ensure_sincronia_google_calendar(
+                                access_token,
+                                force_create=True,
+                            )
+                            web_store.update_calendar_settings(
+                                user_id,
+                                google_calendar_id=target_cal_id,
+                                google_calendar_name=new_cal_name,
+                            )
+                            for lkey, lval in list(link_map.items()):
+                                if lval["calendarId"] == old_cal_id:
+                                    web_store.delete_calendar_event_link(user_id, "google", lkey[0], lkey[1])
+                                    link_map.pop(lkey, None)
+                            sync_hash = _compute_entity_sync_hash(entity_type, item, privacy_mode, prof, target_cal_id)
+                            ext_id = await _upsert_google_event(
+                                client,
+                                access_token,
+                                target_cal_id,
+                                None,
+                                body,
+                            )
+                        else:
+                            raise
                     web_store.upsert_calendar_event_link(
                         user_id,
                         "google",
