@@ -32,16 +32,26 @@ from public_booking import (
     validate_review_submission,
     validate_slot_still_available,
 )
-from rut_utils import limpiar_rut
+from rut_utils import es_rut_valido, formatear_rut_visual, limpiar_rut
 from tenant_store import inicio_dia_chile, mascarar_rut, resolver_database_path
 
 
 def _norm_rut_key(rut: str) -> str:
-    """Retorna clave canónica '<cuerpo>-<DV>' para comparar RUTs sin puntos ni formato distinto."""
+    """Retorna clave canónica '<cuerpo>-<DV>' para comparar RUTs sin puntos, espacios ni ceros iniciales."""
     cuerpo, dv = limpiar_rut(rut or "")
     if not cuerpo or not dv or not cuerpo.isdigit() or len(cuerpo) < 6:
         return ""
     return f"{int(cuerpo)}-{dv}"
+
+
+def _sanitize_pdf_url(url: str) -> str:
+    """Elimina enlaces legados de integraciones discontinuadas (p. ej. RedCumbre)."""
+    clean = str(url or "").strip()
+    if not clean:
+        return ""
+    if "redcumbre" in clean.lower():
+        return ""
+    return clean
 
 
 def mascarar_email(email: str) -> str:
@@ -710,6 +720,14 @@ class WebStore:
             CREATE INDEX IF NOT EXISTS idx_web_public_reviews_user_status
             ON web_public_reviews (user_id, status, created_at)
             """,
+            """
+            CREATE TABLE IF NOT EXISTS web_patient_duplicate_dismissals (
+                user_id TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                created_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (user_id, signature)
+            )
+            """,
         ]
         with self._tx() as conn:
             for stmt in statements:
@@ -721,6 +739,7 @@ class WebStore:
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_until DOUBLE PRECISION",
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_cycles_paid INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS trial_blocked_reason TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_appointments ADD COLUMN IF NOT EXISTS cobrar_inasistencia INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_documento TEXT NOT NULL DEFAULT 'bhe'",
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_retencion TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS documento_enviado INTEGER NOT NULL DEFAULT 0",
@@ -736,6 +755,12 @@ class WebStore:
                 ):
                     self._exec(conn, pg_alter)
             else:
+                appt_cols = {c.get("name") for c in self._fetchall(conn, "PRAGMA table_info(web_appointments)")}
+                if "cobrar_inasistencia" not in appt_cols:
+                    self._exec(
+                        conn,
+                        "ALTER TABLE web_appointments ADD COLUMN cobrar_inasistencia INTEGER NOT NULL DEFAULT 0",
+                    )
                 cols = self._fetchall(conn, "PRAGMA table_info(web_accounts)")
                 col_names = {c.get("name") for c in cols}
                 if "apple_original_tx_id" not in col_names:
@@ -805,6 +830,7 @@ class WebStore:
                 "web_payments",
                 "web_agenda_blocks",
                 "web_appointments",
+                "web_patient_duplicate_dismissals",
                 "web_patients",
                 "web_profiles",
                 "web_accounts",
@@ -1153,6 +1179,7 @@ class WebStore:
                 "web_payments",
                 "web_agenda_blocks",
                 "web_appointments",
+                "web_patient_duplicate_dismissals",
                 "web_patients",
                 "web_profiles",
                 "web_accounts",
@@ -1527,6 +1554,10 @@ class WebStore:
         if modalidad not in ("Presencial", "Online"):
             modalidad = "Presencial"
         nombre_val = str(data.get("nombre") or (existing["nombre"] if existing else "") or "Paciente").strip() or "Paciente"
+        raw_rut = str(data.get("rut", "")).strip()
+        rut_norm = formatear_rut_visual(raw_rut) if (raw_rut and es_rut_valido(raw_rut)) else raw_rut
+        raw_rut_bol = str(data.get("rutBoleta", "")).strip()
+        rut_bol_norm = formatear_rut_visual(raw_rut_bol) if (raw_rut_bol and es_rut_valido(raw_rut_bol)) else raw_rut_bol
         self._exec(
             conn,
             """
@@ -1561,7 +1592,7 @@ class WebStore:
                 user_id,
                 pid,
                 nombre_val,
-                str(data.get("rut", "")).strip(),
+                rut_norm,
                 str(data.get("direccion", "")).strip(),
                 str(data.get("adultoResponsable", "")).strip(),
                 str(data.get("telefono", "")).strip(),
@@ -1576,7 +1607,7 @@ class WebStore:
                 str(data.get("telefonoApoderado", "")).strip(),
                 1 if data.get("boletaAOtro", False) else 0,
                 str(data.get("nombreBoleta", "")).strip(),
-                str(data.get("rutBoleta", "")).strip(),
+                rut_bol_norm,
                 str(data.get("correoBoleta", "")).strip(),
                 created_at,
                 now,
@@ -1623,6 +1654,250 @@ class WebStore:
                 if _norm_rut_key(str(r.get("rut") or "")) == target_key:
                     return self._row_to_patient(r)
         return None
+
+    def list_duplicate_patient_groups(self, user_id: str, include_dismissed: bool = False) -> list[dict[str, Any]]:
+        """Detecta grupos de pacientes que comparten el mismo RUT normalizado."""
+        with self._tx() as conn:
+            pat_rows = self._fetchall(conn, "SELECT * FROM web_patients WHERE user_id = ? ORDER BY created_at ASC", (user_id,))
+            appt_rows = self._fetchall(conn, "SELECT paciente_id, fecha FROM web_appointments WHERE user_id = ?", (user_id,))
+            pay_rows = self._fetchall(conn, "SELECT paciente_id, boleta_emitida, monto FROM web_payments WHERE user_id = ?", (user_id,))
+            dismiss_rows = self._fetchall(conn, "SELECT signature FROM web_patient_duplicate_dismissals WHERE user_id = ?", (user_id,))
+
+        dismissed_sigs = {str(r["signature"]) for r in dismiss_rows}
+        citas_count: dict[str, int] = {}
+        last_fecha: dict[str, str] = {}
+        for a in appt_rows:
+            pid = str(a["paciente_id"]).upper()
+            citas_count[pid] = citas_count.get(pid, 0) + 1
+            f_val = str(a["fecha"] or "")
+            if f_val > last_fecha.get(pid, ""):
+                last_fecha[pid] = f_val
+
+        pagos_count: dict[str, int] = {}
+        boletas_count: dict[str, int] = {}
+        for p in pay_rows:
+            pid = str(p["paciente_id"]).upper()
+            pagos_count[pid] = pagos_count.get(pid, 0) + 1
+            if int(p.get("boleta_emitida") or 0) == 1:
+                boletas_count[pid] = boletas_count.get(pid, 0) + 1
+
+        by_rut: dict[str, list[dict[str, Any]]] = {}
+        for r in pat_rows:
+            rk = _norm_rut_key(str(r.get("rut") or ""))
+            if not rk:
+                continue
+            by_rut.setdefault(rk, []).append(r)
+
+        groups: list[dict[str, Any]] = []
+        for rk, rlist in by_rut.items():
+            if len(rlist) < 2:
+                continue
+            ids = sorted(str(r["id"]).upper() for r in rlist)
+            sig = "|".join(ids)
+            is_dismissed = sig in dismissed_sigs
+            if is_dismissed and not include_dismissed:
+                continue
+            items = []
+            for r in rlist:
+                pat = self._row_to_patient(r)
+                pid = pat["id"].upper()
+                items.append(
+                    {
+                        "patient": pat,
+                        "citasCount": citas_count.get(pid, 0),
+                        "pagosCount": pagos_count.get(pid, 0),
+                        "boletasCount": boletas_count.get(pid, 0),
+                        "lastAppointmentAt": last_fecha.get(pid) or None,
+                    }
+                )
+            groups.append(
+                {
+                    "rutKey": rk,
+                    "rutFormatted": formatear_rut_visual(rk) if es_rut_valido(rk) else rk,
+                    "signature": sig,
+                    "dismissed": is_dismissed,
+                    "records": items,
+                }
+            )
+        groups.sort(key=lambda g: g["rutKey"])
+        return groups
+
+    def dismiss_duplicate_patient_group(self, user_id: str, patient_ids: list[str]) -> str:
+        """Registra que el profesional eligió conservar separados los registros indicados."""
+        cleaned = sorted({str(pid or "").strip().upper() for pid in patient_ids if str(pid or "").strip()})
+        if len(cleaned) < 2:
+            raise ValueError("Se requieren al menos dos pacientes para registrar conservar por separado.")
+        sig = "|".join(cleaned)
+        now = time.time()
+        with self._tx() as conn:
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_patient_duplicate_dismissals (user_id, signature, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id, signature) DO UPDATE SET created_at = excluded.created_at
+                """,
+                (user_id, sig, now),
+            )
+        return sig
+
+    def merge_patients(
+        self,
+        user_id: str,
+        primary_id: str,
+        secondary_ids: list[str],
+        field_overrides: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Fusiona pacientes duplicados preservando todo el historial clínico, cobros, boletas y reservas."""
+        prim_id = str(primary_id or "").strip().upper()
+        sec_ids = [
+            str(sid or "").strip().upper()
+            for sid in secondary_ids
+            if str(sid or "").strip() and str(sid or "").strip().upper() != prim_id
+        ]
+        # Preserva orden único
+        seen_s: set[str] = set()
+        sec_unique: list[str] = []
+        for sid in sec_ids:
+            if sid not in seen_s:
+                seen_s.add(sid)
+                sec_unique.append(sid)
+
+        if not prim_id or not sec_unique:
+            raise ValueError("Debes indicar un registro principal y al menos un registro duplicado a fusionar.")
+
+        now = time.time()
+        overrides = dict(field_overrides or {})
+        with self._tx() as conn:
+            prim_row = self._fetchone(conn, "SELECT * FROM web_patients WHERE user_id = ? AND id = ?", (user_id, prim_id))
+            if prim_row is None:
+                raise KeyError("El paciente principal seleccionado no existe.")
+            sec_rows: list[dict[str, Any]] = []
+            for sid in sec_unique:
+                srow = self._fetchone(conn, "SELECT * FROM web_patients WHERE user_id = ? AND id = ?", (user_id, sid))
+                if srow is None:
+                    raise KeyError(f"El paciente secundario {sid} no existe.")
+                sec_rows.append(srow)
+
+            merged = self._row_to_patient(prim_row)
+            sec_dicts = [self._row_to_patient(sr) for sr in sec_rows]
+
+            str_fields = (
+                "nombre",
+                "rut",
+                "direccion",
+                "adultoResponsable",
+                "telefono",
+                "correo",
+                "modalidad",
+                "parentescoApoderado",
+                "telefonoApoderado",
+                "nombreBoleta",
+                "rutBoleta",
+                "correoBoleta",
+            )
+            for fld in str_fields:
+                cur_v = str(merged.get(fld) or "").strip()
+                if not cur_v:
+                    for sd in sec_dicts:
+                        cand = str(sd.get(fld) or "").strip()
+                        if cand:
+                            merged[fld] = cand
+                            break
+                if fld in overrides and overrides[fld] is not None:
+                    merged[fld] = str(overrides[fld]).strip()
+
+            merged["esActivo"] = bool(overrides.get("esActivo")) if "esActivo" in overrides else (
+                bool(merged.get("esActivo")) or any(bool(sd.get("esActivo")) for sd in sec_dicts)
+            )
+            if "esMenorDeEdad" in overrides and overrides["esMenorDeEdad"] is not None:
+                merged["esMenorDeEdad"] = bool(overrides["esMenorDeEdad"])
+            else:
+                merged["esMenorDeEdad"] = bool(merged.get("esMenorDeEdad")) or any(bool(sd.get("esMenorDeEdad")) for sd in sec_dicts)
+            if "boletaAOtro" in overrides and overrides["boletaAOtro"] is not None:
+                merged["boletaAOtro"] = bool(overrides["boletaAOtro"])
+            else:
+                merged["boletaAOtro"] = bool(merged.get("boletaAOtro")) or any(bool(sd.get("boletaAOtro")) for sd in sec_dicts)
+            if "valorSesion" in overrides and overrides["valorSesion"] is not None:
+                merged["valorSesion"] = max(0, int(overrides["valorSesion"]))
+            elif int(merged.get("valorSesion") or 0) <= 0:
+                for sd in sec_dicts:
+                    if int(sd.get("valorSesion") or 0) > 0:
+                        merged["valorSesion"] = int(sd["valorSesion"])
+                        break
+
+            # Preserva fechas de registro / primera sesión más antiguas válidas
+            reg_dates = [str(merged.get("fechaRegistro") or "")] + [str(sd.get("fechaRegistro") or "") for sd in sec_dicts]
+            prim_dates = [str(merged.get("fechaPrimeraSesion") or "")] + [str(sd.get("fechaPrimeraSesion") or "") for sd in sec_dicts]
+            valid_reg = sorted(d for d in reg_dates if d)
+            valid_prim = sorted(d for d in prim_dates if d)
+            if valid_reg:
+                merged["fechaRegistro"] = valid_reg[0]
+            if valid_prim:
+                merged["fechaPrimeraSesion"] = valid_prim[0]
+
+            saved_primary = self._upsert_patient_tx(conn, user_id, merged, prim_id, now, existing=prim_row)
+            merged_name = saved_primary["nombre"]
+
+            reassigned_appts = 0
+            reassigned_payments = 0
+            reassigned_bookings = 0
+            for sid in sec_unique:
+                cur_a = self._exec(
+                    conn,
+                    "UPDATE web_appointments SET paciente_id = ?, nombre_paciente = ?, updated_at = ? WHERE user_id = ? AND paciente_id = ?",
+                    (prim_id, merged_name, now, user_id, sid),
+                )
+                reassigned_appts += int(getattr(cur_a, "rowcount", 0) or 0)
+
+                cur_p = self._exec(
+                    conn,
+                    "UPDATE web_payments SET paciente_id = ?, nombre_paciente = ?, updated_at = ? WHERE user_id = ? AND paciente_id = ?",
+                    (prim_id, merged_name, now, user_id, sid),
+                )
+                reassigned_payments += int(getattr(cur_p, "rowcount", 0) or 0)
+
+                cur_b = self._exec(
+                    conn,
+                    "UPDATE web_public_bookings SET patient_id = ?, patient_name = ?, updated_at = ? WHERE user_id = ? AND patient_id = ?",
+                    (prim_id, merged_name, now, user_id, sid),
+                )
+                reassigned_bookings += int(getattr(cur_b, "rowcount", 0) or 0)
+
+                self._exec(
+                    conn,
+                    "UPDATE web_public_reviews SET patient_id = ?, patient_name = ?, updated_at = ? WHERE user_id = ? AND patient_id = ?",
+                    (prim_id, merged_name, now, user_id, sid),
+                )
+                self._delete_entity_tx(
+                    conn,
+                    user_id=user_id,
+                    table="web_patients",
+                    entity_type="patient",
+                    entity_id=sid,
+                    deleted_at=now,
+                )
+
+            # También sincronizar nombre_paciente si cambió en citas/pagos existentes del primario
+            self._exec(
+                conn,
+                "UPDATE web_appointments SET nombre_paciente = ?, updated_at = ? WHERE user_id = ? AND paciente_id = ? AND nombre_paciente <> ?",
+                (merged_name, now, user_id, prim_id, merged_name),
+            )
+            self._exec(
+                conn,
+                "UPDATE web_payments SET nombre_paciente = ?, updated_at = ? WHERE user_id = ? AND paciente_id = ? AND nombre_paciente <> ?",
+                (merged_name, now, user_id, prim_id, merged_name),
+            )
+            self._exec(conn, "DELETE FROM web_patient_duplicate_dismissals WHERE user_id = ?", (user_id,))
+
+            return {
+                "patient": saved_primary,
+                "mergedIds": sec_unique,
+                "reassignedAppointments": reassigned_appts,
+                "reassignedPayments": reassigned_payments,
+                "reassignedBookings": reassigned_bookings,
+            }
 
     def bulk_create_patients(self, user_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
         """Inserta hasta 1000 pacientes en una sola transacción omitiendo nombres y RUTs duplicados."""
@@ -1720,6 +1995,7 @@ class WebStore:
             "duracion": int(row["duracion"]),
             "modalidad": row["modalidad"],
             "estado": row["estado"],
+            "cobrarInasistencia": bool(int(row.get("cobrar_inasistencia") or 0)),
             "notas": row["notas"],
             "linkReunion": row["link_reunion"],
             "updatedAt": float(row["updated_at"]),
@@ -1734,6 +2010,50 @@ class WebStore:
             )
             return [self._row_to_appointment(r) for r in rows]
 
+    def _find_time_conflict_tx(
+        self,
+        conn: Any,
+        user_id: str,
+        start_iso: str,
+        duration_minutes: int,
+        exclude_appointment_id: Optional[str] = None,
+        exclude_block_id: Optional[str] = None,
+        buffer_minutes: int = 0,
+    ) -> Optional[str]:
+        inicio_ts = parse_iso_timestamp(start_iso)
+        fin_ts = inicio_ts + max(15, duration_minutes) * 60
+        buf_sec = max(0, int(buffer_minutes)) * 60.0
+        excl_a = str(exclude_appointment_id or "").strip().upper()
+        excl_b = str(exclude_block_id or "").strip().upper()
+        appts = self._fetchall(
+            conn,
+            "SELECT id, nombre_paciente, fecha, duracion, estado FROM web_appointments WHERE user_id = ?",
+            (user_id,),
+        )
+        for a in appts:
+            aid = str(a["id"]).strip().upper()
+            if (excl_a and aid == excl_a) or a["estado"] == "Cancelada":
+                continue
+            a_start = parse_iso_timestamp(a["fecha"])
+            a_end = a_start + max(15, int(a["duracion"])) * 60
+            if inicio_ts < (a_end + buf_sec) and (a_start - buf_sec) < fin_ts:
+                return f"Se superpone con la sesión de {a['nombre_paciente']}."
+
+        blocks = self._fetchall(
+            conn,
+            "SELECT id, motivo, fecha_inicio, duracion_minutos FROM web_agenda_blocks WHERE user_id = ?",
+            (user_id,),
+        )
+        for b in blocks:
+            bid = str(b["id"]).strip().upper()
+            if excl_b and bid == excl_b:
+                continue
+            b_start = parse_iso_timestamp(b["fecha_inicio"])
+            b_end = b_start + max(15, int(b["duracion_minutos"])) * 60
+            if inicio_ts < b_end and b_start < fin_ts:
+                return f"Horario bloqueado ({b['motivo']})."
+        return None
+
     def find_time_conflict(
         self,
         user_id: str,
@@ -1742,35 +2062,15 @@ class WebStore:
         exclude_appointment_id: Optional[str] = None,
         exclude_block_id: Optional[str] = None,
     ) -> Optional[str]:
-        inicio_ts = parse_iso_timestamp(start_iso)
-        fin_ts = inicio_ts + max(15, duration_minutes) * 60
         with self._tx() as conn:
-            appts = self._fetchall(
+            return self._find_time_conflict_tx(
                 conn,
-                "SELECT id, nombre_paciente, fecha, duracion, estado FROM web_appointments WHERE user_id = ?",
-                (user_id,),
+                user_id,
+                start_iso,
+                duration_minutes,
+                exclude_appointment_id=exclude_appointment_id,
+                exclude_block_id=exclude_block_id,
             )
-            for a in appts:
-                if a["id"] == exclude_appointment_id or a["estado"] == "Cancelada":
-                    continue
-                a_start = parse_iso_timestamp(a["fecha"])
-                a_end = a_start + max(15, int(a["duracion"])) * 60
-                if inicio_ts < a_end and a_start < fin_ts:
-                    return f"Se superpone con la sesión de {a['nombre_paciente']}."
-
-            blocks = self._fetchall(
-                conn,
-                "SELECT id, motivo, fecha_inicio, duracion_minutos FROM web_agenda_blocks WHERE user_id = ?",
-                (user_id,),
-            )
-            for b in blocks:
-                if b["id"] == exclude_block_id:
-                    continue
-                b_start = parse_iso_timestamp(b["fecha_inicio"])
-                b_end = b_start + max(15, int(b["duracion_minutos"])) * 60
-                if inicio_ts < b_end and b_start < fin_ts:
-                    return f"Horario bloqueado ({b['motivo']})."
-        return None
 
     def _upsert_appointment_tx(
         self,
@@ -1786,20 +2086,28 @@ class WebStore:
         if modalidad not in ("Presencial", "Online"):
             modalidad = "Presencial"
         estado = data.get("estado", "Agendada")
-        if estado not in ("Agendada", "Realizada", "Cancelada"):
+        if estado not in ("Agendada", "Realizada", "Cancelada", "Inasistencia"):
             estado = "Agendada"
 
         if existing is None:
             existing = self._fetchone(conn, "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?", (user_id, aid))
         created_at = float(existing["created_at"]) if existing else now
         fecha = normalize_iso(data.get("fecha") or (existing["fecha"] if existing else None))
+        cobrar_inasist = (
+            1
+            if ("cobrarInasistencia" in data and bool(data.get("cobrarInasistencia")))
+            or ("cobrarInasistencia" not in data and existing is not None and int(existing.get("cobrar_inasistencia") or 0) == 1)
+            else 0
+        )
+        if estado != "Inasistencia":
+            cobrar_inasist = 0
         self._exec(
             conn,
             """
             INSERT INTO web_appointments (
                 user_id, id, paciente_id, nombre_paciente, fecha, duracion,
-                modalidad, estado, notas, link_reunion, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                modalidad, estado, cobrar_inasistencia, notas, link_reunion, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, id) DO UPDATE SET
                 paciente_id = excluded.paciente_id,
                 nombre_paciente = excluded.nombre_paciente,
@@ -1807,6 +2115,7 @@ class WebStore:
                 duracion = excluded.duracion,
                 modalidad = excluded.modalidad,
                 estado = excluded.estado,
+                cobrar_inasistencia = excluded.cobrar_inasistencia,
                 notas = excluded.notas,
                 link_reunion = excluded.link_reunion,
                 updated_at = excluded.updated_at
@@ -1820,6 +2129,7 @@ class WebStore:
                 max(15, int(data.get("duracion", 60))),
                 modalidad,
                 estado,
+                cobrar_inasist,
                 str(data.get("notas", "")),
                 str(data.get("linkReunion", "")).strip(),
                 created_at,
@@ -1850,6 +2160,36 @@ class WebStore:
                 item = {**base_data, "id": None, "fecha": dt_iso}
                 created.append(self._upsert_appointment_tx(conn, user_id, item, None, now))
         return created
+
+    def bulk_update_appointments_status(
+        self,
+        user_id: str,
+        appointment_ids: list[str],
+        estado: str,
+        cobrar_inasistencia: Optional[bool] = None,
+    ) -> list[dict[str, Any]]:
+        """Actualiza el estado de múltiples citas en una sola transacción (para regularización masiva o deshacer)."""
+        if estado not in ("Agendada", "Realizada", "Cancelada", "Inasistencia"):
+            raise ValueError("Estado de cita inválido.")
+        now = time.time()
+        updated: list[dict[str, Any]] = []
+        with self._tx() as conn:
+            for raw_id in appointment_ids[:500]:
+                aid = str(raw_id or "").strip().upper()
+                if not aid:
+                    continue
+                existing = self._fetchone(conn, "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?", (user_id, aid))
+                if existing is None:
+                    continue
+                row_dict = self._row_to_appointment(existing)
+                row_dict["estado"] = estado
+                if estado == "Inasistencia":
+                    if cobrar_inasistencia is not None:
+                        row_dict["cobrarInasistencia"] = bool(cobrar_inasistencia)
+                else:
+                    row_dict["cobrarInasistencia"] = False
+                updated.append(self._upsert_appointment_tx(conn, user_id, row_dict, aid, now, existing=existing))
+        return updated
 
     def delete_appointment(self, user_id: str, appointment_id: str) -> bool:
         now = time.time()
@@ -1947,7 +2287,7 @@ class WebStore:
             "observacion": row["observacion"],
             "boletaEmitida": bool(row["boleta_emitida"]),
             "folioBoleta": int(row["folio_boleta"]) if row["folio_boleta"] is not None else None,
-            "urlPdfBoleta": row["url_pdf_boleta"],
+            "urlPdfBoleta": _sanitize_pdf_url(row["url_pdf_boleta"]),
             "retencionSII": int(row["retencion_sii"]),
             "montoBruto": int(row["monto_bruto"]),
             "tipoDocumento": str(row.get("tipo_documento") or "bhe"),
@@ -2070,7 +2410,7 @@ class WebStore:
                 str(data.get("observacion", "")),
                 1 if boleta_emitida else 0,
                 int(folio_val) if folio_val is not None else None,
-                str(data.get("urlPdfBoleta", "")),
+                _sanitize_pdf_url(str(data.get("urlPdfBoleta", ""))),
                 max(0, int(data.get("retencionSII", 0))),
                 max(0, int(data.get("montoBruto", 0))),
                 tipo_documento,
@@ -3671,14 +4011,14 @@ class WebStore:
         guardian_phone: str,
         now: float,
     ) -> dict[str, Any]:
-        clean_rut_norm = re.sub(r"[^0-9kK]", "", rut or "").upper()
+        clean_rut_norm = _norm_rut_key(rut or "")
         clean_email_norm = (correo or "").strip().lower()
         rows = self._fetchall(conn, "SELECT * FROM web_patients WHERE user_id = ?", (user_id,))
 
         matched: Optional[dict[str, Any]] = None
         if clean_rut_norm:
             for row in rows:
-                row_rut_norm = re.sub(r"[^0-9kK]", "", str(row.get("rut") or "")).upper()
+                row_rut_norm = _norm_rut_key(str(row.get("rut") or ""))
                 if row_rut_norm and row_rut_norm == clean_rut_norm:
                     matched = row
                     break
@@ -3772,6 +4112,16 @@ class WebStore:
                 modality=modality,
                 now_ts=now,
             )
+            dur_booking = int(service.get("duracion") or 50)
+            conflict_msg = self._find_time_conflict_tx(
+                conn,
+                user_id,
+                canonical_iso,
+                dur_booking,
+                buffer_minutes=int(settings.get("bufferMinutes") or 0),
+            )
+            if conflict_msg:
+                raise BookingError(409, f"El horario elegido se superpone con la agenda del profesional: {conflict_msg}")
 
             patient = self._find_or_create_patient_tx(
                 conn,
@@ -3955,6 +4305,17 @@ class WebStore:
                 now_ts=now,
                 exclude_appointment_id=appt["id"],
             )
+            dur_resched = int(service.get("duracion") or appt["duracion"])
+            conflict_msg = self._find_time_conflict_tx(
+                conn,
+                user_id,
+                canonical_iso,
+                dur_resched,
+                exclude_appointment_id=appt["id"],
+                buffer_minutes=int(settings.get("bufferMinutes") or 0),
+            )
+            if conflict_msg:
+                raise BookingError(409, f"El nuevo horario se superpone con la agenda del profesional: {conflict_msg}")
 
             prof = profile["profesional"]
             link_reunion = str(prof.get("linkReunionVirtual") or "").strip() if final_modality == "Online" else ""

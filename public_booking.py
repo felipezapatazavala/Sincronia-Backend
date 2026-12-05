@@ -338,7 +338,7 @@ def sanitize_booking_settings_payload(
     }
 
 
-def _parse_ts(value: Any) -> Optional[float]:
+def _parse_ts(value: Any, default_tz: Any = timezone.utc) -> Optional[float]:
     raw = str(value or "").strip()
     if not raw:
         return None
@@ -346,7 +346,7 @@ def _parse_ts(value: Any) -> Optional[float]:
     try:
         dt = datetime.fromisoformat(normalized)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=default_tz)
         return dt.timestamp()
     except ValueError:
         return None
@@ -359,6 +359,7 @@ def _build_busy_intervals(
     *,
     buffer_minutes: int,
     exclude_appointment_id: Optional[str] = None,
+    default_tz: Any = timezone.utc,
 ) -> list[tuple[float, float]]:
     buf_sec = max(0, int(buffer_minutes)) * 60.0
     excl = (exclude_appointment_id or "").strip().upper()
@@ -370,14 +371,14 @@ def _build_busy_intervals(
             continue
         if str(a.get("estado") or "Agendada") == "Cancelada":
             continue
-        s = _parse_ts(a.get("fecha"))
+        s = _parse_ts(a.get("fecha"), default_tz=default_tz)
         if s is None:
             continue
         dur = max(15, int(a.get("duracion") or 50)) * 60.0
         busy.append((s - buf_sec, s + dur + buf_sec))
 
     for b in blocks:
-        s = _parse_ts(b.get("fechaInicio"))
+        s = _parse_ts(b.get("fechaInicio"), default_tz=default_tz)
         if s is None:
             continue
         dur = max(15, int(b.get("duracionMinutos") or 60)) * 60.0
@@ -386,8 +387,8 @@ def _build_busy_intervals(
     for ev in external_events:
         if ev.get("allDay"):
             continue
-        s = _parse_ts(ev.get("start"))
-        e = _parse_ts(ev.get("end"))
+        s = _parse_ts(ev.get("start"), default_tz=default_tz)
+        e = _parse_ts(ev.get("end"), default_tz=default_tz)
         if s is None or e is None or e <= s:
             continue
         busy.append((s, e))
@@ -496,6 +497,7 @@ def compute_available_slots(
         external_events,
         buffer_minutes=buffer_minutes,
         exclude_appointment_id=exclude_appointment_id,
+        default_tz=tz,
     )
 
     day_buckets: list[dict[str, Any]] = []
@@ -570,14 +572,14 @@ def validate_slot_still_available(
     exclude_appointment_id: Optional[str] = None,
 ) -> tuple[str, dict[str, Any], str]:
     """Verifica atómicamente que el horario solicitado siga libre dentro de la grilla del profesional."""
-    ts = _parse_ts(start_iso)
-    if ts is None:
-        raise BookingError(422, "El horario seleccionado no es válido.")
-
     try:
         tz = ZoneInfo(settings.get("timezone") or DEFAULT_TIMEZONE)
     except ZoneInfoNotFoundError:
         tz = ZoneInfo(DEFAULT_TIMEZONE)
+
+    ts = _parse_ts(start_iso, default_tz=tz)
+    if ts is None:
+        raise BookingError(422, "El horario seleccionado no es válido.")
 
     target_date_str = datetime.fromtimestamp(ts, tz=tz).date().isoformat()
     avail = compute_available_slots(
@@ -601,7 +603,24 @@ def validate_slot_still_available(
     )
     if not matched:
         raise BookingError(409, "Ese horario ya fue ocupado o quedó fuera de disponibilidad. Por favor elige otro cupo.")
-    return canonical_iso, avail["service"], avail["modality"]
+
+    # Verificación directa independiente contra todas las citas manuales, bloqueos y eventos externos
+    service = avail["service"]
+    dur_sec = max(15, int(service.get("duracion") or 50)) * 60.0
+    buffer_minutes = max(0, int(settings.get("bufferMinutes") or 0))
+    busy_intervals = _build_busy_intervals(
+        appointments,
+        blocks,
+        external_events,
+        buffer_minutes=buffer_minutes,
+        exclude_appointment_id=exclude_appointment_id,
+        default_tz=tz,
+    )
+    e_ts = ts + dur_sec
+    if any(ts < b_end and b_start < e_ts for b_start, b_end in busy_intervals):
+        raise BookingError(409, "Ese horario coincide con una cita o bloqueo ya registrado en la agenda del profesional.")
+
+    return canonical_iso, service, avail["modality"]
 
 
 def build_google_calendar_patient_url(

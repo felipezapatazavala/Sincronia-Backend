@@ -756,6 +756,33 @@ class TestPublicBooking(unittest.TestCase):
             pub_after_hide = self.client.get("/api/v1/web/public/booking/dr-andres-vega").json()
             self.assertEqual(pub_after_hide["reviewsSummary"], {"count": 1, "average": 5.0})
 
+            # Validar que una reserva pública nunca se superpone con una cita manual agendada fuera de la grilla exacta
+            r_manual_offgrid = self.client.post(
+                "/api/v1/web/appointments",
+                headers=headers,
+                json={
+                    "pacienteID": pac_manual["id"],
+                    "nombrePaciente": pac_manual["nombre"],
+                    "fecha": "2030-01-14T13:15:00Z",  # 10:15 America/Santiago -> se topa con cupo de 10:00 (50m) y 11:00
+                    "duracion": 50,
+                    "modalidad": "Presencial",
+                    "estado": "Agendada",
+                },
+            )
+            self.assertEqual(r_manual_offgrid.status_code, 200, r_manual_offgrid.text)
+            r_try_overlap = self.client.post(
+                "/api/v1/web/public/booking/dr-andres-vega/book",
+                json={
+                    "startIso": "2030-01-14T13:00:00Z",
+                    "modality": "Presencial",
+                    "patientName": "Paciente Solapado",
+                    "patientRut": "16.420.315-8",
+                    "patientEmail": "solapado@ejemplo.cl",
+                    "patientPhone": "+56 9 4444 3333",
+                },
+            )
+            self.assertEqual(r_try_overlap.status_code, 409)
+
             # Limpiar cuenta borra reseñas e invitaciones sin dejar rastros
             self.assertEqual(self.client.delete("/api/v1/web/account", headers=headers).status_code, 200)
 

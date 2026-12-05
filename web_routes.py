@@ -251,10 +251,27 @@ class AppointmentBulkCreateRequest(BaseModel):
     dates: list[str] = Field(min_length=1, max_length=52)
     duracion: int = Field(default=60, ge=15, le=480)
     modalidad: Literal["Presencial", "Online"] = "Presencial"
-    estado: Literal["Agendada", "Realizada", "Cancelada"] = "Agendada"
+    estado: Literal["Agendada", "Realizada", "Cancelada", "Inasistencia"] = "Agendada"
+    cobrarInasistencia: bool = False
     notas: str = Field(default="", max_length=4000)
     linkReunion: str = Field(default="", max_length=500)
     ignoreConflict: bool = False
+
+
+class AppointmentBulkStatusRequest(BaseModel):
+    appointmentIds: list[str] = Field(min_length=1, max_length=500)
+    estado: Literal["Agendada", "Realizada", "Cancelada", "Inasistencia"]
+    cobrarInasistencia: Optional[bool] = None
+
+
+class PatientDuplicateDismissRequest(BaseModel):
+    patientIds: list[str] = Field(min_length=2, max_length=50)
+
+
+class PatientMergeRequest(BaseModel):
+    primaryPatientId: str = Field(min_length=4, max_length=64)
+    secondaryPatientIds: list[str] = Field(min_length=1, max_length=50)
+    fieldOverrides: Optional[dict[str, Any]] = None
 
 
 class EmailNotificationRequest(BaseModel):
@@ -288,7 +305,8 @@ class AppointmentPayload(BaseModel):
     fecha: str
     duracion: int = Field(default=60, ge=15, le=480)
     modalidad: Literal["Presencial", "Online"] = "Presencial"
-    estado: Literal["Agendada", "Realizada", "Cancelada"] = "Agendada"
+    estado: Literal["Agendada", "Realizada", "Cancelada", "Inasistencia"] = "Agendada"
+    cobrarInasistencia: bool = False
     notas: str = Field(default="", max_length=4000)
     linkReunion: str = Field(default="", max_length=500)
     ignoreConflict: bool = False
@@ -1118,6 +1136,52 @@ def build_web_router(
         deleted_count = get_web_store().clear_all_patients(account.user_id)
         return {"ok": True, "deletedCount": deleted_count}
 
+    @router.get("/patients/duplicates")
+    async def list_web_patient_duplicates(
+        request: Request,
+        response: Response,
+        includeDismissed: bool = False,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        groups = get_web_store().list_duplicate_patient_groups(account.user_id, include_dismissed=includeDismissed)
+        return {"groups": groups}
+
+    @router.post("/patients/duplicates/dismiss")
+    async def dismiss_web_patient_duplicates(
+        req: PatientDuplicateDismissRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        try:
+            sig = get_web_store().dismiss_duplicate_patient_group(account.user_id, req.patientIds)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "signature": sig}
+
+    @router.post("/patients/merge")
+    async def merge_web_patients(
+        req: PatientMergeRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        try:
+            result = get_web_store().merge_patients(
+                account.user_id,
+                req.primaryPatientId,
+                req.secondaryPatientIds,
+                field_overrides=req.fieldOverrides,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, **result}
+
     @router.put("/patients/{patient_id}")
     async def update_web_patient(
         patient_id: str,
@@ -1219,6 +1283,28 @@ def build_web_router(
         )
         _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
         return {"ok": True, "created": created, "createdCount": len(created)}
+
+    @router.post("/appointments/bulk-status")
+    async def bulk_update_web_appointments_status(
+        req: AppointmentBulkStatusRequest,
+        background_tasks: BackgroundTasks,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        web_store = get_web_store()
+        try:
+            updated = web_store.bulk_update_appointments_status(
+                account.user_id,
+                req.appointmentIds,
+                req.estado,
+                cobrar_inasistencia=req.cobrarInasistencia,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        _schedule_google_calendar_sync(background_tasks, web_store, account.user_id)
+        return {"ok": True, "updated": updated, "updatedCount": len(updated)}
 
     @router.post("/notifications/email")
     async def send_web_notification_email(
@@ -1697,7 +1783,7 @@ def build_web_router(
                     "retencionSII": res.retencion_sii,
                     "tipoDocumento": tipo_doc,
                     "tipoRetencion": tipo_ret,
-                    "urlPdfBoleta": res.url_final or "",
+                    "urlPdfBoleta": "" if "redcumbre" in (res.url_final or "").lower() else (res.url_final or ""),
                     "pdfBase64": res.pdf_base64 or "",
                     "documentoEnviado": enviado_ok or bool(payment.get("documentoEnviado")),
                     "documentoEnviadoCanal": (

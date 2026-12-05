@@ -5,6 +5,7 @@ import json
 import os
 import time
 import unittest
+import uuid
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
@@ -1861,6 +1862,156 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertEqual(ann.status_code, 200, ann.text)
             self.assertFalse(ann.json()["payment"]["documentoEnviado"])
             self.assertEqual(ann.json()["payment"]["documentoEnviadoCanal"], "")
+
+    def test_fusion_duplicados_rut_normalizacion_inasistencia_bulk_y_sanitizacion_redcumbre(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            reg = self._register("merge@sincronia.cl", "Dra. Fusión")
+            self.assertEqual(reg.status_code, 200, reg.text)
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+            # 1. Crear dos fichas vía sync (simula iOS + Web con distinto formato de RUT)
+            p1_id = str(uuid.uuid4()).upper()
+            p2_id = str(uuid.uuid4()).upper()
+            c1_id = str(uuid.uuid4()).upper()
+            c2_id = str(uuid.uuid4()).upper()
+            pay2_id = str(uuid.uuid4()).upper()
+
+            now_ts = time.time()
+            r_sync = self.client.post(
+                "/api/v1/web/sync",
+                headers=headers,
+                json={
+                    "isInitialSync": True,
+                    "profileChanged": False,
+                    "patients": [
+                        {
+                            "id": p1_id,
+                            "nombre": "Sofía Morales Castro",
+                            "rut": "16.420.315-8",
+                            "correo": "sofia@ejemplo.cl",
+                            "telefono": "",
+                            "valorSesion": 40000,
+                            "modalidad": "Presencial",
+                        },
+                        {
+                            "id": p2_id,
+                            "nombre": "Sofía Morales (Duplicada)",
+                            "rut": "0164203158",
+                            "correo": "",
+                            "telefono": "+56 9 8888 1111",
+                            "valorSesion": 42000,
+                            "modalidad": "Online",
+                        },
+                    ],
+                    "appointments": [
+                        {
+                            "id": c1_id,
+                            "pacienteID": p1_id,
+                            "nombrePaciente": "Sofía Morales Castro",
+                            "fecha": "2026-12-01T14:00:00Z",
+                            "duracion": 50,
+                            "modalidad": "Presencial",
+                            "estado": "Agendada",
+                        },
+                        {
+                            "id": c2_id,
+                            "pacienteID": p2_id,
+                            "nombrePaciente": "Sofía Morales (Duplicada)",
+                            "fecha": "2026-12-02T14:00:00Z",
+                            "duracion": 50,
+                            "modalidad": "Online",
+                            "estado": "Inasistencia",
+                            "cobrarInasistencia": True,
+                        },
+                    ],
+                    "payments": [
+                        {
+                            "id": pay2_id,
+                            "pacienteID": p2_id,
+                            "nombrePaciente": "Sofía Morales (Duplicada)",
+                            "citaID": c2_id,
+                            "fecha": "2026-12-02T15:00:00Z",
+                            "monto": 42000,
+                            "boletaEmitida": True,
+                            "folioBoleta": 199,
+                            "urlPdfBoleta": "https://api.redcumbre.cl/bhe/legacy-link",
+                            "montoBruto": 42000,
+                            "retencionSII": 6405,
+                        }
+                    ],
+                    "updatedAt": now_ts,
+                },
+            )
+            self.assertEqual(r_sync.status_code, 200, r_sync.text)
+
+            # Verificar sanitización automática de enlace RedCumbre legado
+            payments_list = self.client.get("/api/v1/web/payments", headers=headers).json()["items"]
+            self.assertEqual(payments_list[0]["urlPdfBoleta"], "")
+
+            # Verificar detección de duplicados por RUT normalizado (con puntos/sin puntos/cero inicial)
+            r_dup = self.client.get("/api/v1/web/patients/duplicates", headers=headers)
+            self.assertEqual(r_dup.status_code, 200, r_dup.text)
+            groups = r_dup.json()["groups"]
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0]["rutKey"], "16420315-8")
+            self.assertEqual(len(groups[0]["records"]), 2)
+
+            # Probar rechazo por RUT normalizado en creación manual
+            r_conflict = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Tercera Ficha", "rut": "164203158", "valorSesion": 35000},
+            )
+            self.assertEqual(r_conflict.status_code, 409)
+
+            # Probar conservar separados + volver a incluir
+            r_dis = self.client.post(
+                "/api/v1/web/patients/duplicates/dismiss",
+                headers=headers,
+                json={"patientIds": [p1_id, p2_id]},
+            )
+            self.assertEqual(r_dis.status_code, 200)
+            self.assertEqual(self.client.get("/api/v1/web/patients/duplicates", headers=headers).json()["groups"], [])
+            self.assertEqual(
+                len(self.client.get("/api/v1/web/patients/duplicates?includeDismissed=true", headers=headers).json()["groups"]),
+                1,
+            )
+
+            # Fusión no destructiva eligiendo p1 como principal
+            r_merge = self.client.post(
+                "/api/v1/web/patients/merge",
+                headers=headers,
+                json={"primaryPatientId": p1_id, "secondaryPatientIds": [p2_id]},
+            )
+            self.assertEqual(r_merge.status_code, 200, r_merge.text)
+            mdata = r_merge.json()
+            self.assertEqual(mdata["patient"]["telefono"], "+56 9 8888 1111")
+            self.assertEqual(mdata["patient"]["correo"], "sofia@ejemplo.cl")
+            self.assertEqual(mdata["reassignedAppointments"], 1)
+            self.assertEqual(mdata["reassignedPayments"], 1)
+
+            # Citas y pagos reasignados íntegros al principal
+            appts_after = self.client.get("/api/v1/web/appointments", headers=headers).json()["items"]
+            self.assertEqual(len(appts_after), 2)
+            self.assertTrue(all(a["pacienteID"] == p1_id for a in appts_after))
+            inasist_item = [a for a in appts_after if a["id"] == c2_id][0]
+            self.assertEqual(inasist_item["estado"], "Inasistencia")
+            self.assertTrue(inasist_item["cobrarInasistencia"])
+
+            pays_after = self.client.get("/api/v1/web/payments", headers=headers).json()["items"]
+            self.assertEqual(len(pays_after), 1)
+            self.assertEqual(pays_after[0]["pacienteID"], p1_id)
+            self.assertEqual(pays_after[0]["folioBoleta"], 199)
+
+            # Actualización masiva de estado (regularización múltiple + deshacer)
+            r_bulk = self.client.post(
+                "/api/v1/web/appointments/bulk-status",
+                headers=headers,
+                json={"appointmentIds": [c1_id, c2_id], "estado": "Realizada"},
+            )
+            self.assertEqual(r_bulk.status_code, 200, r_bulk.text)
+            self.assertEqual(r_bulk.json()["updatedCount"], 2)
+            self.assertTrue(all(a["estado"] == "Realizada" for a in r_bulk.json()["updated"]))
 
 
 if __name__ == "__main__":
