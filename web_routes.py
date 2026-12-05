@@ -106,12 +106,12 @@ _LAUNCH_PROMO_OVERRIDES = {
     "mensual": {
         "precio_clp": 9990,
         "badge": "6 meses a $9.990 · -33%",
-        "descripcion": "Primeros 6 meses a $9.990/mes (luego precio normal $14.990/mes).",
+        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Luego 6 meses a $9.990/mes (después $14.990/mes).",
     },
     "semestral": {
         "precio_clp": 54990,
         "badge": "$9.165/mes · Mejor que mensual",
-        "descripcion": "6 meses completos por $54.990 CLP ($9.165/mes, ahorras $4.950 frente a 6 cuotas de $9.990). Luego $74.990 / 6 meses.",
+        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Luego 6 meses por $54.990 ($9.165/mes) y después $74.990 / 6 meses.",
     },
 }
 
