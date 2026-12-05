@@ -561,10 +561,10 @@ def _resolver_receptor_fiscal(patient: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _env_int(name: str, default: int) -> int:
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
     raw = os.getenv(name, "").strip()
     try:
-        return max(1, int(raw)) if raw else default
+        return max(minimum, int(raw)) if raw else default
     except ValueError:
         return default
 
@@ -597,7 +597,7 @@ def build_web_router(
         if not raw_emails:
             return account
         allowed = {item.strip().lower() for item in raw_emails.split(",") if item.strip()}
-        if account.email.strip().lower() in allowed and account.plan != "pro":
+        if account.email.strip().lower() in allowed and (account.plan != "pro" or account.plan_source == "trial"):
             updated = web_store.set_account_plan(
                 user_id=account.user_id,
                 plan="pro",
@@ -639,8 +639,8 @@ def build_web_router(
             secret=_jwt_secret(),
             ttl_seconds=effective_web_ttl,
         )
-        free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
-        free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit)
+        free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 0, minimum=0)
+        free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit, minimum=0)
         quota = store.get_quota_status(
             device_id=account.device_scope_id,
             rut_emisor=rut_fmt,
@@ -1641,8 +1641,8 @@ def build_web_router(
                 payment_id=payment["id"],
             )
 
-        free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
-        free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit)
+        free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 0, minimum=0)
+        free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit, minimum=0)
         quota = store.get_quota_status(
             device_id=account.device_scope_id,
             rut_emisor=rut_emisor_fmt,
@@ -1720,8 +1720,8 @@ def build_web_router(
             response.headers[k] = v
         check_sii_lockout(rut_auth_lock)
 
-        free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
-        free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit)
+        free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 0, minimum=0)
+        free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit, minimum=0)
         base_max_ruts = _env_int("MAX_RUTS_PER_DEVICE_MONTH", 2)
         max_ruts = max(base_max_ruts, 5) if principal.plan == "pro" else base_max_ruts
         reserva_periodo: Optional[str] = None
@@ -1744,7 +1744,10 @@ def build_web_router(
                 raise HTTPException(
                     status_code=402,
                     detail=(
-                        f"Has alcanzado tu cupo mensual gratuito de {q_slot.annul_limit} anulaciones SII "
+                        "La anulación directa de boletas en el SII es exclusiva de Sincronía PRO. "
+                        "Activa Sincronía PRO para anular o corregir boletas sin topes."
+                        if (q_slot.annul_limit or 0) <= 0
+                        else f"Has alcanzado tu cupo mensual gratuito de {q_slot.annul_limit} anulaciones SII "
                         f"({q_slot.annul_used}/{q_slot.annul_limit} usadas en {q_slot.periodo}). "
                         "Activa Sincronía PRO para emitir y anular boletas sin topes."
                     ),

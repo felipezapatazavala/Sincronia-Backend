@@ -30,6 +30,7 @@ class TestWebAndAndroidApi(unittest.TestCase):
             "APP_HANDSHAKE_SECRET": "handshake_test_secret_123456",
             "ADMIN_API_KEY": "admin_test_key_123",
             "FREE_MONTHLY_BHE_LIMIT": "3",
+            "AUTO_TRIAL_DAYS": "0",
         }
 
     def _register(self, email: str, full_name: str = "Dra. Sofía Prueba"):
@@ -431,20 +432,20 @@ class TestWebAndAndroidApi(unittest.TestCase):
                 captured_mp_bodies.append(kwargs.get("json"))
                 return FakeCheckoutResp()
 
-            # Oferta de lanzamiento activa por defecto: $9.990 mensual y $59.940 semestral
+            # Oferta de lanzamiento activa por defecto: $9.990 mensual y $54.990 semestral
             plans_promo = self.client.get("/api/v1/web/billing/plans").json()
             self.assertTrue(plans_promo["launchPromoActive"])
             by_id_promo = {p["id"]: p for p in plans_promo["plans"]}
             self.assertEqual(by_id_promo["mensual"]["precio_clp"], 9990)
             self.assertEqual(by_id_promo["mensual"]["precio_regular_clp"], 14990)
-            self.assertEqual(by_id_promo["semestral"]["precio_clp"], 59940)
+            self.assertEqual(by_id_promo["semestral"]["precio_clp"], 54990)
             self.assertEqual(by_id_promo["semestral"]["precio_regular_clp"], 74990)
 
             with patch("web_routes.httpx.AsyncClient.post", AsyncMock(side_effect=fake_mp_post)):
                 co = self.client.post("/api/v1/web/billing/mercadopago/checkout", headers=h1, json={"planId": "semestral"})
                 self.assertEqual(co.status_code, 200, co.text)
                 self.assertEqual(co.json()["checkoutUrl"], "https://sandbox.mercadopago.cl/checkout/test")
-                self.assertEqual(captured_mp_bodies[-1]["items"][0]["unit_price"], 59940)
+                self.assertEqual(captured_mp_bodies[-1]["items"][0]["unit_price"], 54990)
 
                 co_mensual = self.client.post("/api/v1/web/billing/mercadopago/checkout", headers=h1, json={"planId": "mensual"})
                 self.assertEqual(co_mensual.status_code, 200)
@@ -1681,6 +1682,83 @@ class TestWebAndAndroidApi(unittest.TestCase):
             pdf_soc = self.client.get(f"/api/v1/web/payments/{pago2['id']}/pdf?fallback=1", headers=headers)
             self.assertIn(b"Sociedad de Profesionales", pdf_soc.content)
             self.assertNotIn(b"15.25%", pdf_soc.content)
+
+    def test_trial_30_dias_rut_dedup_y_cero_boletas_gratis(self):
+        env_default = {
+            "JWT_SECRET_KEY": self.env["JWT_SECRET_KEY"],
+            "APP_HANDSHAKE_SECRET": self.env["APP_HANDSHAKE_SECRET"],
+            "ADMIN_API_KEY": self.env["ADMIN_API_KEY"],
+        }
+        with patch.dict(os.environ, env_default, clear=False):
+            # 1. Usuario nuevo recibe trial de 30 días de PRO y cupo sin límite
+            r1 = self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": "trial1@consulta.cl", "password": "ClaveSegura123!", "fullName": "Dra. Trial"},
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            b1 = r1.json()
+            self.assertEqual(b1["account"]["plan"], "pro")
+            self.assertEqual(b1["account"]["planSource"], "trial")
+            self.assertEqual(b1["account"]["trialDaysRemaining"], 30)
+            self.assertTrue(b1["account"]["promoPricingEligible"])
+            self.assertEqual(b1["account"]["promoMonthsRemaining"], 6)
+            self.assertIsNone(b1["quota"]["limit"])
+
+            h1 = {"Authorization": f"Bearer {b1['access_token']}"}
+            # Configura RUT SII en cuenta 1 -> reclama trial para ese RUT
+            p1 = self.client.put(
+                "/api/v1/web/profile",
+                headers=h1,
+                json={"profesional": {"nombre": "Dra. Trial", "rutSII": "16.890.421-5"}},
+            )
+            self.assertEqual(p1.status_code, 200, p1.text)
+
+            # 2. Segunda cuenta nueva con mismo RUT SII pierde el trial y queda en Plan Esencial (limit = 0)
+            r2 = self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": "trial2@consulta.cl", "password": "ClaveSegura123!", "fullName": "Dra. Duplicada"},
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+            h2 = {"Authorization": f"Bearer {r2.json()['access_token']}"}
+            p2 = self.client.put(
+                "/api/v1/web/profile",
+                headers=h2,
+                json={"profesional": {"nombre": "Dra. Duplicada", "rutSII": "168904215"}},
+            )
+            self.assertEqual(p2.status_code, 200, p2.text)
+            me2 = self.client.get("/api/v1/web/auth/me", headers=h2)
+            self.assertEqual(me2.status_code, 200, me2.text)
+            b2 = me2.json()
+            self.assertEqual(b2["account"]["plan"], "free")
+            self.assertEqual(b2["account"]["trialBlockedReason"], "rut_already_used")
+            self.assertEqual(b2["quota"]["limit"], 0)
+            self.assertEqual(b2["quota"]["annul_limit"], 0)
+            self.assertFalse(b2["quota"]["can_emit"])
+            self.assertFalse(b2["quota"]["can_annul"])
+
+            # Intentar emitir boleta sin PRO y con limit=0 debe retornar 402 claro (sin "0 boletas")
+            pac = self.client.post(
+                "/api/v1/web/patients",
+                headers=h2,
+                json={"nombre": "Paciente Sin Trial", "rut": "12.345.678-5", "valorSesion": 40000},
+            ).json()
+            cita = self.client.post(
+                "/api/v1/web/appointments",
+                headers=h2,
+                json={"pacienteID": pac["id"], "nombrePaciente": pac["nombre"], "fecha": "2026-12-04T15:00:00Z", "estado": "Realizada"},
+            ).json()
+            pago = self.client.post(
+                "/api/v1/web/payments",
+                headers=h2,
+                json={"pacienteID": pac["id"], "nombrePaciente": pac["nombre"], "citaID": cita["id"], "fecha": "2026-12-04T15:00:00Z", "monto": 40000},
+            ).json()
+            em = self.client.post(
+                f"/api/v1/web/payments/{pago['id']}/emitir-bhe",
+                headers=h2,
+                json={"claveTributaria": "clave123"},
+            )
+            self.assertEqual(em.status_code, 402, em.text)
+            self.assertIn("exclusiva de Sincronía PRO", em.json()["detail"])
 
 
 if __name__ == "__main__":

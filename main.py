@@ -739,8 +739,8 @@ async def _admitir_navegador():
 
 
 def _free_monthly_limits() -> tuple[int, int]:
-    free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 3)
-    free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit)
+    free_limit = _env_int("FREE_MONTHLY_BHE_LIMIT", 0, minimum=0)
+    free_annul_limit = _env_int("FREE_MONTHLY_ANNUL_LIMIT", free_limit, minimum=0)
     return free_limit, free_annul_limit
 
 
@@ -803,7 +803,10 @@ def _reservar_operacion_mensual(
             raise HTTPException(
                 status_code=402,
                 detail=(
-                    f"Has alcanzado tu cupo mensual gratuito de {quota.annul_limit} anulaciones SII "
+                    "La anulación directa de boletas en el SII es exclusiva de Sincronía PRO. "
+                    "Activa Sincronía PRO para anular boletas sin topes."
+                    if (quota.annul_limit or 0) <= 0
+                    else f"Has alcanzado tu cupo mensual gratuito de {quota.annul_limit} anulaciones SII "
                     f"({quota.annul_used}/{quota.annul_limit} usadas en {quota.periodo}). "
                     "Activa Sincronía PRO para emitir y anular boletas sin topes."
                 ),
@@ -811,7 +814,10 @@ def _reservar_operacion_mensual(
         raise HTTPException(
             status_code=402,
             detail=(
-                f"Has alcanzado tu cupo mensual gratuito de {quota.limit} boletas SII "
+                "La emisión directa de boletas ante el SII es exclusiva de Sincronía PRO "
+                "(incluida en tu prueba inicial de 30 días sin costo). Activa Sincronía PRO para emitir sin topes."
+                if (quota.limit or 0) <= 0
+                else f"Has alcanzado tu cupo mensual gratuito de {quota.limit} boletas SII "
                 f"({quota.used}/{quota.limit} usadas en {quota.periodo}). "
                 "Activa Sincronía PRO para emitir boletas ilimitadas."
             ),
@@ -1265,7 +1271,7 @@ async def obtener_metricas_en_vivo(
             "handshake_configured": bool(os.getenv("APP_HANDSHAKE_SECRET", "").strip()),
             "review_demo_configured": bool(os.getenv("REVIEW_PRO_EMAILS", "").strip()),
             "promo_lanzamiento_activa": is_launch_promo_active(),
-            "free_bhe_limit": _env_int("FREE_MONTHLY_BHE_LIMIT", 3, minimum=1),
+            "free_bhe_limit": _env_int("FREE_MONTHLY_BHE_LIMIT", 0, minimum=0),
             "tasa_retencion_vigente": _tasa_retencion_actual(),
         },
         "trafico_en_memoria": _TRAFFIC_STATS.snapshot(),

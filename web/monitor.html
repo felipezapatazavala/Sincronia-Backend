@@ -508,7 +508,7 @@
         pill("Resend: " + (cfg.resend_configured ? "OK" : "No"), cfg.resend_configured ? "on" : "warn"),
         pill("Review PRO: " + (cfg.review_demo_configured ? "OK" : "No"), cfg.review_demo_configured ? "on" : ""),
         pill("Oferta Web $9.990: " + (cfg.promo_lanzamiento_activa ? "ACTIVA" : "Normal"), cfg.promo_lanzamiento_activa ? "on" : ""),
-        pill("Cupo gratis BHE: " + (cfg.free_bhe_limit ?? 3) + "/mes", "on"),
+        pill("Cupo gratis BHE: " + ((cfg.free_bhe_limit ?? 0) > 0 ? cfg.free_bhe_limit + "/mes" : "Solo PRO"), (cfg.free_bhe_limit ?? 0) > 0 ? "on" : ""),
         pill("Retención SII: " + ((Number(cfg.tasa_retencion_vigente || 0) * 100).toFixed(2)) + "%", "on")
       );
 
