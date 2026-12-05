@@ -313,6 +313,14 @@ class PaymentPayload(BaseModel):
     observacion: str = Field(default="", max_length=1000)
     tipoDocumento: Optional[Literal["bhe", "eboleta_exenta", "eboleta_afecta"]] = None
     tipoRetencion: Optional[Literal["emisor", "receptor", "sin_retencion"]] = None
+    documentoEnviado: Optional[bool] = None
+    documentoEnviadoCanal: Optional[str] = Field(default=None, max_length=80)
+    documentoEnviadoFecha: Optional[str] = Field(default=None, max_length=64)
+
+
+class MarkPaymentDeliveryRequest(BaseModel):
+    canal: str = Field(min_length=2, max_length=80)
+    fecha: Optional[str] = Field(default=None, max_length=64)
 
 
 class EmitWebBHERequest(BaseModel):
@@ -1042,7 +1050,19 @@ def build_web_router(
     ):
         _, account = _require_web_user(request, response, authorization)
         _validate_patient_payload(req)
-        return get_web_store().upsert_patient(account.user_id, req.model_dump())
+        web_store = get_web_store()
+        if req.rut.strip():
+            dup = web_store.find_duplicate_patient_by_rut(
+                account.user_id,
+                req.rut,
+                exclude_id=req.id,
+            )
+            if dup is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Ya existe un paciente registrado con este RUT: {dup['nombre']}.",
+                )
+        return web_store.upsert_patient(account.user_id, req.model_dump())
 
     @router.post("/patients/parse-xlsx")
     async def parse_web_patients_xlsx(
@@ -1108,7 +1128,19 @@ def build_web_router(
     ):
         _, account = _require_web_user(request, response, authorization)
         _validate_patient_payload(req)
-        return get_web_store().upsert_patient(account.user_id, req.model_dump(), patient_id=patient_id)
+        web_store = get_web_store()
+        if req.rut.strip():
+            dup = web_store.find_duplicate_patient_by_rut(
+                account.user_id,
+                req.rut,
+                exclude_id=patient_id,
+            )
+            if dup is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Ya existe otro paciente registrado con este RUT: {dup['nombre']}.",
+                )
+        return web_store.upsert_patient(account.user_id, req.model_dump(), patient_id=patient_id)
 
     @router.delete("/patients/{patient_id}")
     async def delete_web_patient(
@@ -1335,6 +1367,25 @@ def build_web_router(
             raise HTTPException(status_code=404, detail="Pago no encontrado.")
         return {"ok": True}
 
+    @router.post("/payments/{payment_id}/delivery")
+    async def mark_web_payment_delivery(
+        payment_id: str,
+        req: MarkPaymentDeliveryRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        updated = get_web_store().mark_payment_document_sent(
+            account.user_id,
+            payment_id,
+            canal=req.canal,
+            sent_at=req.fecha,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Pago no encontrado.")
+        return {"ok": True, "payment": updated}
+
     def _resolver_regimen_emision(
         prof: dict[str, Any],
         payment: Optional[dict[str, Any]] = None,
@@ -1526,7 +1577,17 @@ def build_web_router(
         )
         if not ok:
             raise HTTPException(status_code=503, detail=msg)
-        return {"ok": True, "email": destino, "mensaje": msg}
+        updated_payment = web_store.mark_payment_document_sent(
+            account.user_id,
+            payment["id"],
+            canal="Correo electrónico",
+        )
+        return {
+            "ok": True,
+            "email": destino,
+            "mensaje": msg,
+            "payment": updated_payment or payment,
+        }
 
     @router.post("/payments/{payment_id}/emitir-bhe")
     async def web_emitir_bhe(
@@ -1625,6 +1686,7 @@ def build_web_router(
         )
         res = await process_emission(emit_req, idem_key, principal)
         if res.ok and res.estado == "emitida" and not req.modoBorrador:
+            enviado_ok = bool(res.correo_enviado)
             payment = web_store.upsert_payment(
                 account.user_id,
                 {
@@ -1637,6 +1699,17 @@ def build_web_router(
                     "tipoRetencion": tipo_ret,
                     "urlPdfBoleta": res.url_final or "",
                     "pdfBase64": res.pdf_base64 or "",
+                    "documentoEnviado": enviado_ok or bool(payment.get("documentoEnviado")),
+                    "documentoEnviadoCanal": (
+                        "Correo electrónico"
+                        if enviado_ok
+                        else str(payment.get("documentoEnviadoCanal") or "")
+                    ),
+                    "documentoEnviadoFecha": (
+                        datetime.now(timezone.utc).isoformat()
+                        if enviado_ok
+                        else payment.get("documentoEnviadoFecha")
+                    ),
                 },
                 payment_id=payment["id"],
             )

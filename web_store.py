@@ -32,7 +32,16 @@ from public_booking import (
     validate_review_submission,
     validate_slot_still_available,
 )
+from rut_utils import limpiar_rut
 from tenant_store import inicio_dia_chile, mascarar_rut, resolver_database_path
+
+
+def _norm_rut_key(rut: str) -> str:
+    """Retorna clave canónica '<cuerpo>-<DV>' para comparar RUTs sin puntos ni formato distinto."""
+    cuerpo, dv = limpiar_rut(rut or "")
+    if not cuerpo or not dv or not cuerpo.isdigit() or len(cuerpo) < 6:
+        return ""
+    return f"{int(cuerpo)}-{dv}"
 
 
 def mascarar_email(email: str) -> str:
@@ -521,6 +530,9 @@ class WebStore:
                 tipo_documento TEXT NOT NULL DEFAULT 'bhe',
                 tipo_retencion TEXT NOT NULL DEFAULT '',
                 pdf_base64 TEXT NOT NULL DEFAULT '',
+                documento_enviado INTEGER NOT NULL DEFAULT 0,
+                documento_enviado_canal TEXT NOT NULL DEFAULT '',
+                documento_enviado_fecha TEXT NOT NULL DEFAULT '',
                 created_at DOUBLE PRECISION NOT NULL,
                 updated_at DOUBLE PRECISION NOT NULL,
                 PRIMARY KEY (user_id, id)
@@ -711,6 +723,9 @@ class WebStore:
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS trial_blocked_reason TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_documento TEXT NOT NULL DEFAULT 'bhe'",
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_retencion TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS documento_enviado INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS documento_enviado_canal TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS documento_enviado_fecha TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS show_social_links INTEGER NOT NULL DEFAULT 1",
                     "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS reviews_enabled INTEGER NOT NULL DEFAULT 1",
                     "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS reviews_show_public INTEGER NOT NULL DEFAULT 1",
@@ -747,6 +762,13 @@ class WebStore:
                         conn,
                         "ALTER TABLE web_payments ADD COLUMN tipo_retencion TEXT NOT NULL DEFAULT ''",
                     )
+                for p_col, p_ddl in (
+                    ("documento_enviado", "INTEGER NOT NULL DEFAULT 0"),
+                    ("documento_enviado_canal", "TEXT NOT NULL DEFAULT ''"),
+                    ("documento_enviado_fecha", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if p_col not in pay_cols:
+                        self._exec(conn, f"ALTER TABLE web_payments ADD COLUMN {p_col} {p_ddl}")
                 bk_set_cols = {c.get("name") for c in self._fetchall(conn, "PRAGMA table_info(web_booking_settings)")}
                 for col_name, col_ddl in (
                     ("show_social_links", "INTEGER NOT NULL DEFAULT 1"),
@@ -1582,32 +1604,71 @@ class WebStore:
                 deleted_at=now,
             )
 
+    def find_duplicate_patient_by_rut(
+        self,
+        user_id: str,
+        rut: str,
+        exclude_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Retorna el paciente existente si ya hay otro con el mismo RUT normalizado."""
+        target_key = _norm_rut_key(rut)
+        if not target_key:
+            return None
+        exclude_norm = str(exclude_id or "").strip().upper()
+        with self._tx() as conn:
+            rows = self._fetchall(conn, "SELECT * FROM web_patients WHERE user_id = ?", (user_id,))
+            for r in rows:
+                if exclude_norm and str(r.get("id") or "").strip().upper() == exclude_norm:
+                    continue
+                if _norm_rut_key(str(r.get("rut") or "")) == target_key:
+                    return self._row_to_patient(r)
+        return None
+
     def bulk_create_patients(self, user_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
-        """Inserta hasta 1000 pacientes en una sola transacción omitiendo nombres duplicados."""
+        """Inserta hasta 1000 pacientes en una sola transacción omitiendo nombres y RUTs duplicados."""
         now = time.time()
         created: list[dict[str, Any]] = []
-        skipped_duplicates = 0
+        skipped_by_name = 0
+        skipped_by_rut = 0
         with self._tx() as conn:
             existing_rows = self._fetchall(
                 conn,
-                "SELECT nombre FROM web_patients WHERE user_id = ?",
+                "SELECT nombre, rut FROM web_patients WHERE user_id = ?",
                 (user_id,),
             )
-            seen_names = {str(r.get("nombre") or "").strip().lower() for r in existing_rows if str(r.get("nombre") or "").strip()}
+            seen_names = {
+                str(r.get("nombre") or "").strip().lower()
+                for r in existing_rows
+                if str(r.get("nombre") or "").strip()
+            }
+            seen_ruts = {
+                _norm_rut_key(str(r.get("rut") or ""))
+                for r in existing_rows
+                if _norm_rut_key(str(r.get("rut") or ""))
+            }
             for item in items[:1000]:
                 nombre_val = str(item.get("nombre") or "").strip()
                 norm_name = nombre_val.lower()
-                if len(nombre_val) < 2 or norm_name in seen_names:
-                    if norm_name in seen_names:
-                        skipped_duplicates += 1
+                norm_rut = _norm_rut_key(str(item.get("rut") or ""))
+                if len(nombre_val) < 2:
+                    continue
+                if norm_rut and norm_rut in seen_ruts:
+                    skipped_by_rut += 1
+                    continue
+                if norm_name in seen_names:
+                    skipped_by_name += 1
                     continue
                 saved = self._upsert_patient_tx(conn, user_id, item, None, now)
                 seen_names.add(norm_name)
+                if norm_rut:
+                    seen_ruts.add(norm_rut)
                 created.append(saved)
         return {
             "created": created,
             "createdCount": len(created),
-            "skippedDuplicates": skipped_duplicates,
+            "skippedDuplicates": skipped_by_name + skipped_by_rut,
+            "skippedByName": skipped_by_name,
+            "skippedByRut": skipped_by_rut,
         }
 
     def bulk_delete_patients(self, user_id: str, patient_ids: list[str]) -> int:
@@ -1892,6 +1953,9 @@ class WebStore:
             "tipoDocumento": str(row.get("tipo_documento") or "bhe"),
             "tipoRetencion": str(row.get("tipo_retencion") or ""),
             "tienePdfGuardado": bool(row.get("pdf_base64")),
+            "documentoEnviado": bool(row.get("documento_enviado")),
+            "documentoEnviadoCanal": str(row.get("documento_enviado_canal") or ""),
+            "documentoEnviadoFecha": str(row.get("documento_enviado_fecha") or "") or None,
             "updatedAt": float(row["updated_at"]),
         }
         if include_pdf and row.get("pdf_base64"):
@@ -1942,14 +2006,37 @@ class WebStore:
         tipo_documento = tipo_doc_raw if tipo_doc_raw in {"bhe", "eboleta_exenta", "eboleta_afecta"} else "bhe"
         tipo_ret_raw = str(data.get("tipoRetencion") if "tipoRetencion" in data else (existing.get("tipo_retencion") if existing else "") or "").strip().lower()
         tipo_retencion = tipo_ret_raw if tipo_ret_raw in {"emisor", "receptor", "sin_retencion"} else ""
+        boleta_emitida = bool(data.get("boletaEmitida", False))
+        if not boleta_emitida:
+            doc_enviado = 0
+            doc_canal = ""
+            doc_fecha = ""
+        else:
+            if "documentoEnviado" in data and data.get("documentoEnviado") is not None:
+                doc_enviado = 1 if data.get("documentoEnviado") else 0
+            else:
+                doc_enviado = 1 if (existing and existing.get("documento_enviado")) else 0
+            if "documentoEnviadoCanal" in data and data.get("documentoEnviadoCanal") is not None:
+                doc_canal = str(data.get("documentoEnviadoCanal") or "").strip()[:80]
+            else:
+                doc_canal = str(existing.get("documento_enviado_canal") or "") if existing else ""
+            raw_df = data.get("documentoEnviadoFecha") if "documentoEnviadoFecha" in data else (existing.get("documento_enviado_fecha") if existing else "")
+            if doc_enviado and raw_df:
+                doc_fecha = normalize_iso(str(raw_df)) if str(raw_df).strip() else datetime.now(timezone.utc).isoformat()
+            elif doc_enviado and existing and existing.get("documento_enviado_fecha"):
+                doc_fecha = str(existing.get("documento_enviado_fecha") or "")
+            else:
+                doc_fecha = datetime.now(timezone.utc).isoformat() if doc_enviado else ""
         self._exec(
             conn,
             """
             INSERT INTO web_payments (
                 user_id, id, paciente_id, nombre_paciente, cita_id, fecha, monto, medio,
                 observacion, boleta_emitida, folio_boleta, url_pdf_boleta, retencion_sii,
-                monto_bruto, tipo_documento, tipo_retencion, pdf_base64, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                monto_bruto, tipo_documento, tipo_retencion, pdf_base64,
+                documento_enviado, documento_enviado_canal, documento_enviado_fecha,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, id) DO UPDATE SET
                 paciente_id = excluded.paciente_id,
                 nombre_paciente = excluded.nombre_paciente,
@@ -1966,6 +2053,9 @@ class WebStore:
                 tipo_documento = excluded.tipo_documento,
                 tipo_retencion = excluded.tipo_retencion,
                 pdf_base64 = COALESCE(NULLIF(excluded.pdf_base64, ''), web_payments.pdf_base64),
+                documento_enviado = excluded.documento_enviado,
+                documento_enviado_canal = excluded.documento_enviado_canal,
+                documento_enviado_fecha = excluded.documento_enviado_fecha,
                 updated_at = excluded.updated_at
             """,
             (
@@ -1978,7 +2068,7 @@ class WebStore:
                 max(0, int(data.get("monto", existing["monto"] if existing else 0))),
                 str(data.get("medio", "Transferencia bancaria")).strip(),
                 str(data.get("observacion", "")),
-                1 if data.get("boletaEmitida", False) else 0,
+                1 if boleta_emitida else 0,
                 int(folio_val) if folio_val is not None else None,
                 str(data.get("urlPdfBoleta", "")),
                 max(0, int(data.get("retencionSII", 0))),
@@ -1986,6 +2076,9 @@ class WebStore:
                 tipo_documento,
                 tipo_retencion,
                 str(data.get("pdfBase64", existing["pdf_base64"] if existing else "")),
+                doc_enviado,
+                doc_canal,
+                doc_fecha,
                 created_at,
                 now,
             ),
@@ -1999,6 +2092,42 @@ class WebStore:
         now = time.time()
         with self._tx() as conn:
             return self._upsert_payment_tx(conn, user_id, data, payment_id, now)
+
+    def mark_payment_document_sent(
+        self,
+        user_id: str,
+        payment_id: str,
+        canal: str,
+        sent_at: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Registra que el comprobante/boleta fue enviado al paciente por un canal específico."""
+        now = time.time()
+        clean_canal = (canal or "").strip()[:80] or "Correo electrónico"
+        clean_fecha = normalize_iso(sent_at) if sent_at else datetime.now(timezone.utc).isoformat()
+        pay_id = str(payment_id or "").strip().upper()
+        with self._tx() as conn:
+            existing = self._fetchone(conn, "SELECT * FROM web_payments WHERE user_id = ? AND id = ?", (user_id, pay_id))
+            if existing is None:
+                return None
+            prev_canal = str(existing.get("documento_enviado_canal") or "").strip()
+            if prev_canal and clean_canal.lower() not in prev_canal.lower():
+                merged_canal = f"{prev_canal} · {clean_canal}"[:80]
+            else:
+                merged_canal = clean_canal
+            self._exec(
+                conn,
+                """
+                UPDATE web_payments
+                SET documento_enviado = 1,
+                    documento_enviado_canal = ?,
+                    documento_enviado_fecha = ?,
+                    updated_at = ?
+                WHERE user_id = ? AND id = ?
+                """,
+                (merged_canal, clean_fecha, now, user_id, pay_id),
+            )
+            saved = self._fetchone(conn, "SELECT * FROM web_payments WHERE user_id = ? AND id = ?", (user_id, pay_id))
+            return self._row_to_payment(saved) if saved else None
 
     def delete_payment(self, user_id: str, payment_id: str) -> bool:
         now = time.time()

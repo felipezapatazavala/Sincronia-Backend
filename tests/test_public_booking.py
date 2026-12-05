@@ -706,7 +706,7 @@ class TestPublicBooking(unittest.TestCase):
             pac_manual = self.client.post(
                 "/api/v1/web/patients",
                 headers=headers,
-                json={"nombre": "Mateo Soto", "rut": "17.666.873-3"},
+                json={"nombre": "Mateo Soto", "rut": "16.890.421-5"},
             ).json()
             appt_manual = self.client.post(
                 "/api/v1/web/appointments",

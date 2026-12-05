@@ -1760,6 +1760,108 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertEqual(em.status_code, 402, em.text)
             self.assertIn("exclusiva de Sincronía PRO", em.json()["detail"])
 
+    def test_documento_enviado_tracking_y_duplicado_rut_bulk(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            reg = self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": "delivery@rut.cl", "password": "ClaveSegura123!", "fullName": "Dra. Delivery"},
+            )
+            self.assertEqual(reg.status_code, 200, reg.text)
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+            p1 = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Paciente Base", "rut": "17.845.210-K", "valorSesion": 40000},
+            )
+            self.assertEqual(p1.status_code, 200, p1.text)
+            pid1 = p1.json()["id"]
+
+            # Crear otro paciente con el mismo RUT (distinto formato) falla con 409
+            dup = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Otro Nombre Igual RUT", "rut": "17845210k", "valorSesion": 35000},
+            )
+            self.assertEqual(dup.status_code, 409, dup.text)
+
+            # Bulk import detecta RUT duplicado contra existentes y dentro del mismo lote
+            bulk = self.client.post(
+                "/api/v1/web/patients/bulk",
+                headers=headers,
+                json={
+                    "patients": [
+                        {"nombre": "Diferente Nombre Mismo RUT", "rut": "17845210-K", "valorSesion": 38000},
+                        {"nombre": "Paciente Nuevo Uno", "rut": "16.890.421-5", "valorSesion": 42000},
+                        {"nombre": "Repetido En Lote", "rut": "168904215", "valorSesion": 42000},
+                    ]
+                },
+            )
+            self.assertEqual(bulk.status_code, 200, bulk.text)
+            b_json = bulk.json()
+            self.assertEqual(b_json["createdCount"], 1)
+            self.assertEqual(b_json["skippedByRut"], 2)
+            self.assertEqual(b_json["skippedDuplicates"], 2)
+
+            # Tracking de envío de documento en pago y sync bidireccional
+            cita = self.client.post(
+                "/api/v1/web/appointments",
+                headers=headers,
+                json={"pacienteID": pid1, "nombrePaciente": "Paciente Base", "fecha": "2026-12-03T14:00:00Z", "estado": "Realizada"},
+            ).json()
+            pay = self.client.post(
+                "/api/v1/web/payments",
+                headers=headers,
+                json={"pacienteID": pid1, "nombrePaciente": "Paciente Base", "citaID": cita["id"], "fecha": "2026-12-03T15:00:00Z", "monto": 40000},
+            ).json()
+            self.assertFalse(pay["documentoEnviado"])
+
+            synced_emitted = self.client.post(
+                "/api/v1/web/sync",
+                headers=headers,
+                json={
+                    "isInitialSync": False,
+                    "profileChanged": False,
+                    "payments": [{
+                        **pay,
+                        "boletaEmitida": True,
+                        "folioBoleta": 777,
+                        "montoBruto": 40000,
+                        "retencionSII": 6100,
+                        "updatedAt": time.time() + 10.0,
+                    }],
+                },
+            )
+            self.assertEqual(synced_emitted.status_code, 200, synced_emitted.text)
+
+            d1 = self.client.post(
+                f"/api/v1/web/payments/{pay['id']}/delivery",
+                headers=headers,
+                json={"canal": "Correo electrónico"},
+            )
+            self.assertEqual(d1.status_code, 200, d1.text)
+            p_after1 = d1.json()["payment"]
+            self.assertTrue(p_after1["documentoEnviado"])
+            self.assertEqual(p_after1["documentoEnviadoCanal"], "Correo electrónico")
+            self.assertTrue(bool(p_after1["documentoEnviadoFecha"]))
+
+            d2 = self.client.post(
+                f"/api/v1/web/payments/{pay['id']}/delivery",
+                headers=headers,
+                json={"canal": "WhatsApp"},
+            )
+            self.assertEqual(d2.status_code, 200, d2.text)
+            self.assertEqual(d2.json()["payment"]["documentoEnviadoCanal"], "Correo electrónico · WhatsApp")
+
+            # Anular/restablecer boleta limpia también el estado de envío
+            ann = self.client.post(
+                f"/api/v1/web/payments/{pay['id']}/anular-bhe",
+                headers=headers,
+                json={"claveTributaria": "x", "soloRegistroLocal": True},
+            )
+            self.assertEqual(ann.status_code, 200, ann.text)
+            self.assertFalse(ann.json()["payment"]["documentoEnviado"])
+            self.assertEqual(ann.json()["payment"]["documentoEnviadoCanal"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
