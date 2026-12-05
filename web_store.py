@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -116,6 +117,19 @@ DEFAULT_PLANTILLAS_MENSAJES = {
 }
 
 
+def _normalize_rut_key(rut: str) -> str:
+    return re.sub(r"[^0-9K]", "", str(rut or "").strip().upper())
+
+
+def _auto_trial_days() -> int:
+    raw = os.getenv("AUTO_TRIAL_DAYS", "30").strip()
+    try:
+        val = int(raw)
+        return max(0, min(90, val))
+    except ValueError:
+        return 30
+
+
 @dataclass(frozen=True)
 class WebAccountRecord:
     user_id: str
@@ -130,6 +144,10 @@ class WebAccountRecord:
     play_purchase_token: str
     has_password: bool = False
     apple_original_tx_id: str = ""
+    promo_started_at: Optional[float] = None
+    promo_until: Optional[float] = None
+    promo_cycles_paid: int = 0
+    trial_blocked_reason: str = ""
 
     @property
     def device_scope_id(self) -> str:
@@ -142,6 +160,47 @@ class WebAccountRecord:
         if self.plan_expires_at is not None and self.plan_expires_at <= now:
             return False
         return True
+
+    def trial_days_remaining(self, now_ts: Optional[float] = None) -> Optional[int]:
+        now = now_ts if now_ts is not None else time.time()
+        if not self.is_pro_active(now) or self.plan_source != "trial" or self.plan_expires_at is None:
+            return None
+        return max(0, int(math.ceil((self.plan_expires_at - now) / 86400.0)))
+
+    def promo_pricing_status(self, now_ts: Optional[float] = None) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        cycles_used = max(0, int(self.promo_cycles_paid or 0))
+        remaining_by_cycles = max(0, 6 - cycles_used)
+        if remaining_by_cycles <= 0:
+            return {
+                "eligible": False,
+                "monthsRemaining": 0,
+                "cyclesUsed": cycles_used,
+                "promoUntil": self.promo_until,
+            }
+        if self.promo_until is not None:
+            if now >= self.promo_until:
+                return {
+                    "eligible": False,
+                    "monthsRemaining": 0,
+                    "cyclesUsed": cycles_used,
+                    "promoUntil": self.promo_until,
+                }
+            days_left = max(1, int(math.ceil((self.promo_until - now) / 86400.0)))
+            remaining_by_time = max(1, min(6, int(math.ceil(days_left / 30.5))))
+            months_rem = min(remaining_by_cycles, remaining_by_time)
+            return {
+                "eligible": True,
+                "monthsRemaining": months_rem,
+                "cyclesUsed": cycles_used,
+                "promoUntil": self.promo_until,
+            }
+        return {
+            "eligible": True,
+            "monthsRemaining": remaining_by_cycles,
+            "cyclesUsed": cycles_used,
+            "promoUntil": None,
+        }
 
 
 class PromoCodeError(ValueError):
@@ -334,8 +393,27 @@ class WebStore:
                 mp_preapproval_id TEXT NOT NULL DEFAULT '',
                 play_purchase_token TEXT NOT NULL DEFAULT '',
                 apple_original_tx_id TEXT NOT NULL DEFAULT '',
+                promo_started_at DOUBLE PRECISION,
+                promo_until DOUBLE PRECISION,
+                promo_cycles_paid INTEGER NOT NULL DEFAULT 0,
+                trial_blocked_reason TEXT NOT NULL DEFAULT '',
                 created_at DOUBLE PRECISION NOT NULL,
                 updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_trial_claims (
+                claim_type TEXT NOT NULL,
+                claim_key TEXT NOT NULL,
+                first_user_id TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '',
+                granted_at DOUBLE PRECISION NOT NULL,
+                expires_at DOUBLE PRECISION NOT NULL,
+                promo_started_at DOUBLE PRECISION,
+                promo_until DOUBLE PRECISION,
+                promo_cycles_paid INTEGER NOT NULL DEFAULT 0,
+                created_at DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (claim_type, claim_key)
             )
             """,
             """
@@ -627,6 +705,10 @@ class WebStore:
             if self.is_postgres:
                 for pg_alter in (
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS apple_original_tx_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_started_at DOUBLE PRECISION",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_until DOUBLE PRECISION",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_cycles_paid INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS trial_blocked_reason TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_documento TEXT NOT NULL DEFAULT 'bhe'",
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_retencion TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS show_social_links INTEGER NOT NULL DEFAULT 1",
@@ -646,6 +728,14 @@ class WebStore:
                         conn,
                         "ALTER TABLE web_accounts ADD COLUMN apple_original_tx_id TEXT NOT NULL DEFAULT ''",
                     )
+                for acc_col, acc_ddl in (
+                    ("promo_started_at", "DOUBLE PRECISION"),
+                    ("promo_until", "DOUBLE PRECISION"),
+                    ("promo_cycles_paid", "INTEGER NOT NULL DEFAULT 0"),
+                    ("trial_blocked_reason", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if acc_col not in col_names:
+                        self._exec(conn, f"ALTER TABLE web_accounts ADD COLUMN {acc_col} {acc_ddl}")
                 pay_cols = {c.get("name") for c in self._fetchall(conn, "PRAGMA table_info(web_payments)")}
                 if "tipo_documento" not in pay_cols:
                     self._exec(
@@ -686,6 +776,7 @@ class WebStore:
                 "web_calendar_event_links",
                 "web_calendar_settings",
                 "web_sync_tombstones",
+                "web_trial_claims",
                 "web_auth_codes",
                 "web_promo_redemptions",
                 "web_promo_codes",
@@ -703,6 +794,8 @@ class WebStore:
         raw_plan = str(row["plan"] or "free")
         pexp = row["plan_expires_at"]
         live_plan = "pro" if raw_plan == "pro" and (pexp is None or float(pexp) > now) else "free"
+        p_start = row.get("promo_started_at")
+        p_until = row.get("promo_until")
         return WebAccountRecord(
             user_id=row["user_id"],
             email=row["email"],
@@ -716,7 +809,175 @@ class WebStore:
             play_purchase_token=row["play_purchase_token"] or "",
             has_password=bool(str(row.get("password_hash") or "").strip()),
             apple_original_tx_id=str(row.get("apple_original_tx_id") or ""),
+            promo_started_at=float(p_start) if p_start is not None else None,
+            promo_until=float(p_until) if p_until is not None else None,
+            promo_cycles_paid=int(row.get("promo_cycles_paid") or 0),
+            trial_blocked_reason=str(row.get("trial_blocked_reason") or ""),
         )
+
+    def _grant_initial_trial_if_eligible_tx(
+        self,
+        conn: Any,
+        *,
+        user_id: str,
+        email: str,
+        now: float,
+    ) -> None:
+        trial_days = _auto_trial_days()
+        if trial_days <= 0:
+            return
+        email_clean = email.strip().lower()
+        existing_claim = self._fetchone(
+            conn,
+            "SELECT first_user_id FROM web_trial_claims WHERE claim_type = 'email' AND claim_key = ?",
+            (email_clean,),
+        )
+        if existing_claim is not None:
+            return
+        expires_at = now + trial_days * 86400
+        self._exec(
+            conn,
+            """
+            UPDATE web_accounts
+            SET plan = 'pro', plan_product_id = ?, plan_source = 'trial', plan_expires_at = ?, updated_at = ?
+            WHERE user_id = ?
+            """,
+            (f"trial:{trial_days}d", expires_at, now, user_id),
+        )
+        self._exec(
+            conn,
+            """
+            INSERT INTO web_trial_claims (
+                claim_type, claim_key, first_user_id, email, granted_at, expires_at,
+                promo_started_at, promo_until, promo_cycles_paid, created_at
+            ) VALUES ('email', ?, ?, ?, ?, ?, NULL, NULL, 0, ?)
+            """,
+            (email_clean, user_id, email_clean, now, expires_at, now),
+        )
+
+    def _reconcile_rut_trial_and_promo_tx(
+        self,
+        conn: Any,
+        *,
+        user_id: str,
+        rut_sii: str,
+        now: float,
+    ) -> bool:
+        """Vincula el RUT emisor al control único de trial/promo y revoca trials duplicados."""
+        rut_norm = _normalize_rut_key(rut_sii)
+        if len(rut_norm) < 7:
+            return False
+        acc = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+        if acc is None:
+            return False
+
+        claim = self._fetchone(
+            conn,
+            "SELECT * FROM web_trial_claims WHERE claim_type = 'rut' AND claim_key = ?",
+            (rut_norm,),
+        )
+        acc_cycles = int(acc.get("promo_cycles_paid") or 0)
+        acc_pstart = acc.get("promo_started_at")
+        acc_puntil = acc.get("promo_until")
+
+        if claim is None:
+            exp_val = float(acc["plan_expires_at"]) if acc.get("plan_expires_at") is not None else (now + _auto_trial_days() * 86400)
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_trial_claims (
+                    claim_type, claim_key, first_user_id, email, granted_at, expires_at,
+                    promo_started_at, promo_until, promo_cycles_paid, created_at
+                ) VALUES ('rut', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (rut_norm, user_id, acc["email"], now, exp_val, acc_pstart, acc_puntil, acc_cycles, now),
+            )
+            return False
+
+        # Sincronizar contadores promo entre el RUT y la cuenta
+        claim_cycles = int(claim.get("promo_cycles_paid") or 0)
+        merged_cycles = max(acc_cycles, claim_cycles)
+        candidates_start = [float(x) for x in (acc_pstart, claim.get("promo_started_at")) if x is not None]
+        merged_pstart = min(candidates_start) if candidates_start else None
+        candidates_until = [float(x) for x in (acc_puntil, claim.get("promo_until")) if x is not None]
+        merged_puntil = min(candidates_until) if candidates_until else None
+
+        if merged_cycles != claim_cycles or merged_pstart != claim.get("promo_started_at") or merged_puntil != claim.get("promo_until"):
+            self._exec(
+                conn,
+                """
+                UPDATE web_trial_claims
+                SET promo_started_at = ?, promo_until = ?, promo_cycles_paid = ?
+                WHERE claim_type = 'rut' AND claim_key = ?
+                """,
+                (merged_pstart, merged_puntil, merged_cycles, rut_norm),
+            )
+
+        trial_revoked = False
+        is_duplicate_owner = str(claim["first_user_id"]) != str(user_id)
+        if is_duplicate_owner and str(acc.get("plan") or "") == "pro" and str(acc.get("plan_source") or "") == "trial":
+            self._exec(
+                conn,
+                """
+                UPDATE web_accounts
+                SET plan = 'free', plan_product_id = '', plan_source = 'free', plan_expires_at = NULL,
+                    trial_blocked_reason = 'rut_already_used',
+                    promo_started_at = ?, promo_until = ?, promo_cycles_paid = ?, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (merged_pstart, merged_puntil, merged_cycles, now, user_id),
+            )
+            trial_revoked = True
+        elif (
+            merged_cycles != acc_cycles
+            or merged_pstart != acc_pstart
+            or merged_puntil != acc_puntil
+        ):
+            self._exec(
+                conn,
+                """
+                UPDATE web_accounts
+                SET promo_started_at = ?, promo_until = ?, promo_cycles_paid = ?, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (merged_pstart, merged_puntil, merged_cycles, now, user_id),
+            )
+        return trial_revoked
+
+    def record_paid_promo_cycle(
+        self,
+        *,
+        user_id: str,
+        plan_id: str,
+        now_ts: Optional[float] = None,
+    ) -> Optional[WebAccountRecord]:
+        """Registra ciclos pagados para limitar la oferta introductoria web a 6 meses (184 días / 6 ciclos)."""
+        now = now_ts if now_ts is not None else time.time()
+        pid = (plan_id or "").strip().lower()
+        inc = 6 if ("semestral" in pid or "anual" in pid) else 1
+        with self._tx() as conn:
+            acc = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+            if not acc:
+                return None
+            cur_cycles = int(acc.get("promo_cycles_paid") or 0)
+            new_cycles = min(6, cur_cycles + inc)
+            p_start = float(acc["promo_started_at"]) if acc.get("promo_started_at") is not None else now
+            p_until = float(acc["promo_until"]) if acc.get("promo_until") is not None else (p_start + 184 * 86400)
+            self._exec(
+                conn,
+                """
+                UPDATE web_accounts
+                SET promo_started_at = ?, promo_until = ?, promo_cycles_paid = ?,
+                    trial_blocked_reason = '', updated_at = ?
+                WHERE user_id = ?
+                """,
+                (p_start, p_until, new_cycles, now, user_id),
+            )
+            prof = self._fetchone(conn, "SELECT rut_sii FROM web_profiles WHERE user_id = ?", (user_id,))
+            if prof and prof.get("rut_sii"):
+                self._reconcile_rut_trial_and_promo_tx(conn, user_id=user_id, rut_sii=str(prof["rut_sii"]), now=now)
+            refreshed = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
+            return self._row_to_account(refreshed, now) if refreshed else None
 
     # --- Cuentas y Auth ---
     def register_email_account(
@@ -748,6 +1009,7 @@ class WebStore:
                 (user_id, email_clean, pw_hash, name_clean, now, now),
             )
             self._ensure_profile_row(conn, user_id, nombre=name_clean, correo=email_clean, now=now)
+            self._grant_initial_trial_if_eligible_tx(conn, user_id=user_id, email=email_clean, now=now)
             row = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
             assert row is not None
             return self._row_to_account(row, now)
@@ -808,6 +1070,7 @@ class WebStore:
                 (user_id, email_clean, google_sub, name_clean, now, now),
             )
             self._ensure_profile_row(conn, user_id, nombre=name_clean, correo=email_clean, now=now)
+            self._grant_initial_trial_if_eligible_tx(conn, user_id=user_id, email=email_clean, now=now)
             created = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
             assert created is not None
             return self._row_to_account(created, now)
@@ -980,6 +1243,7 @@ class WebStore:
                 (user_id, email_clean, effective_name, now, now),
             )
             self._ensure_profile_row(conn, user_id, nombre=effective_name, correo=email_clean, now=now)
+            self._grant_initial_trial_if_eligible_tx(conn, user_id=user_id, email=email_clean, now=now)
             created = self._fetchone(conn, "SELECT * FROM web_accounts WHERE user_id = ?", (user_id,))
             assert created is not None
             return self._row_to_account(created, now)
@@ -1040,8 +1304,8 @@ class WebStore:
                         return self._row_to_account(row, now), False
 
             current = self._row_to_account(row, now)
-            # Conserva otro plan PRO vigente si expira después (o no tiene fecha de expiración)
-            if current.is_pro_active(now):
+            # Conserva otro plan PRO pagado vigente si expira después (no bloquea pasar de trial a Apple StoreKit)
+            if current.is_pro_active(now) and current.plan_source != "trial":
                 cur_exp = current.plan_expires_at
                 if cur_exp is None or (apple_exp is not None and cur_exp >= float(apple_exp)):
                     if orig_tx and not current.apple_original_tx_id:
@@ -1144,6 +1408,8 @@ class WebStore:
                 """,
                 (rut_sii, json.dumps(cur_prof), json.dumps(cur_glosas), json.dumps(cur_tpls), now, user_id),
             )
+            if rut_sii:
+                self._reconcile_rut_trial_and_promo_tx(conn, user_id=user_id, rut_sii=rut_sii, now=now)
             return {"profesional": cur_prof, "glosasBoleta": cur_glosas, "plantillasMensajes": cur_tpls}
 
     # --- Helpers compartidos de Tombstones y Sincronización ---
@@ -2021,6 +2287,10 @@ class WebStore:
                     (rut_sii, json.dumps(cur_prof), json.dumps(cur_glosas), json.dumps(cur_tpls), new_prof_ts, user_id),
                 )
                 srv_prof_ts = new_prof_ts
+
+            rut_actual = str(cur_prof.get("rutSII") or "").strip()
+            if rut_actual:
+                self._reconcile_rut_trial_and_promo_tx(conn, user_id=user_id, rut_sii=rut_actual, now=now)
 
             # --- Tombstones existentes en el servidor ---
             tomb_rows = self._fetchall(conn, "SELECT * FROM web_sync_tombstones WHERE user_id = ?", (user_id,))

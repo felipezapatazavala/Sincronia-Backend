@@ -105,13 +105,13 @@ PRO_PLANS = {
 _LAUNCH_PROMO_OVERRIDES = {
     "mensual": {
         "precio_clp": 9990,
-        "badge": "Oferta lanzamiento · -33%",
-        "descripcion": "Oferta de lanzamiento: $9.990 CLP el mes (precio normal $14.990/mes).",
+        "badge": "6 meses a $9.990 · -33%",
+        "descripcion": "Primeros 6 meses a $9.990/mes (luego precio normal $14.990/mes).",
     },
     "semestral": {
-        "precio_clp": 59940,
-        "badge": "$9.990/mes · 6 meses",
-        "descripcion": "Asegura 6 meses completos a $9.990/mes ($59.940 CLP en 1 pago o cuotas).",
+        "precio_clp": 54990,
+        "badge": "$9.165/mes · Mejor que mensual",
+        "descripcion": "6 meses completos por $54.990 CLP ($9.165/mes, ahorras $4.950 frente a 6 cuotas de $9.990). Luego $74.990 / 6 meses.",
     },
 }
 
@@ -122,9 +122,11 @@ def is_launch_promo_active() -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
-def get_pro_plans() -> dict[str, dict[str, Any]]:
-    """Retorna el catálogo PRO con precios promocionales o regulares según PROMO_LANZAMIENTO_ACTIVA."""
-    promo_on = is_launch_promo_active()
+def get_pro_plans(account: Optional[WebAccountRecord] = None) -> dict[str, dict[str, Any]]:
+    """Retorna el catálogo PRO aplicando la ventana promo de 6 meses si corresponde a la cuenta."""
+    global_promo_on = is_launch_promo_active()
+    account_eligible = True if account is None else bool(account.promo_pricing_status().get("eligible"))
+    promo_on = global_promo_on and account_eligible
     resolved: dict[str, dict[str, Any]] = {}
     for plan_id, base in PRO_PLANS.items():
         item = dict(base)
@@ -622,6 +624,7 @@ def build_web_router(
         }
 
     def _serialize_session_payload(account: WebAccountRecord, store: Any, web_store: WebStore) -> dict[str, Any]:
+        account = web_store.get_account_by_id(account.user_id) or account
         account = _ensure_review_pro(account, web_store)
         profile_bundle = web_store.get_profile(account.user_id)
         rut_sii = profile_bundle["profesional"].get("rutSII", "")
@@ -646,6 +649,7 @@ def build_web_router(
             free_limit=free_limit,
             free_annul_limit=free_annul_limit,
         )
+        promo_status = account.promo_pricing_status()
         return {
             "access_token": token,
             "token_type": "bearer",
@@ -659,6 +663,11 @@ def build_web_router(
                 "planProductId": account.plan_product_id,
                 "planSource": account.plan_source,
                 "planExpiresAt": account.plan_expires_at,
+                "trialDaysRemaining": account.trial_days_remaining(),
+                "trialBlockedReason": account.trial_blocked_reason,
+                "promoPricingEligible": promo_status["eligible"] and is_launch_promo_active(),
+                "promoMonthsRemaining": promo_status["monthsRemaining"] if is_launch_promo_active() else 0,
+                "promoUntil": promo_status["promoUntil"],
             },
             "quota": _serialize_quota_payload(quota),
             "profile": profile_bundle,
@@ -702,7 +711,11 @@ def build_web_router(
         )
         if entitlement is None:
             return account, False
+        prev_source = account.plan_source
         updated, synced = web_store.sync_apple_entitlement(account.user_id, entitlement)
+        if synced and updated is not None and prev_source != "apple_storekit":
+            web_store.record_paid_promo_cycle(user_id=updated.user_id, plan_id=updated.plan_product_id)
+            updated = web_store.get_account_by_id(updated.user_id) or updated
         return (updated or account), synced
 
     # --- Auth Endpoints ---
@@ -1963,6 +1976,13 @@ def build_web_router(
             total_ret = int(a.get("totalRetencion") or 0)
             total_liq = int(a.get("totalLiquido") or 0)
             boletas_cnt = int(a.get("boletasEmitidas") or 0)
+            sesiones_realizadas = int(a.get("sesionesRealizadas") or 0)
+            sesiones_canceladas = int(a.get("sesionesCanceladas") or 0)
+            horas_realizadas = float(a.get("horasRealizadas") or 0.0)
+            horas_disponibles = float(a.get("horasDisponibles") or 0.0)
+            ocupacion_pct = float(a.get("ocupacionPct") or 0.0)
+            tasa_cancelacion_pct = float(a.get("tasaCancelacionPct") or 0.0)
+            promedio_por_sesion = int(a.get("promedioPorSesion") or 0)
             evol_rows = [[str(r.get("etiqueta", "")), int(r.get("monto", 0) or 0), int(r.get("cantidad", 0) or 0)] for r in (a.get("evolucion") or [])]
             deuda_rows = [
                 [
@@ -1995,17 +2015,24 @@ def build_web_router(
             if req.kind == "analitica_xlsx":
                 sheets: list[tuple[str, list[str], list[list[Any]]]] = []
                 if a.get("includeSummary", True):
+                    resumen_rows: list[list[Any]] = [
+                        ["Período", titulo_periodo],
+                        ["Ingresos Brutos (CLP)", total_bruto],
+                        ["Retención SII (CLP)", total_ret],
+                        ["Ingreso Líquido (CLP)", total_liq],
+                        ["Boletas Emitidas", boletas_cnt],
+                        ["Sesiones Realizadas", sesiones_realizadas],
+                        ["Promedio por Sesión (CLP)", promedio_por_sesion],
+                        ["Tasa de Ocupación (%)", f"{ocupacion_pct:.1f}%"],
+                        ["Horas Realizadas / Disponibles", f"{horas_realizadas:.1f} h / {horas_disponibles:.1f} h"],
+                        ["Sesiones Canceladas / Inasistencias", sesiones_canceladas],
+                        ["Tasa de Cancelación (%)", f"{tasa_cancelacion_pct:.1f}%"],
+                    ]
                     sheets.append(
                         (
                             "Resumen KPIs",
                             ["Indicador", "Valor"],
-                            [
-                                ["Período", titulo_periodo],
-                                ["Ingresos Brutos (CLP)", total_bruto],
-                                ["Retención SII (CLP)", total_ret],
-                                ["Ingreso Líquido (CLP)", total_liq],
-                                ["Boletas Emitidas", boletas_cnt],
-                            ],
+                            resumen_rows,
                         )
                     )
                 if a.get("includeEvolution", True):
@@ -2029,6 +2056,19 @@ def build_web_router(
                 media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             else:
                 pdf_sections: list[tuple[str, list[str], list[list[str]]]] = []
+                if a.get("includeSummary", True):
+                    pdf_sections.append(
+                        (
+                            "Indicadores de Gestión Clínica",
+                            ["Indicador", "Resultado", "Detalle"],
+                            [
+                                ["Tasa de ocupación", f"{ocupacion_pct:.1f}%", f"{horas_realizadas:.1f} h de {horas_disponibles:.1f} h disp."],
+                                ["Promedio por sesión", f"${promedio_por_sesion:,}".replace(",", "."), f"Sobre {sesiones_realizadas} realizadas"],
+                                ["Sesiones realizadas", str(sesiones_realizadas), f"{horas_realizadas:.1f} h efectivas"],
+                                ["Cancelación / inasistencia", f"{tasa_cancelacion_pct:.1f}%", f"{sesiones_canceladas} cancelada(s)"],
+                            ],
+                        )
+                    )
                 if a.get("includeEvolution", True):
                     pdf_sections.append(
                         (
@@ -2149,11 +2189,23 @@ def build_web_router(
 
     # --- Billing: Mercado Pago (Web/Windows) & Google Play (Android) ---
     @router.get("/billing/plans")
-    async def list_billing_plans():
+    async def list_billing_plans(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        opt_account: Optional[WebAccountRecord] = None
+        if authorization or request.cookies:
+            try:
+                _, opt_account = _require_web_user(request, response, authorization)
+            except HTTPException:
+                opt_account = None
         google_client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+        promo_status = opt_account.promo_pricing_status() if opt_account else None
         return {
-            "plans": list(get_pro_plans().values()),
-            "launchPromoActive": is_launch_promo_active(),
+            "plans": list(get_pro_plans(account=opt_account).values()),
+            "launchPromoActive": is_launch_promo_active() and (True if promo_status is None else bool(promo_status["eligible"])),
+            "promoStatus": promo_status,
             "mercadopagoConfigured": bool(os.getenv("MERCADOPAGO_ACCESS_TOKEN", "").strip()),
             "googleOAuthConfigured": bool(google_client_id),
             "googleClientId": google_client_id,
@@ -2184,12 +2236,22 @@ def build_web_router(
         user_id, plan_id = ext_ref.split("|", 1)
         if expected_user_id and user_id != expected_user_id:
             return False, "not_owner", user_id
-        plan = get_pro_plans().get(plan_id)
+        web_store = get_web_store()
+        target_acc = web_store.get_account_by_id(user_id)
+        if target_acc and str(target_acc.mp_preapproval_id or "") == str(payment_id):
+            return True, "already_processed", user_id
+        plan = get_pro_plans(account=target_acc).get(plan_id) or PRO_PLANS.get(plan_id)
         if not plan:
             return False, "invalid_plan", user_id
 
-        expires_at = time.time() + plan["dias"] * 86400
-        get_web_store().set_account_plan(
+        now = time.time()
+        base_ts = (
+            float(target_acc.plan_expires_at)
+            if (target_acc and target_acc.is_pro_active(now) and target_acc.plan_expires_at)
+            else now
+        )
+        expires_at = base_ts + plan["dias"] * 86400
+        web_store.set_account_plan(
             user_id=user_id,
             plan="pro",
             plan_product_id=plan["product_id"],
@@ -2197,6 +2259,7 @@ def build_web_router(
             plan_expires_at=expires_at,
             mp_preapproval_id=str(payment_id),
         )
+        web_store.record_paid_promo_cycle(user_id=user_id, plan_id=plan["id"], now_ts=now)
         return True, "approved", user_id
 
     @router.post("/billing/mercadopago/checkout")
@@ -2213,7 +2276,7 @@ def build_web_router(
                 status_code=503,
                 detail="Mercado Pago aún no está configurado en Railway (falta MERCADOPAGO_ACCESS_TOKEN).",
             )
-        plan = get_pro_plans()[req.planId]
+        plan = get_pro_plans(account=account)[req.planId]
         public_url = os.getenv("APP_PUBLIC_URL", "https://appsincronia.cl").rstrip("/")
         web_app_url = (os.getenv("WEB_APP_URL", "").strip() or f"{public_url}/app").rstrip("/")
         body = {
@@ -2369,6 +2432,7 @@ def build_web_router(
         except GooglePlayBillingError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+        is_new_token = str(account.play_purchase_token or "") != str(verified.purchase_token or "")
         updated = get_web_store().set_account_plan(
             user_id=account.user_id,
             plan="pro",
@@ -2377,7 +2441,9 @@ def build_web_router(
             plan_expires_at=verified.expiry_epoch,
             play_purchase_token=verified.purchase_token,
         )
-        refreshed = updated or get_web_store().get_account_by_id(account.user_id) or account
+        if is_new_token:
+            get_web_store().record_paid_promo_cycle(user_id=account.user_id, plan_id=plan_match["id"])
+        refreshed = get_web_store().get_account_by_id(account.user_id) or updated or account
         return {"ok": True, "activated": True, "acknowledged": verified.acknowledged, **_serialize_session_payload(refreshed, get_store(), get_web_store())}
 
     @router.post("/billing/promo/redeem")
