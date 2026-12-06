@@ -1099,3 +1099,511 @@ footer p {
         grid-template-columns: 1fr;
     }
 }
+
+/* Redesigned Trial-First Hero, Showcase, Day-31 Strip, Workflow, FAQ & Platform Privacy */
+.hero-trial {
+    padding: 28px 0 48px;
+}
+
+.hero-copy {
+    text-align: center;
+    max-width: 800px;
+    margin: 0 auto 26px;
+}
+
+.hero-copy .hero-brand-bar {
+    margin-bottom: 14px;
+}
+
+.hero-copy h1 {
+    font-size: clamp(2rem, 4.1vw, 3.05rem);
+    font-weight: 800;
+    line-height: 1.12;
+    letter-spacing: -0.03em;
+    color: var(--dark);
+    margin-bottom: 14px;
+}
+
+.hero-copy .hero-sub {
+    font-size: clamp(1.03rem, 1.75vw, 1.18rem);
+    color: var(--gray-text);
+    max-width: 670px;
+    margin: 0 auto 24px;
+    line-height: 1.55;
+}
+
+.hero-cta-group {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+}
+
+.btn-trial-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    background: var(--gradient-brand);
+    color: var(--white);
+    text-decoration: none;
+    padding: 15px 28px;
+    border-radius: 13px;
+    font-weight: 800;
+    font-size: 1.02rem;
+    box-shadow: 0 12px 28px rgba(133, 37, 222, 0.28);
+    transition: transform 0.2s, box-shadow 0.2s;
+}
+
+.btn-trial-primary:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 16px 34px rgba(133, 37, 222, 0.36);
+}
+
+.btn-secondary-apple {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    background: var(--white);
+    color: var(--dark);
+    text-decoration: none;
+    padding: 14px 22px;
+    border-radius: 13px;
+    font-weight: 700;
+    font-size: 0.96rem;
+    border: 1px solid #CBD5E1;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);
+    transition: background 0.2s, border-color 0.2s, transform 0.2s;
+}
+
+.btn-secondary-apple:hover {
+    background: #F8FAFC;
+    border-color: #94A3B8;
+    transform: translateY(-1px);
+}
+
+.hero-micro {
+    font-size: 0.87rem;
+    color: var(--muted);
+    margin: 0;
+}
+
+.hero-micro a {
+    color: var(--primary-dark);
+    font-weight: 700;
+    text-decoration: none;
+}
+
+.hero-micro a:hover {
+    text-decoration: underline;
+}
+
+/* Hero Visual Showcase (Sitio Reservas + Agenda Reel) */
+.hero-showcase {
+    display: grid;
+    grid-template-columns: 1.32fr 0.88fr;
+    gap: 22px;
+    align-items: stretch;
+}
+
+.showcase-card {
+    background: var(--white);
+    border: 1px solid rgba(133, 37, 222, 0.16);
+    border-radius: 22px;
+    padding: 18px;
+    box-shadow: 0 18px 44px rgba(15, 23, 42, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    text-align: left;
+}
+
+.showcase-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: nowrap;
+}
+
+.showcase-header-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: nowrap;
+    min-width: 0;
+}
+
+.showcase-step {
+    font-size: 0.72rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background: var(--primary-light);
+    color: var(--primary-dark);
+    padding: 4px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+}
+
+.showcase-title {
+    font-weight: 800;
+    font-size: 0.94rem;
+    color: var(--dark);
+    white-space: nowrap;
+}
+
+.showcase-url-pill {
+    font-size: 0.73rem;
+    font-weight: 600;
+    color: var(--muted);
+    background: #F8FAFC;
+    border: 1px solid var(--border);
+    padding: 4px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.showcase-media-frame {
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: #FAF8FF;
+    flex: 1;
+    display: flex;
+    align-items: center;
+}
+
+.showcase-media-frame img {
+    width: 100%;
+    height: auto;
+    display: block;
+}
+
+.showcase-media-photo {
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: #F4EFE9;
+    flex: 1;
+    min-height: 320px;
+    max-height: 375px;
+}
+
+.showcase-media-photo img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center 22%;
+    display: block;
+}
+
+.showcase-caption {
+    font-size: 0.87rem;
+    color: var(--gray-text);
+    line-height: 1.45;
+    margin: 0;
+}
+
+/* Ordered Workflow Features */
+.workflow-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+    margin-bottom: 20px;
+}
+
+.features-subgrid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+}
+
+.workflow-card {
+    border-color: rgba(133, 37, 222, 0.22);
+    background: linear-gradient(180deg, #FFFFFF 0%, #FDFBFF 100%);
+}
+
+.workflow-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+}
+
+.workflow-num {
+    font-size: 0.76rem;
+    font-weight: 800;
+    color: var(--primary-dark);
+    background: var(--primary-light);
+    padding: 4px 10px;
+    border-radius: 999px;
+    letter-spacing: 0.04em;
+}
+
+.card-compact {
+    padding: 24px 22px;
+}
+
+.card-compact h3 {
+    font-size: 1.06rem;
+}
+
+/* Day 31 Clarity Strip */
+.day31-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 32px;
+    background: linear-gradient(135deg, rgba(133, 37, 222, 0.06) 0%, rgba(240, 96, 96, 0.05) 100%);
+    border: 1px solid rgba(133, 37, 222, 0.18);
+    border-radius: 18px;
+    padding: 20px 22px;
+}
+
+.day31-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+}
+
+.day31-num {
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    background: var(--primary);
+    color: var(--white);
+    font-weight: 800;
+    font-size: 0.84rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+
+.day31-item strong {
+    display: block;
+    font-size: 0.96rem;
+    font-weight: 800;
+    color: var(--dark);
+    margin-bottom: 3px;
+}
+
+.day31-item span {
+    display: block;
+    font-size: 0.86rem;
+    color: var(--gray-text);
+    line-height: 1.45;
+}
+
+/* Pricing Enhancements */
+.pricing-card {
+    padding: 24px 20px;
+}
+
+.pricing-card .plan-tag {
+    white-space: nowrap;
+}
+
+.pricing-card .price {
+    font-size: 1.72rem;
+    line-height: 1.15;
+}
+
+.pricing-card .price span {
+    font-size: 0.84rem;
+    white-space: nowrap;
+}
+
+.pricing-card .price-strike {
+    display: block;
+    font-size: 0.88rem;
+    margin: 0 0 3px;
+}
+
+.price-equiv {
+    display: inline-block;
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: var(--primary-dark);
+    background: var(--primary-light);
+    padding: 4px 10px;
+    border-radius: 8px;
+    margin: 2px 0 8px;
+    width: fit-content;
+}
+
+.price-note {
+    font-size: 0.85rem;
+    color: var(--gray-text);
+    font-weight: 600;
+    line-height: 1.45;
+    margin-bottom: 14px;
+}
+
+.pricing-cta-center {
+    display: flex;
+    justify-content: center;
+    margin-top: 26px;
+}
+
+.platforms-compare-band {
+    margin-top: 52px;
+    padding-top: 44px;
+    border-top: 1px solid var(--border);
+}
+
+.platforms-heading {
+    text-align: center;
+    margin-bottom: 24px;
+}
+
+.platforms-heading h3 {
+    font-size: clamp(1.35rem, 2.5vw, 1.75rem);
+    font-weight: 800;
+    color: var(--dark);
+    margin-bottom: 6px;
+}
+
+.platforms-heading p {
+    color: var(--gray-text);
+    font-size: 0.98rem;
+}
+
+/* FAQ & Privacy Platform Summary */
+.faq-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+}
+
+.faq-card {
+    background: var(--white);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 24px 22px;
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.03);
+}
+
+.faq-card h3 {
+    font-size: 1.04rem;
+    font-weight: 800;
+    color: var(--dark);
+    margin-bottom: 9px;
+    line-height: 1.35;
+}
+
+.faq-card p {
+    font-size: 0.93rem;
+    color: var(--gray-text);
+    line-height: 1.55;
+    margin: 0;
+}
+
+.privacy-platforms-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+    margin-bottom: 24px;
+}
+
+.privacy-platform-card {
+    background: var(--white);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 20px;
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.03);
+}
+
+.privacy-platform-card h3 {
+    font-size: 1rem;
+    font-weight: 800;
+    color: var(--dark);
+    margin-bottom: 8px;
+}
+
+.privacy-platform-card p {
+    font-size: 0.9rem;
+    color: var(--gray-text);
+    line-height: 1.5;
+    margin: 0;
+}
+
+.privacy-links-row {
+    display: flex;
+    justify-content: center;
+    gap: 12px 22px;
+    flex-wrap: wrap;
+}
+
+.privacy-links-row a {
+    color: var(--primary-dark);
+    font-weight: 700;
+    text-decoration: none;
+    font-size: 0.95rem;
+}
+
+.privacy-links-row a:hover {
+    text-decoration: underline;
+}
+
+@media (max-width: 960px) {
+    .hero-showcase,
+    .workflow-grid,
+    .features-subgrid,
+    .day31-strip,
+    .faq-grid,
+    .privacy-platforms-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .showcase-media-photo {
+        max-height: 440px;
+    }
+}
+
+@media (max-width: 760px) {
+    .hero-trial {
+        padding: 24px 0 40px;
+    }
+
+    .hero-copy {
+        margin-bottom: 24px;
+    }
+
+    .hero-copy h1 {
+        font-size: 1.75rem;
+    }
+
+    .hero-cta-group {
+        flex-direction: column;
+        gap: 10px;
+    }
+
+    .btn-trial-primary,
+    .btn-secondary-apple {
+        width: 100%;
+    }
+
+    .showcase-card {
+        padding: 14px;
+    }
+
+    .showcase-header {
+        flex-wrap: wrap;
+    }
+
+    .showcase-media-photo {
+        min-height: 300px;
+        max-height: 360px;
+    }
+
+    .day31-strip {
+        padding: 16px;
+    }
+}

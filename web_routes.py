@@ -98,7 +98,7 @@ PRO_PLANS = {
         "precio_clp": 149990,
         "dias": 366,
         "badge": "2 meses gratis",
-        "descripcion": "12 meses de acceso total al costo de 10 meses ($12.499/mes).",
+        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Renovación anual de $149.990 cada 12 meses (equivale a 2 meses gratis).",
     },
 }
 
@@ -106,12 +106,12 @@ _LAUNCH_PROMO_OVERRIDES = {
     "mensual": {
         "precio_clp": 9990,
         "badge": "6 meses a $9.990 · -33%",
-        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Luego 6 meses a $9.990/mes (después $14.990/mes).",
+        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Renovación mensual a $9.990 por 6 meses (después $14.990/mes).",
     },
     "semestral": {
         "precio_clp": 54990,
-        "badge": "$9.165/mes · Mejor que mensual",
-        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Luego 6 meses por $54.990 ($9.165/mes) y después $74.990 / 6 meses.",
+        "badge": "6 meses · Mejor valor",
+        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Renovación cada 6 meses a $54.990 por 6 meses ($9.165 al mes equivalente; luego $74.990 / 6 meses).",
     },
 }
 

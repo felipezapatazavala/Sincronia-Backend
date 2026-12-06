@@ -1195,7 +1195,7 @@ _ELIMINAR_CUENTA_HTML = """<!doctype html>
 
     <h2>Opción 1: Eliminación directa desde la app (inmediata)</h2>
     <ol>
-      <li>Abre <strong>Sincronía Consulta</strong> en Android, Web/Windows o iOS e inicia sesión con tu cuenta.</li>
+      <li>Abre <strong>Sincronía</strong> en iPhone/iPad o en <strong>Sincronía Web</strong> (navegador o PWA instalable en Android, Windows y Mac) e inicia sesión con tu cuenta.</li>
       <li>Ingresa a la pestaña <strong>Mi Consulta</strong>.</li>
       <li>Desplázate hasta la sección <strong>Eliminar cuenta y datos</strong>, presiona <strong>Eliminar mi cuenta y datos</strong> y confirma la acción.</li>
     </ol>
@@ -1206,7 +1206,7 @@ _ELIMINAR_CUENTA_HTML = """<!doctype html>
     <h2>¿Qué datos se eliminan y cuáles se conservan?</h2>
     <ul>
       <li><strong>Se eliminan de forma inmediata e irreversible:</strong> credenciales de acceso (correo y vínculos de inicio con Google), perfil profesional (RUT emisor, glosas, plantillas y datos bancarios), ficha clínica de pacientes, citas agendadas, bloqueos de agenda y registros de pagos/cuota asociados en nuestros servidores.</li>
-      <li><strong>Suscripciones activas:</strong> eliminar tu cuenta borra los datos de Sincronía, pero debes cancelar renovaciones futuras directamente en <strong>Google Play Store → Pagos y suscripciones</strong> (o Mercado Pago / App Store según donde hayas contratado).</li>
+      <li><strong>Suscripciones activas:</strong> eliminar tu cuenta borra los datos de Sincronía, pero debes cancelar renovaciones futuras directamente en la plataforma donde contrataste (<strong>App Store</strong> en iOS, <strong>Mercado Pago</strong> en Sincronía Web, o <strong>Google Play Store → Pagos y suscripciones</strong> cuando aplique).</li>
       <li><strong>Credenciales SII:</strong> Sincronía nunca almacena tu clave tributaria del SII en bases de datos permanentes; solo se utiliza en memoria transitoria al emitir boletas cuando tú lo solicitas.</li>
     </ul>
 
