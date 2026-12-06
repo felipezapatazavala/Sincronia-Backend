@@ -80,7 +80,7 @@ PRO_PLANS = {
         "precio_clp": 14990,
         "dias": 31,
         "badge": "Flexible",
-        "descripcion": "Boletas SII ilimitadas, anulación directa, analítica semanal y reportes PDF/Excel.",
+        "descripcion": "Si contratas PRO, el plan mensual cuesta $14.990/mes. Renovación posterior: $14.990 cada mes.",
     },
     "semestral": {
         "id": "semestral",
@@ -89,7 +89,7 @@ PRO_PLANS = {
         "precio_clp": 74990,
         "dias": 184,
         "badge": "Ahorra $14.950",
-        "descripcion": "6 meses completos de Sincronía PRO ($12.498/mes equivalente).",
+        "descripcion": "Si contratas PRO, el período de 6 meses cuesta $74.990 ($12.498/mes equivalente). Renovación posterior: $74.990 cada 6 meses.",
     },
     "anual": {
         "id": "anual",
@@ -98,7 +98,7 @@ PRO_PLANS = {
         "precio_clp": 149990,
         "dias": 366,
         "badge": "2 meses gratis",
-        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Renovación anual de $149.990 cada 12 meses (equivale a 2 meses gratis).",
+        "descripcion": "Si contratas PRO, el primer año cuesta $149.990 (2 meses gratis). Renovación posterior: $149.990 cada 12 meses.",
     },
 }
 
@@ -106,12 +106,12 @@ _LAUNCH_PROMO_OVERRIDES = {
     "mensual": {
         "precio_clp": 9990,
         "badge": "6 meses a $9.990 · -33%",
-        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Renovación mensual a $9.990 por 6 meses (después $14.990/mes).",
+        "descripcion": "Si contratas PRO, los primeros 6 meses cuestan $9.990/mes. Renovación posterior: $14.990/mes.",
     },
     "semestral": {
         "precio_clp": 54990,
         "badge": "6 meses · Mejor valor",
-        "descripcion": "Primeros 30 días $0 en cuentas nuevas · Renovación cada 6 meses a $54.990 por 6 meses ($9.165 al mes equivalente; luego $74.990 / 6 meses).",
+        "descripcion": "Si contratas PRO, el primer período de 6 meses cuesta $54.990. Renovación posterior: $74.990 cada 6 meses.",
     },
 }
 
@@ -153,10 +153,27 @@ _PRESTACION_MAP = [
 ]
 
 
+class AttributionPayload(BaseModel):
+    utmSource: Optional[str] = Field(default=None, max_length=160)
+    utmMedium: Optional[str] = Field(default=None, max_length=160)
+    utmCampaign: Optional[str] = Field(default=None, max_length=160)
+    utmContent: Optional[str] = Field(default=None, max_length=160)
+    utmTerm: Optional[str] = Field(default=None, max_length=160)
+    utmId: Optional[str] = Field(default=None, max_length=160)
+    fbclid: Optional[str] = Field(default=None, max_length=240)
+    gclid: Optional[str] = Field(default=None, max_length=240)
+    ttclid: Optional[str] = Field(default=None, max_length=240)
+    ref: Optional[str] = Field(default=None, max_length=160)
+    landingPath: Optional[str] = Field(default=None, max_length=200)
+    referrer: Optional[str] = Field(default=None, max_length=320)
+    capturedAt: Optional[str] = Field(default=None, max_length=64)
+
+
 class RegisterRequest(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     password: str = Field(min_length=8, max_length=128)
     fullName: str = Field(default="", max_length=160)
+    attribution: Optional[AttributionPayload] = None
 
 
 class LoginRequest(BaseModel):
@@ -166,6 +183,7 @@ class LoginRequest(BaseModel):
 
 class GoogleAuthRequest(BaseModel):
     idToken: str = Field(min_length=20, max_length=8192)
+    attribution: Optional[AttributionPayload] = None
 
 
 class EmailCodeRequest(BaseModel):
@@ -177,6 +195,7 @@ class EmailCodeVerifyRequest(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     code: str = Field(min_length=4, max_length=12)
     fullName: str = Field(default="", max_length=160)
+    attribution: Optional[AttributionPayload] = None
 
 
 class SetPasswordRequest(BaseModel):
@@ -704,6 +723,7 @@ def build_web_router(
                 "promoPricingEligible": promo_status["eligible"] and is_launch_promo_active(),
                 "promoMonthsRemaining": promo_status["monthsRemaining"] if is_launch_promo_active() else 0,
                 "promoUntil": promo_status["promoUntil"],
+                "attribution": account.attribution_summary(),
             },
             "quota": _serialize_quota_payload(quota),
             "profile": profile_bundle,
@@ -774,7 +794,13 @@ def build_web_router(
         full_name = limpiar_y_validar_texto_linea(req.fullName, "fullName")
 
         web_store = get_web_store()
-        account = web_store.register_email_account(email_clean, req.password, full_name=full_name)
+        attr_data = req.attribution.model_dump(exclude_none=True) if req.attribution else None
+        account = web_store.register_email_account(
+            email_clean,
+            req.password,
+            full_name=full_name,
+            attribution=attr_data,
+        )
         if account is None:
             raise HTTPException(status_code=409, detail="Ya existe una cuenta registrada con ese correo.")
         return _serialize_session_payload(account, get_store(), web_store)
@@ -836,10 +862,12 @@ def build_web_router(
         sub = str(info.get("sub") or "").strip()
         if not email or not sub:
             raise HTTPException(status_code=401, detail="No se pudo obtener el correo verificado desde Google.")
+        attr_data = req.attribution.model_dump(exclude_none=True) if req.attribution else None
         account = get_web_store().upsert_google_account(
             email=email,
             google_sub=sub,
             full_name=str(info.get("name") or "").strip(),
+            attribution=attr_data,
         )
         return _serialize_session_payload(account, get_store(), get_web_store())
 
@@ -899,8 +927,14 @@ def build_web_router(
         full_name = limpiar_y_validar_texto_linea(req.fullName, "fullName")
 
         web_store = get_web_store()
+        attr_data = req.attribution.model_dump(exclude_none=True) if req.attribution else None
         try:
-            account = web_store.verify_email_code(email_clean, req.code, full_name=full_name)
+            account = web_store.verify_email_code(
+                email_clean,
+                req.code,
+                full_name=full_name,
+                attribution=attr_data,
+            )
         except AuthCodeError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         return _serialize_session_payload(account, get_store(), web_store)

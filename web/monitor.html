@@ -245,6 +245,7 @@
               <tr>
                 <th>Cuenta</th>
                 <th>Acceso</th>
+                <th>Campaña / UTM</th>
                 <th>Plan / Origen</th>
                 <th>RUT SII</th>
                 <th>Pacientes · Citas · Pagos · PDFs</th>
@@ -516,7 +517,7 @@
       accBody.replaceChildren();
       const accounts = data.cuentas_recientes || [];
       if (accounts.length === 0) {
-        emptyRow(accBody, 7, "Aún no hay Cuentas Sincronía registradas.");
+        emptyRow(accBody, 8, "Aún no hay Cuentas Sincronía registradas.");
       } else {
         for (const acc of accounts) {
           const tr = document.createElement("tr");
@@ -527,6 +528,18 @@
             tdMet.appendChild(badge(m, m === "Google" ? "sky" : (m === "Clave" ? "pro" : "amber")));
           }
           tr.appendChild(tdMet);
+
+          const tdUtm = document.createElement("td");
+          const utmSrc = String(acc.utm_source || "").trim();
+          const utmCmp = String(acc.utm_campaign || "").trim();
+          const utmMed = String(acc.utm_medium || "").trim();
+          if (utmSrc || utmCmp || utmMed) {
+            const parts = [utmSrc, utmMed, utmCmp].filter(Boolean);
+            tdUtm.appendChild(badge(parts.join(" · "), utmSrc.toLowerCase().includes("insta") ? "pro" : "sky"));
+          } else {
+            tdUtm.appendChild(badge("Directo", "free"));
+          }
+          tr.appendChild(tdUtm);
 
           const tdPlan = document.createElement("td");
           const isPro = acc.plan === "pro";

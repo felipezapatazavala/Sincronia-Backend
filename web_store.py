@@ -185,10 +185,36 @@ class WebAccountRecord:
     promo_until: Optional[float] = None
     promo_cycles_paid: int = 0
     trial_blocked_reason: str = ""
+    utm_source: str = ""
+    utm_medium: str = ""
+    utm_campaign: str = ""
+    utm_content: str = ""
+    utm_term: str = ""
+    attribution_json: str = ""
 
     @property
     def device_scope_id(self) -> str:
         return f"web:{self.user_id}"
+
+    def attribution_summary(self) -> Optional[dict[str, Any]]:
+        data: dict[str, Any] = {}
+        if self.attribution_json:
+            try:
+                parsed = json.loads(self.attribution_json)
+                if isinstance(parsed, dict):
+                    data.update(parsed)
+            except ValueError:
+                pass
+        for key, val in (
+            ("utmSource", self.utm_source),
+            ("utmMedium", self.utm_medium),
+            ("utmCampaign", self.utm_campaign),
+            ("utmContent", self.utm_content),
+            ("utmTerm", self.utm_term),
+        ):
+            if val and not data.get(key):
+                data[key] = val
+        return data or None
 
     def is_pro_active(self, now_ts: Optional[float] = None) -> bool:
         now = now_ts if now_ts is not None else time.time()
@@ -299,6 +325,47 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
     computed = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
     return hmac.compare_digest(computed, expected)
+
+
+def _clean_attr_val(raw: Any, max_len: int = 160) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    return " ".join(txt.split())[:max_len]
+
+
+def _normalize_attribution(raw: Optional[dict[str, Any]]) -> tuple[str, str, str, str, str, str]:
+    """Normaliza parámetros UTM/atribución de campaña al crear una cuenta web."""
+    if not isinstance(raw, dict):
+        return "", "", "", "", "", ""
+    utm_source = _clean_attr_val(raw.get("utmSource") or raw.get("utm_source"))
+    utm_medium = _clean_attr_val(raw.get("utmMedium") or raw.get("utm_medium"))
+    utm_campaign = _clean_attr_val(raw.get("utmCampaign") or raw.get("utm_campaign"))
+    utm_content = _clean_attr_val(raw.get("utmContent") or raw.get("utm_content"))
+    utm_term = _clean_attr_val(raw.get("utmTerm") or raw.get("utm_term"))
+
+    payload: dict[str, str] = {}
+    mapping = (
+        ("utmSource", utm_source, 160),
+        ("utmMedium", utm_medium, 160),
+        ("utmCampaign", utm_campaign, 160),
+        ("utmContent", utm_content, 160),
+        ("utmTerm", utm_term, 160),
+        ("utmId", raw.get("utmId") or raw.get("utm_id"), 160),
+        ("fbclid", raw.get("fbclid"), 240),
+        ("gclid", raw.get("gclid"), 240),
+        ("ttclid", raw.get("ttclid"), 240),
+        ("ref", raw.get("ref"), 160),
+        ("landingPath", raw.get("landingPath") or raw.get("landing_path"), 200),
+        ("referrer", raw.get("referrer"), 320),
+        ("capturedAt", raw.get("capturedAt") or raw.get("captured_at"), 64),
+    )
+    for out_key, val, limit in mapping:
+        cleaned = _clean_attr_val(val, limit)
+        if cleaned:
+            payload[out_key] = cleaned
+    attr_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) if payload else ""
+    return utm_source, utm_medium, utm_campaign, utm_content, utm_term, attr_json
 
 
 def _now_iso() -> str:
@@ -434,6 +501,12 @@ class WebStore:
                 promo_until DOUBLE PRECISION,
                 promo_cycles_paid INTEGER NOT NULL DEFAULT 0,
                 trial_blocked_reason TEXT NOT NULL DEFAULT '',
+                utm_source TEXT NOT NULL DEFAULT '',
+                utm_medium TEXT NOT NULL DEFAULT '',
+                utm_campaign TEXT NOT NULL DEFAULT '',
+                utm_content TEXT NOT NULL DEFAULT '',
+                utm_term TEXT NOT NULL DEFAULT '',
+                attribution_json TEXT NOT NULL DEFAULT '',
                 created_at DOUBLE PRECISION NOT NULL,
                 updated_at DOUBLE PRECISION NOT NULL
             )
@@ -757,6 +830,12 @@ class WebStore:
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_until DOUBLE PRECISION",
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_cycles_paid INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS trial_blocked_reason TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS utm_source TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS utm_medium TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS utm_campaign TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS utm_content TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS utm_term TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS attribution_json TEXT NOT NULL DEFAULT ''",
                     "ALTER TABLE web_appointments ADD COLUMN IF NOT EXISTS cobrar_inasistencia INTEGER NOT NULL DEFAULT 0",
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_documento TEXT NOT NULL DEFAULT 'bhe'",
                     "ALTER TABLE web_payments ADD COLUMN IF NOT EXISTS tipo_retencion TEXT NOT NULL DEFAULT ''",
@@ -797,6 +876,12 @@ class WebStore:
                     ("promo_until", "DOUBLE PRECISION"),
                     ("promo_cycles_paid", "INTEGER NOT NULL DEFAULT 0"),
                     ("trial_blocked_reason", "TEXT NOT NULL DEFAULT ''"),
+                    ("utm_source", "TEXT NOT NULL DEFAULT ''"),
+                    ("utm_medium", "TEXT NOT NULL DEFAULT ''"),
+                    ("utm_campaign", "TEXT NOT NULL DEFAULT ''"),
+                    ("utm_content", "TEXT NOT NULL DEFAULT ''"),
+                    ("utm_term", "TEXT NOT NULL DEFAULT ''"),
+                    ("attribution_json", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     if acc_col not in col_names:
                         self._exec(conn, f"ALTER TABLE web_accounts ADD COLUMN {acc_col} {acc_ddl}")
@@ -885,6 +970,12 @@ class WebStore:
             promo_until=float(p_until) if p_until is not None else None,
             promo_cycles_paid=int(row.get("promo_cycles_paid") or 0),
             trial_blocked_reason=str(row.get("trial_blocked_reason") or ""),
+            utm_source=str(row.get("utm_source") or ""),
+            utm_medium=str(row.get("utm_medium") or ""),
+            utm_campaign=str(row.get("utm_campaign") or ""),
+            utm_content=str(row.get("utm_content") or ""),
+            utm_term=str(row.get("utm_term") or ""),
+            attribution_json=str(row.get("attribution_json") or ""),
         )
 
     def _grant_initial_trial_if_eligible_tx(
@@ -1057,6 +1148,7 @@ class WebStore:
         email: str,
         password: str,
         full_name: str = "",
+        attribution: Optional[dict[str, Any]] = None,
         now_ts: Optional[float] = None,
     ) -> Optional[WebAccountRecord]:
         now = now_ts if now_ts is not None else time.time()
@@ -1064,6 +1156,7 @@ class WebStore:
         name_clean = full_name.strip()
         user_id = f"web_{uuid.uuid4().hex}"
         pw_hash = hash_password(password)
+        utm_source, utm_medium, utm_campaign, utm_content, utm_term, attr_json = _normalize_attribution(attribution)
 
         with self._tx() as conn:
             existing = self._fetchone(conn, "SELECT user_id FROM web_accounts WHERE email = ?", (email_clean,))
@@ -1075,10 +1168,16 @@ class WebStore:
                 INSERT INTO web_accounts (
                     user_id, email, password_hash, google_sub, full_name,
                     plan, plan_product_id, plan_source, plan_expires_at,
-                    mp_preapproval_id, play_purchase_token, created_at, updated_at
-                ) VALUES (?, ?, ?, '', ?, 'free', '', 'free', NULL, '', '', ?, ?)
+                    mp_preapproval_id, play_purchase_token,
+                    utm_source, utm_medium, utm_campaign, utm_content, utm_term, attribution_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, '', ?, 'free', '', 'free', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (user_id, email_clean, pw_hash, name_clean, now, now),
+                (
+                    user_id, email_clean, pw_hash, name_clean,
+                    utm_source, utm_medium, utm_campaign, utm_content, utm_term, attr_json,
+                    now, now,
+                ),
             )
             self._ensure_profile_row(conn, user_id, nombre=name_clean, correo=email_clean, now=now)
             self._grant_initial_trial_if_eligible_tx(conn, user_id=user_id, email=email_clean, now=now)
@@ -1106,11 +1205,13 @@ class WebStore:
         email: str,
         google_sub: str,
         full_name: str = "",
+        attribution: Optional[dict[str, Any]] = None,
         now_ts: Optional[float] = None,
     ) -> WebAccountRecord:
         now = now_ts if now_ts is not None else time.time()
         email_clean = email.strip().lower()
         name_clean = full_name.strip()
+        utm_source, utm_medium, utm_campaign, utm_content, utm_term, attr_json = _normalize_attribution(attribution)
         with self._tx() as conn:
             row = self._fetchone(
                 conn,
@@ -1136,10 +1237,16 @@ class WebStore:
                 INSERT INTO web_accounts (
                     user_id, email, password_hash, google_sub, full_name,
                     plan, plan_product_id, plan_source, plan_expires_at,
-                    mp_preapproval_id, play_purchase_token, created_at, updated_at
-                ) VALUES (?, ?, '', ?, ?, 'free', '', 'free', NULL, '', '', ?, ?)
+                    mp_preapproval_id, play_purchase_token,
+                    utm_source, utm_medium, utm_campaign, utm_content, utm_term, attribution_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, '', ?, ?, 'free', '', 'free', NULL, '', '', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (user_id, email_clean, google_sub, name_clean, now, now),
+                (
+                    user_id, email_clean, google_sub, name_clean,
+                    utm_source, utm_medium, utm_campaign, utm_content, utm_term, attr_json,
+                    now, now,
+                ),
             )
             self._ensure_profile_row(conn, user_id, nombre=name_clean, correo=email_clean, now=now)
             self._grant_initial_trial_if_eligible_tx(conn, user_id=user_id, email=email_clean, now=now)
@@ -1255,6 +1362,7 @@ class WebStore:
         email: str,
         code: str,
         full_name: str = "",
+        attribution: Optional[dict[str, Any]] = None,
         now_ts: Optional[float] = None,
     ) -> WebAccountRecord:
         """Verifica código OTP de 6 dígitos y retorna la cuenta existente o crea una nueva unificada."""
@@ -1303,6 +1411,7 @@ class WebStore:
                 return self._row_to_account(refreshed, now)
 
             user_id = f"web_{uuid.uuid4().hex}"
+            utm_source, utm_medium, utm_campaign, utm_content, utm_term, attr_json = _normalize_attribution(attribution)
             self._exec(
                 conn,
                 """
@@ -1310,10 +1419,15 @@ class WebStore:
                     user_id, email, password_hash, google_sub, full_name,
                     plan, plan_product_id, plan_source, plan_expires_at,
                     mp_preapproval_id, play_purchase_token, apple_original_tx_id,
+                    utm_source, utm_medium, utm_campaign, utm_content, utm_term, attribution_json,
                     created_at, updated_at
-                ) VALUES (?, ?, '', '', ?, 'free', '', 'free', NULL, '', '', '', ?, ?)
+                ) VALUES (?, ?, '', '', ?, 'free', '', 'free', NULL, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (user_id, email_clean, effective_name, now, now),
+                (
+                    user_id, email_clean, effective_name,
+                    utm_source, utm_medium, utm_campaign, utm_content, utm_term, attr_json,
+                    now, now,
+                ),
             )
             self._ensure_profile_row(conn, user_id, nombre=effective_name, correo=email_clean, now=now)
             self._grant_initial_trial_if_eligible_tx(conn, user_id=user_id, email=email_clean, now=now)
@@ -3488,6 +3602,7 @@ class WebStore:
                 SELECT user_id, email, password_hash, google_sub,
                        plan, plan_product_id, plan_source, plan_expires_at,
                        mp_preapproval_id, play_purchase_token, apple_original_tx_id,
+                       utm_source, utm_medium, utm_campaign, utm_content, utm_term,
                        created_at, updated_at
                 FROM web_accounts
                 ORDER BY updated_at DESC
@@ -3580,6 +3695,8 @@ class WebStore:
             "promo": 0,
             "review_demo": 0,
         }
+        por_utm_source: dict[str, int] = {}
+        por_utm_campaign: dict[str, int] = {}
         cuentas_recientes = []
 
         for idx, row in enumerate(acc_rows):
@@ -3624,6 +3741,12 @@ class WebStore:
                 free_count += 1
                 eff_plan = "free"
 
+            utm_src = (row.get("utm_source") or "").strip().lower() or "directo"
+            por_utm_source[utm_src] = por_utm_source.get(utm_src, 0) + 1
+            utm_cmp = (row.get("utm_campaign") or "").strip()
+            if utm_cmp:
+                por_utm_campaign[utm_cmp] = por_utm_campaign.get(utm_cmp, 0) + 1
+
             if idx < limit:
                 metodos = []
                 if has_google:
@@ -3644,6 +3767,10 @@ class WebStore:
                         "plan_expires_at": expires_at if is_pro else None,
                         "rut_configurado": bool(rut_val),
                         "rut_mascarado": mascarar_rut(rut_val),
+                        "utm_source": (row.get("utm_source") or "").strip(),
+                        "utm_medium": (row.get("utm_medium") or "").strip(),
+                        "utm_campaign": utm_cmp,
+                        "utm_content": (row.get("utm_content") or "").strip(),
                         "pacientes_count": pac_por_user.get(uid, 0),
                         "citas_count": citas_por_user.get(uid, 0),
                         "pagos_count": pagos_por_user.get(uid, 0),
@@ -3684,6 +3811,8 @@ class WebStore:
                     "free": free_count,
                     "pro_por_origen": pro_por_origen,
                 },
+                "por_utm_source": por_utm_source,
+                "por_utm_campaign": por_utm_campaign,
             },
             "datos_sincronizados": {
                 "perfiles": len(profile_rows),

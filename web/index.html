@@ -204,7 +204,7 @@
                     <div class="plan-tag tag-annual">6 meses a $9.990 · -33%</div>
                     <h3>PRO Mensual</h3>
                     <div class="price"><s class="price-strike">$14.990</s>$9.990 <span>/ mes</span></div>
-                    <p class="price-note">Primeros 30 días $0 en cuentas nuevas · Renovación mensual a $9.990 por 6 meses (después $14.990/mes).</p>
+                    <p class="price-note">Si contratas PRO, los primeros 6 meses cuestan $9.990/mes. Renovación posterior: $14.990/mes.</p>
                     <ul class="pricing-list">
                         <li>Todo lo incluido en Plan Esencial</li>
                         <li>Boletas BHE y e-Boletas SII sin tope</li>
@@ -218,7 +218,7 @@
                     <h3>PRO 6 Meses</h3>
                     <div class="price"><s class="price-strike">$74.990</s>$54.990 <span>/ 6 meses</span></div>
                     <div class="price-equiv">$9.165 al mes equivalente</div>
-                    <p class="price-note">Primeros 30 días $0 en cuentas nuevas · Renovación cada 6 meses a $54.990 por 6 meses ($9.165 al mes equivalente; luego $74.990 / 6 meses).</p>
+                    <p class="price-note">Si contratas PRO, el primer período de 6 meses cuesta $54.990. Renovación posterior: $74.990 cada 6 meses.</p>
                     <ul class="pricing-list">
                         <li>Todo Sincronía PRO durante 6 meses</li>
                         <li>Ahorro de $20.000 frente al valor regular</li>
@@ -231,7 +231,7 @@
                     <div class="plan-tag tag-annual">2 meses gratis</div>
                     <h3>PRO Anual</h3>
                     <div class="price">$149.990 <span>/ año</span></div>
-                    <p class="price-note">Primeros 30 días $0 en cuentas nuevas · Renovación anual de $149.990 cada 12 meses (equivale a 2 meses gratis).</p>
+                    <p class="price-note">Si contratas PRO, el primer año cuesta $149.990 (2 meses gratis). Renovación posterior: $149.990 cada 12 meses.</p>
                     <ul class="pricing-list">
                         <li>Todo Sincronía PRO por 12 meses</li>
                         <li>Emisión y seguimiento SII sin límites</li>
@@ -246,7 +246,7 @@
             </div>
 
             <p class="pricing-footnote">
-                Precios expresados en pesos chilenos (CLP). Los 30 días gratis aplican una vez por RUT SII emisor en cuentas nuevas. Si después decides contratar PRO, puedes pagar en Sincronía Web vía Mercado Pago Chile o en iPhone/iPad vía App Store. Revisa nuestros <a href="/terminos">Términos del Servicio</a> y <a href="/privacidad">Política de Privacidad</a>.
+                Precios expresados en pesos chilenos (CLP). Si eliges contratar PRO tras la prueba, pagas en Sincronía Web vía Mercado Pago Chile o en iPhone/iPad vía App Store. Revisa nuestros <a href="/terminos">Términos del Servicio</a> y <a href="/privacidad">Política de Privacidad</a>.
             </p>
 
             <div id="plataformas" class="platforms-compare-band">
@@ -492,6 +492,90 @@
                     btn.disabled = false;
                     btn.textContent = "Enviar Consulta a Soporte";
                 }
+            });
+        })();
+
+        (function preserveCampaignAttribution() {
+            var STORAGE_KEY = "sincronia_utm_attribution_v1";
+            var TRACK_KEYS = [
+                "utm_source",
+                "utm_medium",
+                "utm_campaign",
+                "utm_content",
+                "utm_term",
+                "utm_id",
+                "fbclid",
+                "gclid",
+                "ttclid",
+                "ref"
+            ];
+            var CAMEL_MAP = {
+                utm_source: "utmSource",
+                utm_medium: "utmMedium",
+                utm_campaign: "utmCampaign",
+                utm_content: "utmContent",
+                utm_term: "utmTerm",
+                utm_id: "utmId",
+                fbclid: "fbclid",
+                gclid: "gclid",
+                ttclid: "ttclid",
+                ref: "ref"
+            };
+            var searchParams = new URLSearchParams(window.location.search || "");
+            var urlAttr = {};
+            TRACK_KEYS.forEach(function (k) {
+                var val = (searchParams.get(k) || "").trim();
+                if (val) urlAttr[k] = val.slice(0, 240);
+            });
+            var hasUrlAttr = Object.keys(urlAttr).length > 0;
+            var activeParams = {};
+
+            if (hasUrlAttr) {
+                activeParams = urlAttr;
+                var stored = {
+                    landingPath: window.location.pathname || "/",
+                    capturedAt: new Date().toISOString()
+                };
+                if (document.referrer) stored.referrer = document.referrer.slice(0, 320);
+                Object.keys(urlAttr).forEach(function (k) {
+                    stored[CAMEL_MAP[k] || k] = urlAttr[k];
+                });
+                try {
+                    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+                } catch (_) {}
+            } else {
+                try {
+                    var raw = window.localStorage.getItem(STORAGE_KEY);
+                    if (raw) {
+                        var parsed = JSON.parse(raw);
+                        if (parsed && typeof parsed === "object") {
+                            var ageMs = parsed.capturedAt ? (Date.now() - Date.parse(parsed.capturedAt)) : 0;
+                            if (!Number.isFinite(ageMs) || ageMs <= 30 * 24 * 60 * 60 * 1000) {
+                                TRACK_KEYS.forEach(function (k) {
+                                    var ck = CAMEL_MAP[k] || k;
+                                    var v = (parsed[ck] || parsed[k] || "").trim();
+                                    if (v) activeParams[k] = v;
+                                });
+                            }
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            if (Object.keys(activeParams).length === 0) return;
+
+            document.querySelectorAll('a[href^="/app"]').forEach(function (anchor) {
+                var href = anchor.getAttribute("href");
+                if (!href) return;
+                try {
+                    var url = new URL(href, window.location.origin);
+                    Object.keys(activeParams).forEach(function (k) {
+                        if (!url.searchParams.has(k)) {
+                            url.searchParams.set(k, activeParams[k]);
+                        }
+                    });
+                    anchor.setAttribute("href", url.pathname + url.search + url.hash);
+                } catch (_) {}
             });
         })();
 

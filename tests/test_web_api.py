@@ -2189,6 +2189,77 @@ class TestWebAndAndroidApi(unittest.TestCase):
                 self.assertEqual(job_body["estado"], "completado", job_body)
                 self.assertEqual(job_body["resultado"]["folio"], 777)
 
+    def test_atribucion_utm_instagram_en_registro_y_metricas(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            # 1. Registro por email/clave con UTM de Instagram
+            r_reg = self.client.post(
+                "/api/v1/web/auth/register",
+                json={
+                    "email": "ig.reel1@consulta.cl",
+                    "password": "ClaveSegura123!",
+                    "fullName": "Ps. Valentina IG",
+                    "attribution": {
+                        "utmSource": "instagram",
+                        "utmMedium": "reel",
+                        "utmCampaign": "lanzamiento_dic",
+                        "utmContent": "reel_reservas_1",
+                        "landingPath": "/",
+                    },
+                },
+            )
+            self.assertEqual(r_reg.status_code, 200, r_reg.text)
+            reg_body = r_reg.json()
+            attr = reg_body["account"].get("attribution") or {}
+            self.assertEqual(attr.get("utmSource"), "instagram")
+            self.assertEqual(attr.get("utmMedium"), "reel")
+            self.assertEqual(attr.get("utmCampaign"), "lanzamiento_dic")
+            self.assertEqual(attr.get("utmContent"), "reel_reservas_1")
+
+            # Verificar /auth/me persiste atribución desde DB
+            r_me = self.client.get(
+                "/api/v1/web/auth/me",
+                headers={"Authorization": f"Bearer {reg_body['access_token']}"},
+            )
+            self.assertEqual(r_me.status_code, 200)
+            self.assertEqual(r_me.json()["account"]["attribution"]["utmSource"], "instagram")
+
+            # 2. Registro nuevo vía Código correo (OTP) conservando UTM
+            with patch("web_routes.enviar_codigo_acceso_email", AsyncMock(return_value=(True, "ok"))):
+                r_req = self.client.post(
+                    "/api/v1/web/auth/email-code/request",
+                    json={"email": "ig.otp@consulta.cl", "fullName": "Ps. Mateo OTP"},
+                )
+                self.assertEqual(r_req.status_code, 200)
+            code = main.get_web_store().create_email_code("ig.otp@consulta.cl", full_name="Ps. Mateo OTP", cooldown_seconds=0)
+            r_ver = self.client.post(
+                "/api/v1/web/auth/email-code/verify",
+                json={
+                    "email": "ig.otp@consulta.cl",
+                    "code": code,
+                    "fullName": "Ps. Mateo OTP",
+                    "attribution": {
+                        "utmSource": "instagram",
+                        "utmMedium": "story",
+                        "utmCampaign": "lanzamiento_dic",
+                    },
+                },
+            )
+            self.assertEqual(r_ver.status_code, 200, r_ver.text)
+            self.assertEqual(r_ver.json()["account"]["attribution"]["utmSource"], "instagram")
+            self.assertEqual(r_ver.json()["account"]["attribution"]["utmMedium"], "story")
+
+            # 3. Verificar métricas administrativas exponen origen UTM y conteo por campaña
+            r_metrics = self.client.get(
+                "/api/v1/admin/metrics",
+                headers={"X-Admin-Key": self.env["ADMIN_API_KEY"]},
+            )
+            self.assertEqual(r_metrics.status_code, 200, r_metrics.text)
+            metrics = r_metrics.json()
+            self.assertEqual(metrics["cuentas_web"]["por_utm_source"].get("instagram"), 2)
+            self.assertEqual(metrics["cuentas_web"]["por_utm_campaign"].get("lanzamiento_dic"), 2)
+            ig_rows = [c for c in metrics["cuentas_recientes"] if c.get("utm_source") == "instagram"]
+            self.assertEqual(len(ig_rows), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
