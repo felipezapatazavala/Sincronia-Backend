@@ -54,6 +54,24 @@ def _sanitize_pdf_url(url: str) -> str:
     return clean
 
 
+_PG_BIGINT_MAX = 9_000_000_000_000_000
+
+
+def _safe_nonneg_bigint(raw: Any, default: int = 0) -> int:
+    """Convierte a entero no negativo acotado a BIGINT para evitar NumericValueOutOfRange."""
+    if raw is None or raw == "":
+        return max(0, default)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return max(0, default)
+    if val < 0:
+        return 0
+    if val > _PG_BIGINT_MAX:
+        return _PG_BIGINT_MAX
+    return val
+
+
 def mascarar_email(email: str) -> str:
     """Enmascara un correo conservando prefijo corto y dominio para diagnóstico administrativo."""
     clean = (email or "").strip().lower()
@@ -474,7 +492,7 @@ class WebStore:
                 adulto_responsable TEXT NOT NULL DEFAULT '',
                 telefono TEXT NOT NULL DEFAULT '',
                 correo TEXT NOT NULL DEFAULT '',
-                valor_sesion INTEGER NOT NULL DEFAULT 35000,
+                valor_sesion BIGINT NOT NULL DEFAULT 35000,
                 modalidad TEXT NOT NULL DEFAULT 'Presencial',
                 fecha_registro TEXT NOT NULL,
                 fecha_primera_sesion TEXT NOT NULL,
@@ -529,14 +547,14 @@ class WebStore:
                 nombre_paciente TEXT NOT NULL,
                 cita_id TEXT,
                 fecha TEXT NOT NULL,
-                monto INTEGER NOT NULL DEFAULT 35000,
+                monto BIGINT NOT NULL DEFAULT 35000,
                 medio TEXT NOT NULL DEFAULT 'Transferencia bancaria',
                 observacion TEXT NOT NULL DEFAULT '',
                 boleta_emitida INTEGER NOT NULL DEFAULT 0,
-                folio_boleta INTEGER,
+                folio_boleta BIGINT,
                 url_pdf_boleta TEXT NOT NULL DEFAULT '',
-                retencion_sii INTEGER NOT NULL DEFAULT 0,
-                monto_bruto INTEGER NOT NULL DEFAULT 0,
+                retencion_sii BIGINT NOT NULL DEFAULT 0,
+                monto_bruto BIGINT NOT NULL DEFAULT 0,
                 tipo_documento TEXT NOT NULL DEFAULT 'bhe',
                 tipo_retencion TEXT NOT NULL DEFAULT '',
                 pdf_base64 TEXT NOT NULL DEFAULT '',
@@ -661,7 +679,7 @@ class WebStore:
                 manage_token_hash TEXT NOT NULL UNIQUE,
                 service_id TEXT NOT NULL DEFAULT '',
                 service_name TEXT NOT NULL DEFAULT '',
-                precio INTEGER NOT NULL DEFAULT 0,
+                precio BIGINT NOT NULL DEFAULT 0,
                 patient_name TEXT NOT NULL,
                 patient_rut TEXT NOT NULL DEFAULT '',
                 patient_email TEXT NOT NULL DEFAULT '',
@@ -752,6 +770,12 @@ class WebStore:
                     "ALTER TABLE web_booking_settings ADD COLUMN IF NOT EXISTS reviews_email_delay_hours INTEGER NOT NULL DEFAULT 2",
                     "ALTER TABLE web_public_bookings ADD COLUMN IF NOT EXISTS review_invite_sent_at DOUBLE PRECISION",
                     "ALTER TABLE web_public_bookings ADD COLUMN IF NOT EXISTS review_invite_attempts INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE web_payments ALTER COLUMN monto TYPE BIGINT",
+                    "ALTER TABLE web_payments ALTER COLUMN folio_boleta TYPE BIGINT",
+                    "ALTER TABLE web_payments ALTER COLUMN retencion_sii TYPE BIGINT",
+                    "ALTER TABLE web_payments ALTER COLUMN monto_bruto TYPE BIGINT",
+                    "ALTER TABLE web_patients ALTER COLUMN valor_sesion TYPE BIGINT",
+                    "ALTER TABLE web_public_bookings ALTER COLUMN precio TYPE BIGINT",
                 ):
                     self._exec(conn, pg_alter)
             else:
@@ -1597,7 +1621,7 @@ class WebStore:
                 str(data.get("adultoResponsable", "")).strip(),
                 str(data.get("telefono", "")).strip(),
                 str(data.get("correo", "")).strip(),
-                max(0, int(data.get("valorSesion", 35000))),
+                _safe_nonneg_bigint(data.get("valorSesion"), 35000),
                 modalidad,
                 f_reg,
                 f_prim,
@@ -2405,14 +2429,14 @@ class WebStore:
                 str(data.get("nombrePaciente") or (existing["nombre_paciente"] if existing else "")).strip(),
                 cita_id,
                 fecha,
-                max(0, int(data.get("monto", existing["monto"] if existing else 0))),
+                _safe_nonneg_bigint(data.get("monto", existing["monto"] if existing else 0), 0),
                 str(data.get("medio", "Transferencia bancaria")).strip(),
                 str(data.get("observacion", "")),
                 1 if boleta_emitida else 0,
-                int(folio_val) if folio_val is not None else None,
+                _safe_nonneg_bigint(folio_val, 0) if folio_val is not None else None,
                 _sanitize_pdf_url(str(data.get("urlPdfBoleta", ""))),
-                max(0, int(data.get("retencionSII", 0))),
-                max(0, int(data.get("montoBruto", 0))),
+                _safe_nonneg_bigint(data.get("retencionSII", 0), 0),
+                _safe_nonneg_bigint(data.get("montoBruto", 0), 0),
                 tipo_documento,
                 tipo_retencion,
                 str(data.get("pdfBase64", existing["pdf_base64"] if existing else "")),

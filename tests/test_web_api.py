@@ -2013,6 +2013,182 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertEqual(r_bulk.json()["updatedCount"], 2)
             self.assertTrue(all(a["estado"] == "Realizada" for a in r_bulk.json()["updated"]))
 
+    def test_hardening_boleta_async_inasistencia_y_limites_bigint(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            reg = self._register("bhehardening@sincronia.cl", "Dra. Boletas")
+            self.assertEqual(reg.status_code, 200, reg.text)
+            token = reg.json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+
+            r_prof = self.client.put(
+                "/api/v1/web/profile",
+                headers=headers,
+                json={
+                    "profesional": {
+                        "nombre": "Dra. Boletas",
+                        "profesion": "Psicóloga",
+                        "rutSII": "16890421-5",
+                        "correo": "dra@boletas.cl",
+                    }
+                },
+            )
+            self.assertEqual(r_prof.status_code, 200, r_prof.text)
+
+            p1 = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Paciente Uno", "rut": "12345678-5", "correo": "p1@ejemplo.cl", "valorSesion": 40000},
+            ).json()
+            p2_id = str(uuid.uuid4()).upper()
+            c_inas = str(uuid.uuid4()).upper()
+            pay_inas = str(uuid.uuid4()).upper()
+            # Sync con alias/legacy merge ids + folio grande (>32-bit INT)
+            r_sync = self.client.post(
+                "/api/v1/web/sync",
+                headers=headers,
+                json={
+                    "isInitialSync": False,
+                    "profileChanged": False,
+                    "patients": [
+                        {"id": p2_id, "nombre": "Paciente Uno Duplicado", "rut": "123456785", "valorSesion": 40000}
+                    ],
+                    "appointments": [
+                        {
+                            "id": c_inas,
+                            "pacienteID": p1["id"],
+                            "nombrePaciente": "Paciente Uno",
+                            "fecha": "2026-12-03T16:00:00Z",
+                            "duracion": 50,
+                            "modalidad": "Presencial",
+                            "estado": "Inasistencia",
+                            "cobrarInasistencia": True,
+                        }
+                    ],
+                    "payments": [
+                        {
+                            "id": pay_inas,
+                            "pacienteID": p1["id"],
+                            "nombrePaciente": "Paciente Uno",
+                            "citaID": c_inas,
+                            "fecha": "2026-12-03T16:00:00Z",
+                            "monto": 40000,
+                            "boletaEmitida": False,
+                            "folioBoleta": 3_000_000_000,
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(r_sync.status_code, 200, r_sync.text)
+            pays = self.client.get("/api/v1/web/payments", headers=headers).json()["items"]
+            self.assertEqual(pays[0]["folioBoleta"], 3_000_000_000)
+
+            # Alias legacy primaryId / secondaryIds en /patients/merge
+            r_merge_legacy = self.client.post(
+                "/api/v1/web/patients/merge",
+                headers=headers,
+                json={"primaryId": p1["id"], "secondaryIds": [p2_id]},
+            )
+            self.assertEqual(r_merge_legacy.status_code, 200, r_merge_legacy.text)
+
+            # Reset folioBoleta to None and test Inasistencia con cobro acordado emission
+            self.client.put(
+                f"/api/v1/web/payments/{pay_inas}",
+                headers=headers,
+                json={
+                    "pacienteID": p1["id"],
+                    "nombrePaciente": "Paciente Uno",
+                    "citaID": c_inas,
+                    "fecha": "2026-12-03T16:00:00Z",
+                    "monto": 40000,
+                    "boletaEmitida": False,
+                    "folioBoleta": None,
+                },
+            )
+
+            mock_res = AsyncMock(
+                return_value=ResultadoEmisionSII(
+                    ok=True,
+                    estado="emitida",
+                    mensaje="BHE N° 777 emitida.",
+                    folio=777,
+                    pdf_bytes=b"%PDF-1.4 demo",
+                    pdf_es_oficial_sii=True,
+                    url_final="https://loa.sii.cl/ok",
+                )
+            )
+            with patch("main.ejecutar_emision_sii", mock_res):
+                r_emit_inas = self.client.post(
+                    f"/api/v1/web/payments/{pay_inas}/emitir-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "modoBorrador": False, "enviarCorreo": False},
+                )
+            self.assertEqual(r_emit_inas.status_code, 200, r_emit_inas.text)
+            self.assertEqual(r_emit_inas.json()["payment"]["folioBoleta"], 777)
+
+            # Async emitir con cuenta free y cuota 0 debe devolver 402 antes de encolar
+            with main.get_web_store()._tx() as conn:
+                main.get_web_store()._exec(
+                    conn,
+                    "UPDATE web_accounts SET plan = 'free', plan_source = 'free', plan_expires_at = NULL WHERE email = ?",
+                    ("bhehardening@sincronia.cl",),
+                )
+
+            with patch.dict(os.environ, {"FREE_MONTHLY_BHE_LIMIT": "0"}):
+                r_async_402 = self.client.post(
+                    "/api/v1/bhe/emitir-async",
+                    headers=headers,
+                    json={
+                        "rutEmisor": "16890421-5",
+                        "claveTributaria": "clave123",
+                        "rutReceptor": "12345678-5",
+                        "nombreReceptor": "Paciente Uno",
+                        "direccionReceptor": "Santiago",
+                        "monto": 40000,
+                        "glosa": "Atencion Clinica",
+                        "modoBorrador": False,
+                        "enviarCorreo": False,
+                    },
+                )
+            self.assertEqual(r_async_402.status_code, 402, r_async_402.text)
+
+            # Reactivar Pro y verificar /api/v1/bhe/emitir-async + polling /jobs/{id}
+            with main.get_web_store()._tx() as conn:
+                main.get_web_store()._exec(
+                    conn,
+                    "UPDATE web_accounts SET plan = 'pro', plan_source = 'apple_storekit', plan_expires_at = ? WHERE email = ?",
+                    (time.time() + 86400, "bhehardening@sincronia.cl"),
+                )
+
+            with patch("main.ejecutar_emision_sii", mock_res):
+                r_async_ok = self.client.post(
+                    "/api/v1/bhe/emitir-async",
+                    headers={**headers, "X-Idempotency-Key": "idem-async-test-1"},
+                    json={
+                        "rutEmisor": "16890421-5",
+                        "claveTributaria": "clave123",
+                        "rutReceptor": "12345678-5",
+                        "nombreReceptor": "Paciente Uno",
+                        "direccionReceptor": "Santiago",
+                        "monto": 40000,
+                        "glosa": "Atencion Clinica",
+                        "modoBorrador": False,
+                        "enviarCorreo": False,
+                    },
+                )
+                self.assertEqual(r_async_ok.status_code, 202, r_async_ok.text)
+                job_id = r_async_ok.json()["job_id"]
+                job_body = None
+                for _ in range(30):
+                    r_job = self.client.get(f"/api/v1/bhe/jobs/{job_id}", headers=headers)
+                    self.assertEqual(r_job.status_code, 200)
+                    job_body = r_job.json()
+                    if job_body["estado"] != "procesando":
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(job_body)
+                self.assertEqual(job_body["estado"], "completado", job_body)
+                self.assertEqual(job_body["resultado"]["folio"], 777)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1686,5 +1686,47 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
             self.assertIn("Retry-After", r_rl.headers)
 
 
+class TestHardeningSiiTimeout(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_driver_playwright_devuelve_error_navegador_y_libera_semaforo(self):
+        class _HungAsyncPlaywright:
+            async def __aenter__(self):
+                await asyncio.sleep(5)
+
+            async def __aexit__(self, *args):
+                return None
+
+        with patch.dict(os.environ, {"SII_DRIVER_TIMEOUT_SECONDS": "0.1"}), patch(
+            "sii_automator.async_playwright", lambda: _HungAsyncPlaywright()
+        ):
+            res1 = await ejecutar_emision_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret",
+                rut_receptor="12345678-5",
+                nombre_receptor="Paciente Test",
+                direccion_receptor="Santiago",
+                monto_bruto=35000,
+                glosa="Atención psicológica",
+                modo_borrador=False,
+                sii_login_url="https://mock-sii.local/login",
+            )
+            self.assertFalse(res1.ok)
+            self.assertEqual(res1.estado, "error_navegador")
+
+            # Confirmar que el semáforo se liberó y no queda colgado en una segunda llamada
+            res2 = await ejecutar_emision_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret",
+                rut_receptor="12345678-5",
+                nombre_receptor="Paciente Test",
+                direccion_receptor="Santiago",
+                monto_bruto=35000,
+                glosa="Atención psicológica",
+                modo_borrador=False,
+                sii_login_url="https://mock-sii.local/login",
+            )
+            self.assertFalse(res2.ok)
+            self.assertEqual(res2.estado, "error_navegador")
+
+
 if __name__ == "__main__":
     unittest.main()

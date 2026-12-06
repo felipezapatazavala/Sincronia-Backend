@@ -2,6 +2,7 @@ import asyncio
 import base64
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Optional
@@ -1067,6 +1068,22 @@ async def _capturar_pdf_oficial(page: Page, pasos: list[str]) -> tuple[bytes, bo
             pass
 
 
+def _log_sii_stage(stage: str, t_start: float, extra: str = "") -> None:
+    """Registra etapas de automatización SII sin exponer RUTs, claves ni datos personales."""
+    elapsed_ms = int((time.monotonic() - t_start) * 1000)
+    suffix = f" {extra}" if extra else ""
+    print(f"[BHE_SII] stage={stage} elapsed_ms={elapsed_ms}{suffix}", flush=True)
+
+
+async def _cerrar_recurso_seguro(coro, timeout_sec: float = 5.0) -> None:
+    """Cierra context/browser/playwright con timeout acotado para no colgar ni filtrar procesos."""
+    try:
+        await asyncio.wait_for(coro, timeout=timeout_sec)
+    except BaseException as exc:
+        if isinstance(exc, asyncio.CancelledError):
+            return
+
+
 async def _ejecutar_con_sesion_sii(
     rut_emisor: str,
     clave_tributaria: str,
@@ -1081,17 +1098,56 @@ async def _ejecutar_con_sesion_sii(
     """Abre navegador Chromium autenticado en el SII bajo el semáforo global y ejecuta `operacion_fn`."""
     login_url = (sii_login_url or os.getenv("SII_LOGIN_URL") or DEFAULT_SII_LOGIN_URL).strip()
     timeout_ms = max(10, int(os.getenv("SII_TIMEOUT_SECONDS", "45"))) * 1000
+    driver_timeout = max(0.05, float(os.getenv("SII_DRIVER_TIMEOUT_SECONDS", "25")))
+    launch_timeout = max(0.05, float(os.getenv("SII_BROWSER_LAUNCH_TIMEOUT_SECONDS", "30")))
+    queue_timeout = max(0.05, float(os.getenv("SII_QUEUE_WAIT_TIMEOUT_SECONDS", "90")))
+    total_budget = max(0.1, float(os.getenv("SII_SESSION_BUDGET_SECONDS", str((timeout_ms / 1000.0) * 2.5 + 35.0))))
     rut_auth = (rut_login or "").strip() or rut_emisor
 
+    t_start = time.monotonic()
+    _log_sii_stage("semaphore_wait", t_start)
     semaphore = _get_browser_semaphore()
-    async with semaphore:
-        browser = None
-        context = None
-        page = None
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=queue_timeout)
+    except asyncio.TimeoutError:
+        _log_sii_stage("semaphore_timeout", t_start)
+        return resultado_error_fn(
+            "servidor_ocupado",
+            "El servicio SII está procesando otras emisiones en este momento. Reintenta en unos segundos.",
+            "",
+            [],
+            None,
+        )
+
+    _log_sii_stage("semaphore_acquired", t_start)
+    browser = None
+    context = None
+    page = None
+    playwright_cm = None
+    playwright_entered = False
+
+    try:
+        _log_sii_stage("playwright_enter", t_start)
+        playwright_cm = async_playwright()
         try:
-            async with async_playwright() as p:
-                browser = await p.chromium.launch(
+            p = await asyncio.wait_for(playwright_cm.__aenter__(), timeout=driver_timeout)
+            playwright_entered = True
+        except asyncio.TimeoutError:
+            _log_sii_stage("playwright_enter_timeout", t_start)
+            return resultado_error_fn(
+                "error_navegador",
+                "El motor de navegación SII demoró demasiado al iniciar. Reintenta nuevamente.",
+                "",
+                [],
+                None,
+            )
+
+        _log_sii_stage("chromium_launch", t_start)
+        try:
+            browser = await asyncio.wait_for(
+                p.chromium.launch(
                     headless=True,
+                    timeout=int(launch_timeout * 1000),
                     args=[
                         "--no-sandbox",
                         "--disable-dev-shm-usage",
@@ -1099,91 +1155,142 @@ async def _ejecutar_con_sesion_sii(
                         "--disable-extensions",
                         "--no-first-run",
                     ],
-                )
-                context = await browser.new_context(
-                    locale="es-CL",
-                    timezone_id="America/Santiago",
-                    viewport={"width": 1280, "height": 900},
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    accept_downloads=True,
-                )
-                page = await context.new_page()
-                alertas_sii: list[str] = []
-
-                async def on_dialog(dialog) -> None:
-                    alertas_sii.append(dialog.message)
-                    try:
-                        await dialog.accept()
-                    except Exception:
-                        pass
-
-                page.on("dialog", on_dialog)
-
-                try:
-                    autenticado, auth_estado = await _autenticar_en_sii(
-                        page=page,
-                        rut_emisor=rut_auth,
-                        clave=clave_tributaria,
-                        pasos=pasos,
-                        login_url=login_url,
-                        timeout_ms=timeout_ms,
-                    )
-                    if autenticado:
-                        page = await _seleccionar_empresa_representada(
-                            page=page,
-                            rut_empresa=rut_emisor,
-                            razon_social=razon_social_emisor,
-                            pasos=pasos,
-                        )
-                    if not autenticado:
-                        if auth_estado == "requiere_captcha":
-                            return resultado_error_fn(
-                                "requiere_captcha",
-                                "El SII solicitó verificación humana (CAPTCHA). Intenta nuevamente más tarde.",
-                                page.url,
-                                alertas_sii,
-                                None,
-                            )
-                        return resultado_error_fn(
-                            "error_autenticacion",
-                            "RUT o Clave Tributaria rechazados por el SII.",
-                            page.url,
-                            alertas_sii,
-                            None,
-                        )
-
-                    return await operacion_fn(page, alertas_sii, timeout_ms)
-                except Exception as inner_err:
-                    captura_err = None
-                    url_err = ""
-                    try:
-                        if page:
-                            url_err = page.url
-                            # Nunca capturar pantalla si estamos en la pantalla de login con posible clave visible.
-                            if incluir_screenshot and "IngresoRutClave" not in url_err and "autent" not in url_err.lower():
-                                captura_err = base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
-                    except Exception:
-                        pass
-                    return resultado_error_fn(
-                        "error_automatizacion",
-                        f"{type(inner_err).__name__}: {inner_err}",
-                        url_err,
-                        alertas_sii,
-                        captura_err,
-                    )
-                finally:
-                    if context:
-                        await context.close()
-                    if browser:
-                        await browser.close()
-        except Exception as outer_err:
+                ),
+                timeout=launch_timeout + 5.0,
+            )
+        except asyncio.TimeoutError:
+            _log_sii_stage("chromium_launch_timeout", t_start)
             return resultado_error_fn(
                 "error_navegador",
-                f"{type(outer_err).__name__}: {outer_err}",
+                "El navegador seguro SII superó el tiempo límite al iniciar. Reintenta nuevamente.",
                 "",
                 [],
                 None,
             )
+
+        _log_sii_stage("chromium_launched", t_start)
+        context = await browser.new_context(
+            locale="es-CL",
+            timezone_id="America/Santiago",
+            viewport={"width": 1280, "height": 900},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            accept_downloads=True,
+        )
+        page = await context.new_page()
+        alertas_sii: list[str] = []
+
+        async def on_dialog(dialog) -> None:
+            alertas_sii.append(dialog.message)
+            try:
+                await dialog.accept()
+            except Exception:
+                pass
+
+        page.on("dialog", on_dialog)
+
+        try:
+            async def _correr_sesion():
+                nonlocal page
+                _log_sii_stage("sii_auth_start", t_start)
+                autenticado, auth_estado = await _autenticar_en_sii(
+                    page=page,
+                    rut_emisor=rut_auth,
+                    clave=clave_tributaria,
+                    pasos=pasos,
+                    login_url=login_url,
+                    timeout_ms=timeout_ms,
+                )
+                _log_sii_stage("sii_auth_done", t_start, extra=f"ok={autenticado} estado={auth_estado}")
+                if autenticado:
+                    page = await _seleccionar_empresa_representada(
+                        page=page,
+                        rut_empresa=rut_emisor,
+                        razon_social=razon_social_emisor,
+                        pasos=pasos,
+                    )
+                if not autenticado:
+                    if auth_estado == "requiere_captcha":
+                        return resultado_error_fn(
+                            "requiere_captcha",
+                            "El SII solicitó verificación humana (CAPTCHA). Intenta nuevamente más tarde.",
+                            page.url,
+                            alertas_sii,
+                            None,
+                        )
+                    return resultado_error_fn(
+                        "error_autenticacion",
+                        "RUT o Clave Tributaria rechazados por el SII.",
+                        page.url,
+                        alertas_sii,
+                        None,
+                    )
+
+                res = await operacion_fn(page, alertas_sii, timeout_ms)
+                _log_sii_stage("sii_operacion_done", t_start, extra=f"ok={getattr(res, 'ok', False)} estado={getattr(res, 'estado', '')}")
+                return res
+
+            return await asyncio.wait_for(_correr_sesion(), timeout=total_budget)
+        except asyncio.TimeoutError:
+            _log_sii_stage("sii_session_timeout", t_start)
+            url_err = ""
+            captura_err = None
+            try:
+                if page:
+                    url_err = page.url
+                    if incluir_screenshot and "IngresoRutClave" not in url_err and "autent" not in url_err.lower():
+                        captura_err = base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+            except Exception:
+                pass
+            return resultado_error_fn(
+                "error_automatizacion",
+                "El portal del SII tardó demasiado en responder (tiempo límite excedido). Reintenta en unos segundos.",
+                url_err,
+                alertas_sii,
+                captura_err,
+            )
+        except asyncio.CancelledError:
+            _log_sii_stage("cancelled", t_start)
+            raise
+        except Exception as inner_err:
+            _log_sii_stage("inner_error", t_start, extra=f"type={type(inner_err).__name__}")
+            captura_err = None
+            url_err = ""
+            try:
+                if page:
+                    url_err = page.url
+                    # Nunca capturar pantalla si estamos en la pantalla de login con posible clave visible.
+                    if incluir_screenshot and "IngresoRutClave" not in url_err and "autent" not in url_err.lower():
+                        captura_err = base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+            except Exception:
+                pass
+            return resultado_error_fn(
+                "error_automatizacion",
+                f"{type(inner_err).__name__}: {inner_err}",
+                url_err,
+                alertas_sii,
+                captura_err,
+            )
+    except asyncio.CancelledError:
+        _log_sii_stage("outer_cancelled", t_start)
+        raise
+    except Exception as outer_err:
+        _log_sii_stage("outer_error", t_start, extra=f"type={type(outer_err).__name__}")
+        return resultado_error_fn(
+            "error_navegador",
+            f"{type(outer_err).__name__}: {outer_err}",
+            "",
+            [],
+            None,
+        )
+    finally:
+        if context is not None:
+            await _cerrar_recurso_seguro(context.close())
+        if browser is not None:
+            await _cerrar_recurso_seguro(browser.close())
+        if playwright_entered and playwright_cm is not None:
+            await _cerrar_recurso_seguro(playwright_cm.__aexit__(None, None, None))
+        semaphore.release()
+        _log_sii_stage("cleanup_done", t_start)
 
 
 async def _rellenar_folio_y_motivo_anulacion(

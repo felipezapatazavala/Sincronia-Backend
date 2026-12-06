@@ -44,7 +44,7 @@ from sii_automator import (
     ejecutar_emision_sii,
 )
 from storekit_verifier import seleccionar_mejor_entitlement
-from tenant_store import QuotaStatus, TenantStore, periodo_actual_chile
+from tenant_store import QuotaStatus, TenantStore, mascarar_rut, periodo_actual_chile
 from web_routes import build_web_router, is_launch_promo_active, process_due_review_invites
 from web_store import WebStore
 
@@ -506,6 +506,7 @@ class BHEEmitirResponse(BaseModel):
     pasos_ejecutados: list[str] = Field(default_factory=list)
     screenshot_base64: Optional[str] = None
     desde_cache_idempotencia: bool = False
+    http_status: Optional[int] = None
 
 
 class AsyncJobResponse(BaseModel):
@@ -744,6 +745,59 @@ def _free_monthly_limits() -> tuple[int, int]:
     return free_limit, free_annul_limit
 
 
+def _log_bhe_api(stage: str, rut_emisor: str = "", extra: str = "") -> None:
+    """Traza etapas BHE sin exponer RUTs completos, claves ni datos personales."""
+    masked = mascarar_rut(rut_emisor) if rut_emisor else "-"
+    suffix = f" {extra}" if extra else ""
+    print(f"[BHE_API] stage={stage} rut={masked}{suffix}", flush=True)
+
+
+def _detalle_cupo_402(quota: QuotaStatus, es_anulacion: bool) -> str:
+    if es_anulacion:
+        if (quota.annul_limit or 0) <= 0:
+            return (
+                "La anulación directa de boletas en el SII es exclusiva de Sincronía PRO. "
+                "Activa Sincronía PRO para anular boletas sin topes."
+            )
+        return (
+            f"Has alcanzado tu cupo mensual gratuito de {quota.annul_limit} anulaciones SII "
+            f"({quota.annul_used}/{quota.annul_limit} usadas en {quota.periodo}). "
+            "Activa Sincronía PRO para emitir y anular boletas sin topes."
+        )
+    if (quota.limit or 0) <= 0:
+        return (
+            "La emisión directa de boletas ante el SII es exclusiva de Sincronía PRO "
+            "(incluida en tu prueba inicial de 30 días sin costo). Activa Sincronía PRO para emitir sin topes."
+        )
+    return (
+        f"Has alcanzado tu cupo mensual gratuito de {quota.limit} boletas SII "
+        f"({quota.used}/{quota.limit} usadas en {quota.periodo}). "
+        "Activa Sincronía PRO para emitir boletas ilimitadas."
+    )
+
+
+def _verificar_elegibilidad_sin_reservar(
+    store: TenantStore,
+    principal: AuthenticatedPrincipal,
+    rut_emisor_fmt: str,
+    modo_borrador: bool,
+) -> None:
+    """Valida plan y cuota sin consumir slot todavía (para pre-chequeo en emitir-async)."""
+    if principal.is_admin or modo_borrador:
+        return
+    free_limit, free_annul_limit = _free_monthly_limits()
+    quota = store.get_quota_status(
+        device_id=principal.device_id,
+        rut_emisor=rut_emisor_fmt,
+        plan=principal.plan,
+        plan_expires_at=principal.plan_expires_at,
+        free_limit=free_limit,
+        free_annul_limit=free_annul_limit,
+    )
+    if not quota.can_emit:
+        raise HTTPException(status_code=402, detail=_detalle_cupo_402(quota, es_anulacion=False))
+
+
 def _reservar_operacion_mensual(
     store: TenantStore,
     principal: AuthenticatedPrincipal,
@@ -799,29 +853,7 @@ def _reservar_operacion_mensual(
                 status_code=403,
                 detail="Este dispositivo superó el máximo de RUT emisores distintos permitidos en el mes.",
             )
-        if es_anulacion:
-            raise HTTPException(
-                status_code=402,
-                detail=(
-                    "La anulación directa de boletas en el SII es exclusiva de Sincronía PRO. "
-                    "Activa Sincronía PRO para anular boletas sin topes."
-                    if (quota.annul_limit or 0) <= 0
-                    else f"Has alcanzado tu cupo mensual gratuito de {quota.annul_limit} anulaciones SII "
-                    f"({quota.annul_used}/{quota.annul_limit} usadas en {quota.periodo}). "
-                    "Activa Sincronía PRO para emitir y anular boletas sin topes."
-                ),
-            )
-        raise HTTPException(
-            status_code=402,
-            detail=(
-                "La emisión directa de boletas ante el SII es exclusiva de Sincronía PRO "
-                "(incluida en tu prueba inicial de 30 días sin costo). Activa Sincronía PRO para emitir sin topes."
-                if (quota.limit or 0) <= 0
-                else f"Has alcanzado tu cupo mensual gratuito de {quota.limit} boletas SII "
-                f"({quota.used}/{quota.limit} usadas en {quota.periodo}). "
-                "Activa Sincronía PRO para emitir boletas ilimitadas."
-            ),
-        )
+        raise HTTPException(status_code=402, detail=_detalle_cupo_402(quota, es_anulacion=es_anulacion))
     return quota.periodo, rut_emisor_fmt
 
 
@@ -854,12 +886,14 @@ async def _procesar_emision(
     correo_rec, correo_prof = _resolver_correos(req)
     rut_auth_lock = rut_login_fmt or rut_emisor_fmt
     _verificar_bloqueo_sii(rut_auth_lock)
+    _log_bhe_api("emision_inicio", rut_emisor_fmt, extra=f"plan={principal.plan} borrador={req.modo_borrador}")
 
     tenant_scope = principal.tenant_scope(rut_emisor_fmt)
     if idempotency_key:
         cached_json = store.get_idempotency(tenant_scope, idempotency_key)
         if cached_json:
             cached = BHEEmitirResponse.model_validate_json(cached_json)
+            _log_bhe_api("idempotency_hit", rut_emisor_fmt, extra=f"folio={cached.folio or 0}")
             return cached.model_copy(update={"desde_cache_idempotencia": True})
 
     inflight_key = f"{tenant_scope}:{idempotency_key}" if idempotency_key else None
@@ -867,6 +901,7 @@ async def _procesar_emision(
     if inflight_key and inflight_key in _INFLIGHT_IDEMPOTENCY:
         inflight_loop, inflight_fut = _INFLIGHT_IDEMPOTENCY[inflight_key]
         if inflight_loop is loop and not inflight_fut.done():
+            _log_bhe_api("inflight_join", rut_emisor_fmt)
             res = await asyncio.shield(inflight_fut)
             return res.model_copy(update={"desde_cache_idempotencia": True})
 
@@ -893,13 +928,17 @@ async def _procesar_emision(
     inflight_future: Optional[asyncio.Future] = None
     if inflight_key:
         inflight_future = loop.create_future()
+        inflight_future.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
         _INFLIGHT_IDEMPOTENCY[inflight_key] = (loop, inflight_future)
 
-    reserva = _verificar_y_reservar_cupo(store, principal, rut_emisor_fmt, req.modo_borrador)
+    reserva = None
     emision_confirmada = False
 
     try:
+        reserva = _verificar_y_reservar_cupo(store, principal, rut_emisor_fmt, req.modo_borrador)
+        _log_bhe_api("cupo_ok", rut_emisor_fmt, extra=f"doc={tipo_doc}")
         async with _admitir_navegador():
+            _log_bhe_api("admit_browser", rut_emisor_fmt)
             if tipo_doc in ("eboleta_exenta", "eboleta_afecta"):
                 resultado = await ejecutar_emision_eboleta_sii(
                     rut_emisor=rut_emisor_fmt,
@@ -932,6 +971,11 @@ async def _procesar_emision(
                     incluir_screenshot=incluir_shot,
                 )
 
+        _log_bhe_api(
+            "sii_terminado",
+            rut_emisor_fmt,
+            extra=f"ok={resultado.ok} estado={resultado.estado} folio={resultado.folio or 0}",
+        )
         _registrar_resultado_auth_sii(rut_auth_lock, resultado.estado)
         emision_confirmada = bool(resultado.ok and resultado.estado == "emitida")
 
@@ -1013,7 +1057,17 @@ async def _procesar_emision(
         if inflight_future and not inflight_future.done():
             inflight_future.set_result(response)
         return response
+    except asyncio.CancelledError:
+        _log_bhe_api("emision_cancelada", rut_emisor_fmt)
+        if reserva is not None and not emision_confirmada:
+            store.release_emission_slot(principal.device_id, reserva[1], reserva[0])
+        if inflight_future and not inflight_future.done():
+            inflight_future.set_exception(
+                HTTPException(status_code=503, detail="La solicitud en curso fue cancelada; reintenta nuevamente.")
+            )
+        raise
     except Exception as exc:
+        _log_bhe_api("emision_error", rut_emisor_fmt, extra=f"type={type(exc).__name__}")
         if reserva is not None and not emision_confirmada:
             store.release_emission_slot(principal.device_id, reserva[1], reserva[0])
         if inflight_future and not inflight_future.done():
@@ -1515,6 +1569,7 @@ async def emitir_bhe_async(
         response.headers[k] = v
 
     _verificar_bloqueo_sii(rut_login_fmt or rut_emisor_fmt)
+    _verificar_elegibilidad_sin_reservar(store, principal, rut_emisor_fmt, req.modo_borrador)
 
     max_pending = _env_int("MAX_PENDING_JOBS_PER_USER", 3)
     if not principal.is_admin and store.count_pending_jobs(principal.user_id) >= max_pending:
@@ -1549,6 +1604,7 @@ async def emitir_bhe_async(
                 ok=False,
                 estado="rechazada_politica",
                 mensaje=str(http_exc.detail),
+                http_status=http_exc.status_code,
             )
             store.update_job(
                 job_id=job_id,
@@ -1556,11 +1612,26 @@ async def emitir_bhe_async(
                 resultado_json=err_res.model_dump_json(),
                 ttl_seconds=JOB_TTL_SECONDS,
             )
+        except asyncio.CancelledError:
+            err_res = BHEEmitirResponse(
+                ok=False,
+                estado="cancelada",
+                mensaje="La emisión fue interrumpida por un reinicio temporal del servidor. Puedes reintentar.",
+                http_status=503,
+            )
+            store.update_job(
+                job_id=job_id,
+                estado="fallido",
+                resultado_json=err_res.model_dump_json(),
+                ttl_seconds=JOB_TTL_SECONDS,
+            )
+            raise
         except Exception as exc:
             err_res = BHEEmitirResponse(
                 ok=False,
                 estado="error_servidor",
                 mensaje=f"{type(exc).__name__}: {exc}",
+                http_status=500,
             )
             store.update_job(
                 job_id=job_id,
@@ -1704,11 +1775,13 @@ async def anular_bhe(
 
     _verificar_bloqueo_sii(rut_auth_lock)
     reserva = _verificar_y_reservar_anulacion(store, principal, rut_emisor_fmt, req.modo_borrador)
+    _log_bhe_api("anulacion_inicio", rut_emisor_fmt, extra=f"doc={req.tipo_documento}")
 
     incluir_shot = req.incluir_screenshot if req.incluir_screenshot is not None else req.modo_borrador
     anulacion_aceptada_sii = False
     try:
         async with _admitir_navegador():
+            _log_bhe_api("anulacion_admit_browser", rut_emisor_fmt)
             resultado = await _ejecutar_anulacion_unificada(
                 rut_emisor=rut_emisor_fmt,
                 clave_tributaria=req.clave_tributaria,
@@ -1721,6 +1794,7 @@ async def anular_bhe(
                 incluir_screenshot=incluir_shot,
             )
 
+        _log_bhe_api("anulacion_terminada", rut_emisor_fmt, extra=f"ok={resultado.ok} estado={resultado.estado}")
         _registrar_resultado_auth_sii(rut_auth_lock, resultado.estado)
         anulacion_aceptada_sii = bool(resultado.ok)
         if reserva is not None and not anulacion_aceptada_sii:
@@ -1728,7 +1802,13 @@ async def anular_bhe(
 
         if resultado.ok and resultado.estado == "anulada" and not req.modo_borrador:
             store.revert_usage_on_annulment(rut_emisor=rut_emisor_fmt, folio=req.folio)
-    except Exception:
+    except asyncio.CancelledError:
+        _log_bhe_api("anulacion_cancelada", rut_emisor_fmt)
+        if reserva is not None and not anulacion_aceptada_sii:
+            store.release_annulment_slot(principal.device_id, reserva[1], reserva[0])
+        raise
+    except Exception as exc:
+        _log_bhe_api("anulacion_error", rut_emisor_fmt, extra=f"type={type(exc).__name__}")
         if reserva is not None and not anulacion_aceptada_sii:
             store.release_annulment_slot(principal.device_id, reserva[1], reserva[0])
         raise

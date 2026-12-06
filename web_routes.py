@@ -16,7 +16,7 @@ from typing import Any, Callable, Literal, Optional
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from calendar_sync import (
     build_google_authorize_url,
@@ -269,8 +269,18 @@ class PatientDuplicateDismissRequest(BaseModel):
 
 
 class PatientMergeRequest(BaseModel):
-    primaryPatientId: str = Field(min_length=4, max_length=64)
-    secondaryPatientIds: list[str] = Field(min_length=1, max_length=50)
+    model_config = ConfigDict(populate_by_name=True)
+
+    primaryPatientId: str = Field(
+        min_length=4,
+        max_length=64,
+        validation_alias=AliasChoices("primaryPatientId", "primaryId"),
+    )
+    secondaryPatientIds: list[str] = Field(
+        min_length=1,
+        max_length=50,
+        validation_alias=AliasChoices("secondaryPatientIds", "secondaryIds"),
+    )
     fieldOverrides: Optional[dict[str, Any]] = None
 
 
@@ -1695,10 +1705,14 @@ def build_web_router(
             raise HTTPException(status_code=409, detail="Este cobro ya tiene una boleta emitida.")
 
         cita = web_store.get_appointment(account.user_id, payment["citaID"]) if payment.get("citaID") else None
-        if cita is None or cita["estado"] != "Realizada":
+        cita_cobrable = cita is not None and (
+            cita["estado"] == "Realizada"
+            or (cita["estado"] == "Inasistencia" and bool(cita.get("cobrarInasistencia")))
+        )
+        if not cita_cobrable:
             raise HTTPException(
                 status_code=409,
-                detail="La sesión asociada debe estar marcada como Realizada antes de emitir su Boleta SII.",
+                detail="La sesión asociada debe estar marcada como Realizada (o Inasistencia con cobro acordado) antes de emitir su Boleta SII.",
             )
 
         patient = web_store.get_patient(account.user_id, payment["pacienteID"])
