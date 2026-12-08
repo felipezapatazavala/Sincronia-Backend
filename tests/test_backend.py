@@ -411,6 +411,188 @@ async def _mock_sii_route(route: Route) -> None:
         )
         return
 
+    if "/eboleta-spa-entry" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <script>
+              setTimeout(() => {
+                window.location.href = 'https://mock-sii.local/oauthsii-v1/?client_id=e0378&redirect_uri=https://mock-sii.local/eboleta-spa-emitir&scope=user_info&state=abc';
+              }, 120);
+            </script>
+            </body></html>""",
+        )
+        return
+
+    if "/oauthsii-v1/" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <div>E-Boleta</div>
+            <h1>Autenticación con Clave Tributaria</h1>
+            <label>RUT</label>
+            <input id="inputRut" name="rut" type="text" placeholder="Ej: 12345678-9" />
+            <label>Clave</label>
+            <input id="inputPass" type="password" placeholder="Ingresa tu Clave Tributaria" />
+            <span id="errSpan" style="display:none;color:red">Clave incorrecta</span>
+            <button id="bt_ingresar" type="button" disabled onclick="login()">INGRESAR</button>
+            <script>
+              setTimeout(() => { document.getElementById('bt_ingresar').disabled = false; }, 180);
+              function login() {
+                const rut = document.getElementById('inputRut').value.trim();
+                const pass = document.getElementById('inputPass').value;
+                if (pass !== 'secret123' || !rut.includes('-')) {
+                  document.getElementById('errSpan').style.display = 'inline';
+                  return;
+                }
+                window.location.href = 'https://mock-sii.local/eboleta-spa-emitir?code=authcode&state=abc';
+              }
+            </script>
+            </body></html>""",
+        )
+        return
+
+    if "/api/dte/documentos/generar" in url:
+        import json as _json
+        b64_pdf = base64.b64encode(SAMPLE_PDF).decode("ascii")
+        await route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=_json.dumps({
+                "dte": 41,
+                "folio": 9912,
+                "pdf_public_url": "https://mock-sii.local/bhe-pdf",
+                "b64encoded_pdf": "data:application/pdf;base64," + b64_pdf,
+            }),
+        )
+        return
+
+    if "/eboleta-spa-emitir" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <div class="v-application">
+              <div id="loadingEmisores">Cargando Emisores...</div>
+              <div id="appContent" style="display:none">
+                <div class="v-input v-select" id="emisorSelect">
+                  <div class="v-input__control"><div class="v-input__slot"><div class="v-select__slot">
+                    <label class="v-label">Elija emisor</label>
+                    <div class="v-select__selections"><span class="v-select__selection" id="emisorSelVal">11.111.111-1 Profesional Independiente</span></div>
+                  </div></div></div>
+                </div>
+                <div id="keypad" style="margin:12px 0">
+                  <div id="displayMonto">$ 0</div>
+                  <button onclick="addDigit('1')">1</button><button onclick="addDigit('2')">2</button><button onclick="addDigit('3')">3</button>
+                  <button onclick="addDigit('4')">4</button><button onclick="addDigit('5')">5</button><button onclick="addDigit('6')">6</button>
+                  <button onclick="addDigit('7')">7</button><button onclick="addDigit('8')">8</button><button onclick="addDigit('9')">9</button>
+                  <button onclick="addDigit('0')">0</button>
+                  <button id="calcEmitirBtn" disabled onclick="openModal()">Emitir</button>
+                </div>
+              </div>
+            </div>
+            <div id="menuPortal"></div>
+            <div class="v-dialog v-dialog--active" id="modalBoleta" style="display:none">
+              <div class="v-card">
+                <div>Emitir e-Boleta</div>
+                <div class="v-input v-select" id="tipoDteSelect">
+                  <div class="v-input__control"><div class="v-input__slot"><div class="v-select__slot">
+                    <label class="v-label">Elija tipo boleta</label>
+                    <div class="v-select__selections"><span class="v-select__selection" id="tipoDteVal">Boleta afecta</span></div>
+                  </div></div></div>
+                </div>
+                <div class="v-input v-input--switch" id="swReceptorWrap">
+                  <div class="v-input--selection-controls__input"><input type="checkbox" id="swReceptor" onchange="toggleReceptor()" /></div>
+                  <label>Receptor</label>
+                </div>
+                <div id="receptorBox" style="display:none">
+                  <div class="v-text-field"><label>RUT con DV receptor</label><input id="inRutRec" onblur="resetAndLoadRec()" /></div>
+                  <div class="v-text-field"><label>Nombre receptor</label><input id="inNomRec" /></div>
+                </div>
+                <div class="v-input v-input--switch" id="swDetalleWrap">
+                  <div class="v-input--selection-controls__input"><input type="checkbox" id="swDetalle" onchange="toggleDetalle()" /></div>
+                  <label>Detalle</label>
+                </div>
+                <div id="detalleBox" style="display:none">
+                  <div class="v-text-field"><label>Detalle</label><input id="inDetalle" /></div>
+                </div>
+                <button id="modalEmitirBtn" onclick="emitirFinal()">Emitir</button>
+                <div id="emitidoBox" style="display:none">
+                  <p>Boleta generada!</p>
+                  <a id="dlPdfLink" href="https://mock-sii.local/bhe-pdf">Descargar</a>
+                </div>
+              </div>
+            </div>
+            <script>
+              let monto = '';
+              setTimeout(() => {
+                document.getElementById('loadingEmisores').style.display = 'none';
+                document.getElementById('appContent').style.display = 'block';
+              }, 150);
+
+              function showMenu(options, onSelect) {
+                const portal = document.getElementById('menuPortal');
+                portal.innerHTML = '<div class="v-menu__content menuable__content__active">' +
+                  options.map((opt, idx) => `<div class="v-list-item" data-idx="${idx}">${opt}</div>`).join('') + '</div>';
+                portal.querySelectorAll('.v-list-item').forEach(el => {
+                  el.onclick = () => { onSelect(el.innerText); portal.innerHTML = ''; };
+                });
+              }
+
+              document.querySelector('#emisorSelect .v-input__slot').onclick = () => {
+                showMenu(['11.111.111-1 Profesional Independiente', '76.192.340-4 Centro Médico Sincronía SpA'], (txt) => {
+                  document.getElementById('emisorSelVal').innerText = txt;
+                });
+              };
+              document.querySelector('#tipoDteSelect .v-input__slot').onclick = () => {
+                showMenu(['Boleta afecta', 'Boleta exenta'], (txt) => {
+                  document.getElementById('tipoDteVal').innerText = txt;
+                });
+              };
+
+              function addDigit(d) {
+                monto += d;
+                document.getElementById('displayMonto').innerText = '$ ' + monto;
+                document.getElementById('calcEmitirBtn').disabled = false;
+              }
+              function openModal() {
+                document.getElementById('modalBoleta').style.display = 'block';
+              }
+              function toggleReceptor() {
+                const on = document.getElementById('swReceptor').checked;
+                document.getElementById('receptorBox').style.display = on ? 'block' : 'none';
+              }
+              function resetAndLoadRec() {
+                document.getElementById('inNomRec').disabled = true;
+                document.getElementById('inNomRec').value = '';
+                setTimeout(() => { document.getElementById('inNomRec').disabled = false; }, 120);
+              }
+              function toggleDetalle() {
+                const on = document.getElementById('swDetalle').checked;
+                document.getElementById('detalleBox').style.display = on ? 'block' : 'none';
+              }
+              async function emitirFinal() {
+                window.__lastEmitPayload = {
+                  emisor: document.getElementById('emisorSelVal').innerText,
+                  tipo: document.getElementById('tipoDteVal').innerText,
+                  monto: monto,
+                  conReceptor: document.getElementById('swReceptor').checked,
+                  rutRec: document.getElementById('inRutRec').value,
+                  nomRec: document.getElementById('inNomRec').value,
+                  detalle: document.getElementById('inDetalle').value
+                };
+                const resp = await fetch('https://mock-sii.local/api/dte/documentos/generar', { method: 'POST' });
+                if (resp.ok) {
+                  document.getElementById('emitidoBox').style.display = 'block';
+                }
+              }
+            </script>
+            </body></html>""",
+        )
+        return
+
     if "/bhe-pdf" in url:
         await route.fulfill(
             status=200,
@@ -912,6 +1094,87 @@ class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(res_nc.ok, res_nc.mensaje)
             self.assertEqual(res_nc.estado, "anulada")
+
+    async def test_eboleta_oauth_y_spa_vuetify_mocked(self):
+        with patch("sii_automator.async_playwright", _patched_async_playwright):
+            # 1) SPA real eboleta.sii.cl redirige a oauthsii-v1 + clave incorrecta debe retornar error_autenticacion
+            res_bad = await ejecutar_emision_eboleta_sii(
+                rut_emisor="76192340-4",
+                clave_tributaria="clave-mala",
+                monto_total=45000,
+                glosa="Sesión psicológica",
+                tipo_eboleta="eboleta_exenta",
+                rut_login="11111111-1",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/eboleta-spa-entry",
+                sii_portal_url=self.base_url,
+            )
+            self.assertFalse(res_bad.ok)
+            self.assertEqual(res_bad.estado, "error_autenticacion")
+            self.assertFalse(any("Formulario e-Boleta completado" in p for p in res_bad.pasos_ejecutados))
+
+            # 2) Emisor faltante en selector Vuetify bloquea emisión antes de digitar monto
+            res_no_em = await ejecutar_emision_eboleta_sii(
+                rut_emisor="77999888-7",
+                clave_tributaria="secret123",
+                monto_total=45000,
+                glosa="Sesión psicológica",
+                tipo_eboleta="eboleta_exenta",
+                rut_login="11111111-1",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/eboleta-spa-entry",
+                sii_portal_url=self.base_url,
+            )
+            self.assertFalse(res_no_em.ok)
+            self.assertEqual(res_no_em.estado, "emisor_no_habilitado")
+
+            # 3) Modo borrador autentica OAuth, cambia emisor a 76192340-4, digita 45000 y selecciona Boleta exenta sin emitir
+            res_borr = await ejecutar_emision_eboleta_sii(
+                rut_emisor="76192340-4",
+                clave_tributaria="secret123",
+                monto_total=45000,
+                glosa="Sesión psicológica Exenta",
+                tipo_eboleta="eboleta_exenta",
+                rut_receptor="",
+                nombre_receptor="Paciente Sin RUT",
+                rut_login="11111111-1",
+                razon_social_emisor="Centro Médico Sincronía SpA",
+                modo_borrador=True,
+                incluir_screenshot=True,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/eboleta-spa-entry",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_borr.ok, res_borr.mensaje)
+            self.assertEqual(res_borr.estado, "borrador_listo")
+            self.assertTrue(any("OAuth SII" in p for p in res_borr.pasos_ejecutados))
+            self.assertTrue(any("76192340-4" in p for p in res_borr.pasos_ejecutados))
+
+            # 4) Emisión real con receptor válido -> captura folio 9912 + PDF oficial
+            res_ok = await ejecutar_emision_eboleta_sii(
+                rut_emisor="76192340-4",
+                clave_tributaria="secret123",
+                monto_total=45000,
+                glosa="Sesión psicológica Exenta",
+                tipo_eboleta="eboleta_exenta",
+                rut_receptor="12345678-5",
+                nombre_receptor="Valentina Fuentes Silva",
+                rut_login="11111111-1",
+                razon_social_emisor="Centro Médico Sincronía SpA",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/eboleta-spa-entry",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_ok.ok, res_ok.mensaje)
+            self.assertEqual(res_ok.estado, "emitida")
+            self.assertEqual(res_ok.folio, 9912)
+            self.assertTrue(res_ok.pdf_es_oficial_sii)
+            self.assertEqual(res_ok.pdf_bytes, SAMPLE_PDF)
+            self.assertTrue(any("76192340-4" in p for p in res_ok.pasos_ejecutados))
+            self.assertTrue(any("Exenta IVA, monto $45000" in p for p in res_ok.pasos_ejecutados))
 
 
 class TestApiEndpoints(unittest.TestCase):

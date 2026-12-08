@@ -1941,6 +1941,7 @@ async def ejecutar_anulacion_sii(
 # --- Portal e-Boleta Primera Categoría (Boleta de Ventas y Servicios Afecta DTE 39 / Exenta DTE 41) ---
 
 _JS_TIENE_FORMULARIO_EBOLETA = """() => {
+    if (document.querySelector('#inputRut, #inputPass, input[type="password"]')) return false;
     const body = (document.body?.innerText || '').toLowerCase();
     const hasAmtInput = Array.from(document.querySelectorAll('input')).some(el => {
         if (el.disabled || el.readOnly) return false;
@@ -1969,6 +1970,358 @@ _JS_TIENE_FORMULARIO_NOTA_CREDITO = """() => {
 }"""
 
 
+async def _es_login_oauth_eboleta(page: Page) -> bool:
+    """Detecta la pantalla OAuth2 (`clave.w.sii.cl/oauthsii-v1/`) de e-Boleta SII."""
+    if "oauthsii" in (page.url or "").lower():
+        return True
+    try:
+        return bool(
+            await page.evaluate(
+                """() => Boolean(document.querySelector('#inputRut')) && Boolean(document.querySelector('#inputPass, #inputPass2, input[type="password"]'))"""
+            )
+        )
+    except Exception:
+        return False
+
+
+async def _es_spa_eboleta_vuetify(page: Page) -> bool:
+    """Detecta la aplicación Vue/Vuetify real de eboleta.sii.cl (distinta de formularios HTML clásicos)."""
+    try:
+        return bool(
+            await page.evaluate(
+                """() => {
+                    if (document.querySelector('#inputRut, #inputPass, input[type="password"]')) return false;
+                    const hasVApp = Boolean(document.querySelector('.v-application'));
+                    const btns = Array.from(document.querySelectorAll('button')).map(b => (b.innerText || '').trim());
+                    const hasKeypad = ['0','1','2','3','4','5','6','7','8','9'].every(d => btns.includes(d));
+                    return hasVApp && (hasKeypad || (document.body?.innerText || '').toLowerCase().includes('emisor'));
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
+async def _autenticar_oauth_eboleta_sii(
+    page: Page,
+    rut_auth: str,
+    clave: str,
+    pasos: list[str],
+    timeout_ms: int,
+) -> tuple[bool, str, str]:
+    """Completa autenticación Clave Tributaria OAuth (`clave.w.sii.cl/oauthsii-v1/`) si eboleta.sii.cl redirigió."""
+    cuerpo, dv = limpiar_rut(rut_auth)
+    if not cuerpo or not dv:
+        return False, "error_autenticacion", "RUT de acceso SII inválido para e-Boleta."
+
+    captcha_msg = await _detectar_captcha_o_bloqueo(page)
+    if captcha_msg:
+        return False, "requiere_captcha", captcha_msg
+
+    rut_in = page.locator("#inputRut, input[name='rut']:not([type='hidden'])").first
+    await rut_in.wait_for(state="visible", timeout=min(15000, timeout_ms))
+    await rut_in.fill(f"{int(cuerpo)}-{dv}")
+    await rut_in.press("Tab")
+
+    pass_in = page.locator("#inputPass, #inputPass2, input[type='password']").first
+    await pass_in.wait_for(state="visible", timeout=min(10000, timeout_ms))
+    await pass_in.fill(clave)
+
+    btn = page.locator("#bt_ingresar, button[type='submit']").first
+    # oauthsii-v1 habilita #bt_ingresar tras ~1s (validatePreLogin)
+    deadline_btn = asyncio.get_running_loop().time() + min(12.0, timeout_ms / 1000.0)
+    while asyncio.get_running_loop().time() < deadline_btn:
+        try:
+            if await btn.is_enabled():
+                break
+        except Exception:
+            pass
+        await page.wait_for_timeout(150)
+
+    pasos.append("Credenciales enviadas a e-Boleta OAuth SII")
+    await btn.click()
+
+    deadline_auth = asyncio.get_running_loop().time() + min(25.0, timeout_ms / 1000.0)
+    while asyncio.get_running_loop().time() < deadline_auth:
+        if not await _es_login_oauth_eboleta(page):
+            await page.wait_for_timeout(600)
+            pasos.append("Sesión e-Boleta SII iniciada")
+            return True, "ok", ""
+
+        captcha_post = await _detectar_captcha_o_bloqueo(page)
+        if captcha_post:
+            return False, "requiere_captcha", captcha_post
+
+        try:
+            err_txt = await page.evaluate(
+                """() => {
+                    const vis = el => el && (el.offsetParent !== null || el.getBoundingClientRect().width > 0);
+                    const msgs = Array.from(document.querySelectorAll('span, .modal.show, #modalerror.show, .alert'))
+                        .filter(vis)
+                        .map(el => (el.innerText || '').trim())
+                        .filter(Boolean);
+                    return msgs.join(' | ').toLowerCase();
+                }"""
+            )
+            if any(
+                k in err_txt
+                for k in (
+                    "clave incorrecta",
+                    "usuario y/o contraseña incorrectos",
+                    "rut no válido",
+                    "rut o clave",
+                    "bloqueada",
+                    "no autorizado",
+                    "error de autenticación",
+                )
+            ):
+                return False, "error_autenticacion", "RUT o Clave Tributaria rechazados en e-Boleta SII."
+        except Exception:
+            pass
+
+        await page.wait_for_timeout(300)
+
+    return False, "error_automatizacion", f"e-Boleta OAuth SII no completó el redireccionamiento (URL: {page.url})."
+
+
+async def _seleccionar_item_vuetify(
+    page: Page,
+    label_keywords: list[str],
+    target_keywords: list[str],
+    *,
+    fallback_first: bool = False,
+    scope_dialog: bool = False,
+) -> tuple[str, str]:
+    """Selecciona una opción en `<v-select>` Vuetify 2; retorna `(status, valor_actual_o_seleccionado)`."""
+    meta = await page.evaluate(
+        """([labels, targets, fallbackFirst, scopeDialog]) => {
+            const norm = s => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/\\./g, '').toLowerCase().trim();
+            const root = scopeDialog ? (document.querySelector('.v-dialog--active') || document) : document;
+            const selects = Array.from(root.querySelectorAll('.v-select'));
+            for (const sel of selects) {
+                const r = sel.getBoundingClientRect();
+                if (r.width === 0 && r.height === 0) continue;
+                const lbl = norm(sel.querySelector('label')?.innerText || sel.innerText || '');
+                if (!labels.some(k => lbl.includes(norm(k)))) continue;
+                const current = (sel.querySelector('.v-select__selection')?.innerText || '').trim();
+                const currNorm = norm(current);
+                const disabled = sel.classList.contains('v-input--is-disabled') || Boolean(sel.querySelector('input[disabled]'));
+                const alreadyMatches = Boolean(currNorm) && (
+                    targets.length > 0 ? targets.some(t => currNorm.includes(norm(t))) : fallbackFirst
+                );
+                if (alreadyMatches) return { found: true, status: 'already', current };
+                if (disabled) return { found: true, status: 'disabled_mismatch', current };
+                sel.removeAttribute('data-sync-vsel');
+                sel.setAttribute('data-sync-vsel', 'target');
+                return { found: true, status: 'open', current };
+            }
+            return { found: false, status: 'not_found', current: '' };
+        }""",
+        [label_keywords, target_keywords, fallback_first, scope_dialog],
+    )
+    if not meta.get("found"):
+        return "not_found", ""
+    status = str(meta.get("status") or "")
+    current = str(meta.get("current") or "")
+    if status in ("already", "disabled_mismatch"):
+        return status, current
+
+    slot = page.locator("[data-sync-vsel='target'] .v-input__slot").first
+    await slot.click()
+    await page.evaluate("() => document.querySelectorAll('[data-sync-vsel]').forEach(el => el.removeAttribute('data-sync-vsel'))")
+
+    menu_items = page.locator(".v-menu__content.menuable__content__active .v-list-item, .menuable__content__active .v-list-item")
+    try:
+        await menu_items.first.wait_for(state="visible", timeout=2500)
+    except Exception:
+        return "not_found", current
+
+    chosen = await page.evaluate(
+        """([targets, fallbackFirst]) => {
+            const norm = s => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/\\./g, '').toLowerCase().trim();
+            const menus = Array.from(document.querySelectorAll('.v-menu__content.menuable__content__active, .menuable__content__active'));
+            const items = menus.flatMap(m => Array.from(m.querySelectorAll('.v-list-item')));
+            const vis = items.filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && !el.classList.contains('v-list-item--disabled');
+            });
+            for (const item of vis) {
+                const txt = (item.innerText || '').trim();
+                const tNorm = norm(txt);
+                if (targets.some(t => tNorm.includes(norm(t)))) {
+                    item.click();
+                    return txt;
+                }
+            }
+            if (fallbackFirst && vis.length > 0) {
+                const txt = (vis[0].innerText || '').trim();
+                vis[0].click();
+                return txt;
+            }
+            return '';
+        }""",
+        [target_keywords, fallback_first],
+    )
+    if chosen:
+        await page.wait_for_timeout(250)
+        return "selected", chosen
+    try:
+        await page.keyboard.press("Escape")
+    except Exception:
+        pass
+    return "option_not_found", current
+
+
+async def _toggle_switch_vuetify(
+    page: Page,
+    label_keyword: str,
+    desired: bool,
+    *,
+    scope_dialog: bool = True,
+) -> tuple[str, bool]:
+    """Pone un `<v-switch>` Vuetify en el estado deseado si no está bloqueado."""
+    res = await page.evaluate(
+        """([kw, desired, scopeDialog]) => {
+            const norm = s => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+            const root = scopeDialog ? (document.querySelector('.v-dialog--active') || document) : document;
+            for (const sw of root.querySelectorAll('.v-input--switch')) {
+                const lbl = norm(sw.querySelector('label')?.innerText || sw.innerText || '');
+                if (!lbl.includes(norm(kw))) continue;
+                const cb = sw.querySelector('input[type="checkbox"]');
+                if (!cb) continue;
+                const checked = Boolean(cb.checked);
+                const disabled = Boolean(cb.disabled) || sw.classList.contains('v-input--is-disabled');
+                if (checked === desired) return { ok: true, checked, changed: false, disabled };
+                if (disabled) return { ok: false, checked, changed: false, disabled: true };
+                const target = sw.querySelector('.v-input--selection-controls__input, label') || cb;
+                target.click();
+                return { ok: true, checked: Boolean(cb.checked), changed: true, disabled: false };
+            }
+            return { ok: false, checked: false, changed: false, disabled: false };
+        }""",
+        [label_keyword, desired, scope_dialog],
+    )
+    if res.get("changed"):
+        await page.wait_for_timeout(250)
+    return ("ok" if res.get("ok") else ("locked" if res.get("disabled") else "missing")), bool(res.get("checked"))
+
+
+async def _fill_vuetify_field(
+    page: Page,
+    label_keyword: str,
+    value: str,
+    *,
+    press_tab: bool = False,
+    scope_dialog: bool = True,
+) -> bool:
+    """Completa un `<v-text-field>` Vuetify por etiqueta visible disparando eventos de Vue."""
+    deadline = asyncio.get_running_loop().time() + 1.5
+    found = False
+    while True:
+        found = bool(
+            await page.evaluate(
+                """([kw, scopeDialog]) => {
+                    const norm = s => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+                    const root = scopeDialog ? (document.querySelector('.v-dialog--active') || document) : document;
+                    for (const wrap of root.querySelectorAll('.v-text-field')) {
+                        const r = wrap.getBoundingClientRect();
+                        if (r.width === 0 && r.height === 0) continue;
+                        const lbl = norm(wrap.querySelector('label')?.innerText || '');
+                        if (!lbl.includes(norm(kw))) continue;
+                        const inp = wrap.querySelector('input:not([type="hidden"]), textarea');
+                        if (!inp || inp.disabled || inp.readOnly) continue;
+                        inp.setAttribute('data-sync-vfield', 'target');
+                        return true;
+                    }
+                    return false;
+                }""",
+                [label_keyword, scope_dialog],
+            )
+        )
+        if found or asyncio.get_running_loop().time() >= deadline:
+            break
+        await page.wait_for_timeout(100)
+    if not found:
+        return False
+    loc = page.locator("[data-sync-vfield='target']").first
+    await loc.fill(value)
+    if press_tab:
+        await loc.press("Tab")
+    await page.evaluate("() => document.querySelectorAll('[data-sync-vfield]').forEach(el => el.removeAttribute('data-sync-vfield'))")
+    return True
+
+
+async def _esperar_spa_eboleta_lista(
+    page: Page,
+    timeout_ms: int,
+) -> str:
+    """Espera tras redirigir a `eboleta.sii.cl` hasta conocer estado: `spa_ready`, `sin_emisor`, `oauth_login`, `legacy` o `error`."""
+    started = asyncio.get_running_loop().time()
+    deadline = started + min(22.0, timeout_ms / 1000.0)
+    while asyncio.get_running_loop().time() < deadline:
+        if await _es_login_oauth_eboleta(page):
+            return "oauth_login"
+        elapsed = asyncio.get_running_loop().time() - started
+        state = await page.evaluate(
+            """(allowBlankBoot) => {
+                const txt = (document.body?.innerText || '').trim().toLowerCase();
+                if (txt.includes('no hemos encontrado ninguno asociado') || txt.includes('necesitas tener al menos un emisor')) {
+                    return 'sin_emisor';
+                }
+                if (txt.includes('cargando emisores')) {
+                    return 'loading';
+                }
+                if (document.querySelector('#inputRut, #inputPass, input[type="password"]')) {
+                    return 'oauth_login';
+                }
+                if (document.querySelector('.v-application')) {
+                    const btns = Array.from(document.querySelectorAll('button')).map(b => (b.innerText || '').trim());
+                    const hasKeypad = ['0','1','2','3','4','5','6','7','8','9'].every(d => btns.includes(d));
+                    const hasEmisorSel = Array.from(document.querySelectorAll('.v-select label')).some(l => (l.innerText || '').toLowerCase().includes('emisor'));
+                    if (hasKeypad || hasEmisorSel) return 'spa_ready';
+                    return 'loading';
+                }
+                if (txt.includes('no se encontró') || txt.includes('página no encontrada') || txt.includes('url was rejected')) {
+                    return 'missing_page';
+                }
+                if (!txt && (document.readyState !== 'complete' || document.querySelector('#app') || allowBlankBoot)) {
+                    return 'loading';
+                }
+                return 'legacy';
+            }""",
+            elapsed < 2.5,
+        )
+        if state != "loading":
+            return str(state)
+        await page.wait_for_timeout(200)
+    return "timeout"
+
+
+async def _autenticar_oauth_si_requerido(
+    page: Page,
+    pasos: list[str],
+    timeout_ms: int,
+    *,
+    rut_emisor: str,
+    rut_login: str,
+    clave_tributaria: str,
+) -> str:
+    """Resuelve autenticación `clave.w.sii.cl/oauthsii-v1/` si `eboleta.sii.cl` redirigió y espera carga del estado."""
+    estado = await _esperar_spa_eboleta_lista(page, timeout_ms=timeout_ms)
+    if estado == "oauth_login" and clave_tributaria:
+        rut_auth = (rut_login or "").strip() or rut_emisor
+        ok_auth, _, _ = await _autenticar_oauth_eboleta_sii(
+            page=page,
+            rut_auth=rut_auth,
+            clave=clave_tributaria,
+            pasos=pasos,
+            timeout_ms=timeout_ms,
+        )
+        if ok_auth:
+            estado = await _esperar_spa_eboleta_lista(page, timeout_ms=timeout_ms)
+    return estado
+
+
 async def _abrir_portal_eboleta(
     page: Page,
     pasos: list[str],
@@ -1978,14 +2331,26 @@ async def _abrir_portal_eboleta(
     rut_emisor: str = "",
     razon_social_emisor: str = "",
     destino_nota_credito: bool = False,
+    rut_login: str = "",
+    clave_tributaria: str = "",
 ) -> Page:
-    """Abre `eboleta.sii.cl` (o navega desde SII Servicios Online si es necesario) y selecciona empresa."""
+    """Abre `eboleta.sii.cl`, autentica OAuth (`clave.w.sii.cl/oauthsii-v1/`) si aplica y selecciona empresa."""
     await page.goto(eboleta_url, wait_until="domcontentloaded", timeout=timeout_ms)
-    await page.wait_for_timeout(900)
+    estado = await _autenticar_oauth_si_requerido(
+        page,
+        pasos,
+        timeout_ms,
+        rut_emisor=rut_emisor,
+        rut_login=rut_login,
+        clave_tributaria=clave_tributaria,
+    )
+    if await _es_login_oauth_eboleta(page) or estado in ("spa_ready", "sin_emisor"):
+        return page
+
     page = await _seleccionar_empresa_representada(page, rut_emisor, razon_social_emisor, pasos)
 
     body_txt = (await page.inner_text("body")).lower()
-    if any(k in body_txt for k in ("no se encontró", "página no encontrada", "url was rejected")) or (
+    if estado == "missing_page" or any(k in body_txt for k in ("no se encontró", "página no encontrada", "url was rejected")) or (
         "boleta" not in body_txt and "emitir" not in body_txt and "e-boleta" not in body_txt
     ):
         pasos.append("Navegando a e-Boleta desde portal oficial SII")
@@ -2001,7 +2366,16 @@ async def _abrir_portal_eboleta(
         )
         await _buscar_y_clicar_en_frames(page, target_link)
         await page.wait_for_load_state("domcontentloaded")
-        await page.wait_for_timeout(900)
+        estado = await _autenticar_oauth_si_requerido(
+            page,
+            pasos,
+            timeout_ms,
+            rut_emisor=rut_emisor,
+            rut_login=rut_login,
+            clave_tributaria=clave_tributaria,
+        )
+        if await _es_login_oauth_eboleta(page) or estado in ("spa_ready", "sin_emisor"):
+            return page
         page = await _seleccionar_empresa_representada(page, rut_emisor, razon_social_emisor, pasos)
 
     if destino_nota_credito:
@@ -2021,6 +2395,415 @@ async def _abrir_portal_eboleta(
     return page
 
 
+async def _emitir_en_spa_eboleta(
+    *,
+    page: Page,
+    pasos: list[str],
+    alertas_sii: list[str],
+    timeout_ms: int,
+    monto_total: int,
+    tipo_eboleta: Literal["eboleta_exenta", "eboleta_afecta"],
+    rut_receptor: str,
+    nombre_receptor: str,
+    glosa: str,
+    modo_borrador: bool,
+    incluir_screenshot: bool,
+    rut_emisor: str = "",
+    razon_social_emisor: str = "",
+) -> ResultadoEmisionSII:
+    """Ejecuta el flujo completo sobre la SPA Vue/Vuetify de `eboleta.sii.cl`."""
+
+    async def err_res(estado: str, msg: str) -> ResultadoEmisionSII:
+        resumen, btns, campos = await _inspeccionar_vista_sii(page)
+        shot = base64.b64encode(await page.screenshot(full_page=True)).decode("ascii") if incluir_screenshot else None
+        return ResultadoEmisionSII(
+            ok=False,
+            estado=estado,
+            mensaje=msg,
+            url_final=page.url,
+            resumen_sii=resumen,
+            botones_detectados=btns,
+            campos_formulario=campos,
+            alertas_sii=alertas_sii,
+            pasos_ejecutados=pasos,
+            screenshot_base64=shot,
+        )
+
+    body_low = (await page.inner_text("body")).lower()
+    if "no hemos encontrado ninguno asociado" in body_low or "necesitas tener al menos un emisor" in body_low:
+        return await err_res(
+            "emisor_no_habilitado",
+            "Tu RUT no aparece habilitado como emisor en eboleta.sii.cl. Debes inscribirte en el sistema de Boleta Electrónica SII en sii.cl.",
+        )
+
+    if rut_emisor:
+        cuerpo_e, dv_e = limpiar_rut(rut_emisor)
+        if cuerpo_e and dv_e:
+            rut_targets = [f"{int(cuerpo_e)}-{dv_e}", f"{int(cuerpo_e)}{dv_e}"]
+            if (razon_social_emisor or "").strip():
+                rut_targets.append(razon_social_emisor.strip())
+            vs_status, vs_info = await _seleccionar_item_vuetify(page, ["emisor"], rut_targets)
+            if vs_status in ("selected", "already"):
+                pasos.append(f"Empresa representada seleccionada en SII ({int(cuerpo_e)}-{dv_e})")
+                await page.wait_for_timeout(450)
+            elif vs_status in ("disabled_mismatch", "option_not_found"):
+                return await err_res(
+                    "emisor_no_habilitado",
+                    f"El RUT emisor {int(cuerpo_e)}-{dv_e} no aparece disponible en eboleta.sii.cl (actual: {vs_info or 'ninguno'}).",
+                )
+
+    # Descartar modal informativo de versión (c54d) si aparece
+    await page.evaluate(
+        """() => {
+            const dlg = document.querySelector('.v-dialog--active');
+            if (!dlg) return;
+            const txt = (dlg.innerText || '').toLowerCase();
+            if (txt.includes('advertencia') && (txt.includes('entendido') || txt.includes('aceptar'))) {
+                const btn = Array.from(dlg.querySelectorAll('button')).find(b => /entendido|aceptar/i.test(b.innerText || ''));
+                if (btn) btn.click();
+            }
+        }"""
+    )
+
+    # 1) Esperar a que la botonera esté lista (datos del emisor cargados -> botón Emitir habilitado tras marcar dígitos)
+    monto_str = str(int(monto_total))
+    deadline_pad = asyncio.get_running_loop().time() + min(12.0, timeout_ms / 1000.0)
+    pad_ok = False
+    while asyncio.get_running_loop().time() < deadline_pad:
+        pad_ok = await page.evaluate(
+            """() => {
+                const btns = Array.from(document.querySelectorAll('button')).filter(b => {
+                    const r = b.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && !b.disabled;
+                });
+                return ['0','1','2','3','4','5','6','7','8','9'].every(d => btns.some(b => (b.innerText || '').trim() === d));
+            }"""
+        )
+        if pad_ok:
+            break
+        await page.wait_for_timeout(200)
+
+    if not pad_ok:
+        return await err_res("formulario_no_encontrado", f"No cargó el teclado numérico de eboleta.sii.cl (URL: {page.url}).")
+
+    # Ingresar dígitos en la botonera
+    typed_ok = await page.evaluate(
+        """(montoStr) => {
+            const btns = Array.from(document.querySelectorAll('button')).filter(b => b.getBoundingClientRect().width > 0);
+            for (const ch of montoStr) {
+                const b = btns.find(x => (x.innerText || '').trim() === ch);
+                if (!b) return false;
+                b.click();
+            }
+            return true;
+        }""",
+        monto_str,
+    )
+    if not typed_ok:
+        return await err_res("formulario_no_encontrado", "No se pudieron ingresar los dígitos del monto en eboleta.sii.cl.")
+
+    # Esperar a que botón 'Emitir' de la calculadora se habilite (cuando datosEmisor termina de cargar)
+    deadline_emit1 = asyncio.get_running_loop().time() + min(12.0, timeout_ms / 1000.0)
+    emit1_clicked = False
+    while asyncio.get_running_loop().time() < deadline_emit1:
+        emit1_clicked = await page.evaluate(
+            """() => {
+                const btns = Array.from(document.querySelectorAll('button')).filter(b => {
+                    const r = b.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && !b.disabled && !b.classList.contains('v-btn--disabled');
+                });
+                const b = btns.find(x => (x.innerText || '').trim().toLowerCase() === 'emitir');
+                if (b) { b.click(); return true; }
+                return false;
+            }"""
+        )
+        if emit1_clicked:
+            break
+        await page.wait_for_timeout(200)
+
+    if not emit1_clicked:
+        return await err_res("boton_emitir_no_encontrado", "El botón 'Emitir' de la calculadora e-Boleta no se habilitó.")
+
+    # Esperar diálogo modal ModalBoleta ("Emitir e-Boleta") o modalAlerta ("¿Desea continuar?")
+    deadline_modal = asyncio.get_running_loop().time() + min(12.0, timeout_ms / 1000.0)
+    modal_open = False
+    while asyncio.get_running_loop().time() < deadline_modal:
+        modal_state = await page.evaluate(
+            """() => {
+                const dlgs = Array.from(document.querySelectorAll('.v-dialog--active')).filter(d => d.getBoundingClientRect().width > 0);
+                for (const d of dlgs) {
+                    const t = (d.innerText || '').toLowerCase();
+                    if (t.includes('emitir e-boleta') || t.includes('elija tipo boleta')) return 'modal_boleta';
+                    if (t.includes('no es posible emitir boletas con montos superiores')) return 'monto_excedido';
+                    if (t.includes('está a punto de emitir') || t.includes('desea continuar')) {
+                        const si = Array.from(d.querySelectorAll('button')).find(b => (b.innerText || '').trim().toLowerCase() === 'sí' || (b.innerText || '').trim().toLowerCase() === 'si');
+                        if (si) si.click();
+                        return 'alerta_confirm';
+                    }
+                }
+                return 'waiting';
+            }"""
+        )
+        if modal_state == "modal_boleta":
+            modal_open = True
+            break
+        if modal_state == "monto_excedido":
+            return await err_res("error_validacion_formulario", "El monto supera el máximo permitido por eboleta.sii.cl.")
+        await page.wait_for_timeout(200)
+
+    if not modal_open:
+        return await err_res("formulario_no_encontrado", f"No se abrió el modal 'Emitir e-Boleta' en eboleta.sii.cl (URL: {page.url}).")
+
+    # 2) Seleccionar tipo de boleta (Exenta DTE 41 vs Afecta DTE 39) en Vuetify <v-select>
+    es_exenta = tipo_eboleta == "eboleta_exenta"
+    tipo_target = ["boleta exenta", "exenta"] if es_exenta else ["boleta afecta", "afecta"]
+    tipo_st, tipo_cur = await _seleccionar_item_vuetify(page, ["tipo boleta"], tipo_target, scope_dialog=True)
+    if tipo_st == "disabled_mismatch":
+        return await err_res(
+            "error_validacion_formulario",
+            f"Tu RUT en eboleta.sii.cl solo tiene habilitado '{tipo_cur}' y no permite emitir {'Boleta exenta' if es_exenta else 'Boleta afecta'}.",
+        )
+    if tipo_st in ("not_found", "option_not_found"):
+        return await err_res("error_validacion_formulario", "No se pudo seleccionar el tipo de boleta en eboleta.sii.cl.")
+
+    # 3) Configurar Receptor solo si se entregó RUT válido o si SII bloquea el switch como obligatorio
+    cuerpo_rec, dv_rec = limpiar_rut(rut_receptor) if (rut_receptor or "").strip() else ("", "")
+    rut_fmt = f"{int(cuerpo_rec)}-{dv_rec}" if cuerpo_rec and dv_rec else ""
+    if rut_fmt:
+        sw_st, checked = await _toggle_switch_vuetify(page, "receptor", True, scope_dialog=True)
+        if checked or sw_st == "ok":
+            await _fill_vuetify_field(page, "rut con dv receptor", rut_fmt, press_tab=True, scope_dialog=True)
+            await page.wait_for_timeout(200)
+            # Esperar a que termine cargarDatosReceptor() si está cargando
+            deadline_rec = asyncio.get_running_loop().time() + 4.0
+            while asyncio.get_running_loop().time() < deadline_rec:
+                loading_rec = await page.evaluate(
+                    """() => {
+                        const dlg = document.querySelector('.v-dialog--active');
+                        if (!dlg) return false;
+                        const tf = Array.from(dlg.querySelectorAll('.v-text-field')).find(w => (w.querySelector('label')?.innerText || '').toLowerCase().includes('nombre receptor'));
+                        return Boolean(tf && tf.querySelector('input')?.disabled);
+                    }"""
+                )
+                if not loading_rec:
+                    break
+                await page.wait_for_timeout(150)
+
+            nombre_actual = await page.evaluate(
+                """() => {
+                    const dlg = document.querySelector('.v-dialog--active');
+                    if (!dlg) return '';
+                    const tf = Array.from(dlg.querySelectorAll('.v-text-field')).find(w => (w.querySelector('label')?.innerText || '').toLowerCase().includes('nombre receptor'));
+                    return (tf?.querySelector('input')?.value || '').trim();
+                }"""
+            )
+            if not nombre_actual:
+                await _fill_vuetify_field(
+                    page,
+                    "nombre receptor",
+                    ((nombre_receptor or "").strip() or "Paciente Particular")[:80],
+                    scope_dialog=True,
+                )
+    else:
+        _, checked_locked = await _toggle_switch_vuetify(page, "receptor", False, scope_dialog=True)
+        if checked_locked:
+            return await err_res(
+                "error_validacion_formulario",
+                "eboleta.sii.cl exige ingresar el RUT del paciente (receptor) para esta configuración.",
+            )
+
+    # 4) Configurar Detalle opcional si hay glosa o si SII lo exige
+    glosa_clean = (glosa or "").strip()[:80]
+    if glosa_clean:
+        await _toggle_switch_vuetify(page, "detalle", True, scope_dialog=True)
+        await _fill_vuetify_field(page, "detalle", glosa_clean, scope_dialog=True)
+
+    await page.wait_for_timeout(200)
+
+    # 5) Verificar si 'Emitir' dentro del modal quedó deshabilitado por 'Elija método de pago' obligatorio
+    modal_emit_disabled = await page.evaluate(
+        """() => {
+            const dlg = document.querySelector('.v-dialog--active');
+            if (!dlg) return true;
+            const b = Array.from(dlg.querySelectorAll('button')).find(x => (x.innerText || '').trim().toLowerCase() === 'emitir');
+            return !b || Boolean(b.disabled) || b.classList.contains('v-btn--disabled');
+        }"""
+    )
+    if modal_emit_disabled:
+        await _seleccionar_item_vuetify(page, ["método de pago", "metodo de pago"], ["efectivo"], fallback_first=True, scope_dialog=True)
+        await page.wait_for_timeout(200)
+
+    pasos.append(
+        f"Formulario e-Boleta completado ({'Exenta IVA' if es_exenta else 'Afecta 19% IVA'}, monto ${monto_total})"
+    )
+
+    if modo_borrador:
+        resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+        png_bytes = await page.screenshot(full_page=True)
+        _guardar_preview_local_si_corresponde(png_bytes)
+        captura = base64.b64encode(png_bytes).decode("ascii") if incluir_screenshot else None
+        return ResultadoEmisionSII(
+            ok=True,
+            estado="borrador_listo",
+            mensaje="Prueba e-Boleta exitosa hasta borrador previo (sin emitir documento real).",
+            url_final=page.url,
+            resumen_sii=resumen_sii,
+            botones_detectados=botones_sii,
+            campos_formulario=campos_sii,
+            alertas_sii=alertas_sii,
+            pasos_ejecutados=pasos,
+            screenshot_base64=captura,
+        )
+
+    # 6) Interceptar respuesta oficial de SII (/documentos/generar) y hacer clic en Emitir dentro del modal
+    import json as _json
+
+    dte_api_data: dict = {}
+    dte_api_error: dict = {}
+    pending_dte_tasks: list[asyncio.Task] = []
+
+    async def _leer_dte_response(resp) -> None:
+        try:
+            raw_txt = await resp.text()
+            payload = _json.loads(raw_txt)
+            if resp.status == 200 and isinstance(payload, dict) and payload.get("folio") is not None:
+                dte_api_data.update(payload)
+            elif isinstance(payload, dict):
+                dte_api_error.update(payload)
+        except Exception:
+            pass
+
+    def on_dte_response(resp) -> None:
+        if "documentos/generar" in resp.url:
+            pending_dte_tasks.append(asyncio.create_task(_leer_dte_response(resp)))
+
+    page.on("response", on_dte_response)
+    try:
+        clicked_emit = await page.evaluate(
+            """() => {
+                const dlg = document.querySelector('.v-dialog--active');
+                if (!dlg) return false;
+                const b = Array.from(dlg.querySelectorAll('button')).find(x =>
+                    (x.innerText || '').trim().toLowerCase() === 'emitir'
+                    && !x.disabled && !x.classList.contains('v-btn--disabled')
+                    && x.getBoundingClientRect().width > 0
+                );
+                if (!b) return false;
+                b.click();
+                return true;
+            }"""
+        )
+        if not clicked_emit:
+            return await err_res("boton_emitir_no_encontrado", "No se pudo presionar el botón definitivo 'Emitir' dentro del modal eboleta.sii.cl.")
+
+        deadline_gen = asyncio.get_running_loop().time() + min(28.0, timeout_ms / 1000.0)
+        emitido_ok = False
+        snack_err = ""
+        while asyncio.get_running_loop().time() < deadline_gen:
+            if pending_dte_tasks:
+                await asyncio.gather(*pending_dte_tasks, return_exceptions=True)
+                pending_dte_tasks.clear()
+            dom_st = await page.evaluate(
+                """() => {
+                    const dlg = document.querySelector('.v-dialog--active');
+                    if (dlg) {
+                        const dlBtn = Array.from(dlg.querySelectorAll('a, button')).find(el => {
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width === 0 && rect.height === 0) return false;
+                            const t = (el.innerText || '').toLowerCase();
+                            const href = (el.getAttribute('href') || '').trim();
+                            return (t.includes('descargar') || t.includes('imprimir')) && (href && href !== '#' && !el.disabled && !el.classList.contains('v-btn--disabled'));
+                        });
+                        if (dlBtn) return { done: true, href: dlBtn.getAttribute('href') || '', snack: '' };
+                    }
+                    const snack = Array.from(document.querySelectorAll('.v-snack__content'))
+                        .filter(el => el.getBoundingClientRect().width > 0)
+                        .map(el => (el.innerText || '').trim())
+                        .find(t => t.toLowerCase().includes('error al generar boleta'));
+                    return { done: false, href: '', snack: snack || '' };
+                }"""
+            )
+            if dom_st.get("snack"):
+                snack_err = str(dom_st["snack"])
+                break
+            if dte_api_error:
+                break
+            if dom_st.get("done") or (dte_api_data.get("folio") and (dte_api_data.get("b64encoded_pdf") or dte_api_data.get("pdf_public_url"))):
+                emitido_ok = True
+                break
+            await page.wait_for_timeout(200)
+
+        if pending_dte_tasks:
+            await asyncio.gather(*pending_dte_tasks, return_exceptions=True)
+            pending_dte_tasks.clear()
+
+        if snack_err or (dte_api_error and not emitido_ok):
+            msg_sii = snack_err or str(dte_api_error.get("message") or dte_api_error.get("detail") or dte_api_error)
+            return await err_res("error_validacion_formulario", f"eboleta.sii.cl rechazó la emisión: {msg_sii}")
+        if not emitido_ok:
+            return await err_res("error_automatizacion", "eboleta.sii.cl no confirmó la generación del documento dentro del tiempo esperado.")
+    finally:
+        try:
+            page.remove_listener("response", on_dte_response)
+        except Exception:
+            pass
+        if pending_dte_tasks:
+            await asyncio.gather(*pending_dte_tasks, return_exceptions=True)
+
+    pasos.append("e-Boleta confirmada y emitida ante el SII")
+    folio: Optional[int] = None
+    if dte_api_data.get("folio") is not None:
+        try:
+            folio = int(dte_api_data["folio"])
+        except Exception:
+            folio = None
+
+    pdf_bytes: Optional[bytes] = None
+    pdf_oficial = False
+    raw_b64 = str(dte_api_data.get("b64encoded_pdf") or "").strip()
+    if raw_b64:
+        try:
+            b64_clean = raw_b64.split(",", 1)[-1]
+            decoded = base64.b64decode(b64_clean)
+            if decoded.startswith(b"%PDF"):
+                pdf_bytes = decoded
+                pdf_oficial = True
+                pasos.append(f"PDF oficial obtenido desde SII e-Boleta ({len(pdf_bytes)} bytes)")
+        except Exception:
+            pdf_bytes = None
+
+    pdf_url = str(dte_api_data.get("pdf_public_url") or "").strip()
+    if not pdf_bytes and pdf_url:
+        fetched = await _fetch_pdf_via_page(page, pdf_url)
+        if fetched:
+            pdf_bytes = fetched
+            pdf_oficial = True
+            pasos.append(f"PDF oficial descargado desde URL e-Boleta ({len(pdf_bytes)} bytes)")
+
+    if folio is None:
+        folio, cod_ver = await _extraer_folio_y_verificacion(page)
+    else:
+        _, cod_ver = await _extraer_folio_y_verificacion(page)
+
+    if not pdf_bytes:
+        pdf_bytes, pdf_oficial = await _capturar_pdf_oficial(page, pasos)
+
+    captura = base64.b64encode(await page.screenshot(full_page=True)).decode("ascii") if incluir_screenshot else None
+    doc_etiqueta = "Boleta Exenta" if es_exenta else "Boleta Electrónica"
+    return ResultadoEmisionSII(
+        ok=True,
+        estado="emitida",
+        mensaje=f"{doc_etiqueta} N° {folio or 'S/N'} emitida exitosamente.",
+        folio=folio,
+        pdf_bytes=pdf_bytes,
+        pdf_es_oficial_sii=pdf_oficial,
+        url_final=page.url,
+        codigo_verificacion=cod_ver,
+        pasos_ejecutados=pasos,
+        screenshot_base64=captura,
+    )
+
+
 async def _rellenar_formulario_eboleta(
     page: Page,
     monto_total: int,
@@ -2030,13 +2813,19 @@ async def _rellenar_formulario_eboleta(
     glosa: str,
     pasos: list[str],
 ) -> bool:
-    """Completa monto, tipo Exenta/Afecta y detalles opcionales en e-Boleta SII."""
+    """Completa monto, tipo Exenta/Afecta y detalles opcionales en formulario clásico e-Boleta SII."""
     es_exenta = tipo_eboleta == "eboleta_exenta"
     cuerpo_rec, dv_rec = limpiar_rut(rut_receptor) if (rut_receptor or "").strip() else ("", "")
     rut_fmt = f"{int(cuerpo_rec)}-{dv_rec}" if cuerpo_rec and dv_rec else ""
 
     for frame in [page.main_frame, *page.frames]:
         try:
+            is_login_form = await frame.evaluate(
+                "() => Boolean(document.querySelector('#inputRut, #inputPass, input[type=\"password\"]'))"
+            )
+            if is_login_form:
+                continue
+
             # 1) Tipo de documento (Exenta vs Afecta)
             await frame.evaluate(
                 """(esExenta) => {
@@ -2106,7 +2895,6 @@ async def _rellenar_formulario_eboleta(
                     if (montoIn) {
                         return setVal(montoIn, montoStr);
                     }
-                    // Calculadora numérica estilo app e-Boleta
                     const btns = Array.from(document.querySelectorAll('button'));
                     const hasKeypad = ['0','1','2','3','4','5','6','7','8','9'].every(d => btns.some(b => (b.innerText || '').trim() === d));
                     if (hasKeypad) {
@@ -2207,11 +2995,39 @@ async def ejecutar_emision_eboleta_sii(
             rut_emisor=rut_emisor,
             razon_social_emisor=razon_social_emisor,
             destino_nota_credito=False,
+            rut_login=rut_login,
+            clave_tributaria=clave_tributaria,
         )
 
         captcha_nav = await _detectar_captcha_o_bloqueo(page)
         if captcha_nav:
             return make_err("requiere_captcha", captcha_nav, page.url, alertas_sii, None)
+
+        if await _es_login_oauth_eboleta(page):
+            return make_err(
+                "error_autenticacion",
+                f"No se pudo completar la autenticación OAuth en clave.w.sii.cl para emitir e-Boleta (URL: {page.url}).",
+                page.url,
+                alertas_sii,
+                None,
+            )
+
+        if await _es_spa_eboleta_vuetify(page):
+            return await _emitir_en_spa_eboleta(
+                page=page,
+                pasos=pasos,
+                alertas_sii=alertas_sii,
+                timeout_ms=timeout_ms,
+                monto_total=monto_total,
+                tipo_eboleta=tipo_eboleta,
+                rut_receptor=rut_receptor,
+                nombre_receptor=nombre_receptor,
+                glosa=glosa,
+                modo_borrador=modo_borrador,
+                incluir_screenshot=incluir_screenshot,
+                rut_emisor=rut_emisor,
+                razon_social_emisor=razon_social_emisor,
+            )
 
         rellenado = await _rellenar_formulario_eboleta(
             page=page,
@@ -2242,7 +3058,6 @@ async def ejecutar_emision_eboleta_sii(
                 screenshot_base64=captura,
             )
 
-        # Si existe botón de vista previa / validar distinto de emisión definitiva, avanzamos incluso en borrador.
         preview_clicked = await _buscar_y_clicar_en_frames(
             page,
             ["vista previa", "validar y visualizar", "validar", "continuar"],
@@ -2298,7 +3113,6 @@ async def ejecutar_emision_eboleta_sii(
         await page.wait_for_load_state("domcontentloaded")
         await page.wait_for_timeout(1000)
 
-        # Si tras el primer clic aparece modal de confirmación ("Confirmar emisión" / "Aceptar"), confirmarlo.
         _, botones_post, _ = await _inspeccionar_vista_sii(page)
         if any(any(k in b.lower() for k in ("confirmar", "aceptar emisión", "sí, emitir")) for b in botones_post):
             if await _buscar_y_clicar_en_frames(page, ["confirmar", "aceptar emisión", "sí, emitir"], excluir=["cancelar"]):
@@ -2405,6 +3219,8 @@ async def ejecutar_anulacion_eboleta_sii(
             rut_emisor=rut_emisor,
             razon_social_emisor=razon_social_emisor,
             destino_nota_credito=True,
+            rut_login=rut_login,
+            clave_tributaria=clave_tributaria,
         )
 
         captcha_nav = await _detectar_captcha_o_bloqueo(page)
