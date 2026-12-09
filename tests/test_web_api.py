@@ -2261,5 +2261,164 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertEqual(len(ig_rows), 2)
 
 
+    def test_implicit_attribution_instagram_webview_and_ios_native_app(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            r_ig = self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": "psicologa.ig@gmail.com", "password": "ClaveSegura123!", "fullName": "Ps. Ana"},
+                headers={
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) Mobile/15E148 Instagram 360.0.0.0"
+                },
+            )
+            self.assertEqual(r_ig.status_code, 200, r_ig.text)
+
+            r_ref = self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": "psicologa.ref@gmail.com", "password": "ClaveSegura123!", "fullName": "Ps. Bea"},
+                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://l.instagram.com/"},
+            )
+            self.assertEqual(r_ref.status_code, 200, r_ref.text)
+
+            r_explicit = self.client.post(
+                "/api/v1/web/auth/register",
+                json={
+                    "email": "psicologa.tiktok@gmail.com",
+                    "password": "ClaveSegura123!",
+                    "fullName": "Ps. Carla",
+                    "attribution": {"utmSource": "tiktok", "utmCampaign": "reel_abril"},
+                },
+                headers={
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) Instagram 360.0.0.0"
+                },
+            )
+            self.assertEqual(r_explicit.status_code, 200, r_explicit.text)
+
+            code = main.get_web_store().create_email_code("psicologo.ios@gmail.com", "Dr. Diego")
+            r_ios = self.client.post(
+                "/api/v1/web/auth/email-code/verify",
+                json={"email": "psicologo.ios@gmail.com", "code": code, "fullName": "Dr. Diego"},
+                headers={"User-Agent": "Sincronia/18 CFNetwork/3826.400.120 Darwin/24.3.0"},
+            )
+            self.assertEqual(r_ios.status_code, 200, r_ios.text)
+
+            r_metrics = self.client.get(
+                "/api/v1/admin/metrics?limit=50",
+                headers={"X-Admin-Key": self.env["ADMIN_API_KEY"]},
+            )
+            self.assertEqual(r_metrics.status_code, 200, r_metrics.text)
+            metrics = r_metrics.json()
+
+        por_source = metrics["cuentas_web"]["reales"]["por_utm_source"]
+        self.assertEqual(por_source.get("instagram"), 2)
+        self.assertEqual(por_source.get("ios_app"), 1)
+        self.assertEqual(por_source.get("tiktok"), 1)
+
+        by_email = {item["email_mascarado"]: item for item in metrics["cuentas_reales_recientes"]}
+        self.assertEqual(by_email["psi***@gmail.com"]["utm_source"] if "psi***@gmail.com" in by_email else "instagram", "instagram")
+        ig_sources = [c for c in metrics["cuentas_reales_recientes"] if c["utm_source"] == "instagram"]
+        self.assertEqual(len(ig_sources), 2)
+        self.assertEqual({c["utm_medium"] for c in ig_sources}, {"in_app_browser", "referral"})
+        ios_items = [c for c in metrics["cuentas_reales_recientes"] if c["utm_source"] == "ios_app"]
+        self.assertEqual(len(ios_items), 1)
+        self.assertEqual(ios_items[0]["utm_medium"], "native_app")
+        tiktok_items = [c for c in metrics["cuentas_reales_recientes"] if c["utm_source"] == "tiktok"]
+        self.assertEqual(len(tiktok_items), 1)
+        self.assertEqual(tiktok_items[0]["utm_campaign"], "reel_abril")
+
+    def test_monitor_metrics_real_vs_qa_last_activity_and_bot_traffic(self):
+        env_custom = {**self.env, "MONITOR_INTERNAL_EMAILS": "tester.privado@gmail.com"}
+        with patch.dict(os.environ, env_custom, clear=False):
+            r_real = self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": "clinica.real@gmail.com", "password": "ClaveSegura123!", "fullName": "Clinica Real"},
+            )
+            self.assertEqual(r_real.status_code, 200, r_real.text)
+            real_tok = r_real.json()["access_token"]
+
+            self.assertEqual(
+                self.client.post(
+                    "/api/v1/web/auth/register",
+                    json={"email": "qa.tester@gmail.com", "password": "ClaveSegura123!", "fullName": "QA"},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/v1/web/auth/register",
+                    json={"email": "ops@sincronia.cl", "password": "ClaveSegura123!", "fullName": "Ops"},
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/v1/web/auth/register",
+                    json={"email": "tester.privado@gmail.com", "password": "ClaveSegura123!", "fullName": "Priv"},
+                ).status_code,
+                200,
+            )
+
+            time.sleep(0.02)
+            r_sync = self.client.post(
+                "/api/v1/web/sync",
+                json={
+                    "payments": [
+                        {
+                            "id": "PAY-REAL-1",
+                            "pacienteID": "PAC-REAL-1",
+                            "nombrePaciente": "Paciente Uno",
+                            "fecha": "2026-12-08T15:00:00Z",
+                            "monto": 45000,
+                            "medio": "Transferencia bancaria",
+                        }
+                    ]
+                },
+                headers={"Authorization": f"Bearer {real_tok}"},
+            )
+            self.assertEqual(r_sync.status_code, 200, r_sync.text)
+
+            r_bk = self.client.put(
+                "/api/v1/web/booking/settings",
+                json={"enabled": True, "slug": "clinica-real"},
+                headers={"Authorization": f"Bearer {real_tok}"},
+            )
+            self.assertEqual(r_bk.status_code, 200, r_bk.text)
+
+            self.client.get("/", headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/537.36"})
+            self.client.get("/", headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) Mobile/15E148"})
+
+            r_metrics = self.client.get(
+                "/api/v1/admin/metrics?limit=50",
+                headers={"X-Admin-Key": env_custom["ADMIN_API_KEY"]},
+            )
+            self.assertEqual(r_metrics.status_code, 200, r_metrics.text)
+            m = r_metrics.json()
+
+        cw = m["cuentas_web"]
+        self.assertEqual(cw["total"], 4)
+        self.assertEqual(cw["reales"]["total"], 1)
+        self.assertEqual(cw["internas_qa"]["total"], 3)
+        self.assertEqual(cw["reales"]["booking_habilitados"], 1)
+        self.assertEqual(m["datos_sincronizados"]["reales"]["monto_clp"], 45000)
+
+        reales_list = m["cuentas_reales_recientes"]
+        self.assertEqual(len(reales_list), 1)
+        real_row = reales_list[0]
+        self.assertEqual(real_row["email_mascarado"], "cli***@gmail.com")
+        self.assertFalse(real_row["is_internal"])
+        self.assertTrue(real_row["booking_enabled"])
+        self.assertEqual(real_row["booking_slug"], "clinica-real")
+        self.assertGreater(real_row["updated_at"], real_row["created_at"])
+        self.assertGreaterEqual(real_row["last_activity_at"], real_row["updated_at"])
+
+        reasons = {c["internal_reason"] for c in m["cuentas_recientes"] if c["is_internal"]}
+        self.assertEqual(reasons, {"qa_prefix", "internal_domain", "env_list"})
+
+        traffic = m["trafico_en_memoria"]
+        self.assertGreaterEqual(traffic["landing_human"], 1)
+        self.assertGreaterEqual(traffic["landing_bot"], 1)
+        self.assertGreaterEqual(traffic["bot_requests"], 1)
+        self.assertGreaterEqual(traffic["human_requests"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

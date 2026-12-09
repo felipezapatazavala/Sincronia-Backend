@@ -430,7 +430,11 @@ async def _mock_sii_route(route: Route) -> None:
             status=200,
             content_type="text/html; charset=utf-8",
             body="""<!doctype html><html><body>
-            <div>E-Boleta</div>
+            <div class="box_subtitulo"><span>E-Boleta</span></div>
+            <div id="actualizacion" class="modal fade" style="display:none">
+              <input id="MCurrentPass2" type="password" />
+              <input id="MNewPass2" type="password" />
+            </div>
             <h1>Autenticación con Clave Tributaria</h1>
             <label>RUT</label>
             <input id="inputRut" name="rut" type="text" placeholder="Ej: 12345678-9" />

@@ -527,8 +527,59 @@
                 var val = (searchParams.get(k) || "").trim();
                 if (val) urlAttr[k] = val.slice(0, 240);
             });
+            var ua = (navigator.userAgent || "");
+            var refRaw = (document.referrer || "").trim().slice(0, 320);
+
+            function inferImplicitSource() {
+                if (/instagram/i.test(ua)) return { utm_source: "instagram", utm_medium: "in_app_browser" };
+                if (/\b(FBAN|FBAV|FB_IAB|FBIOS)\b/i.test(ua)) return { utm_source: "facebook", utm_medium: "in_app_browser" };
+                if (/(tiktok|bytedancewebview|musical_ly|trill)/i.test(ua)) return { utm_source: "tiktok", utm_medium: "in_app_browser" };
+                if (/whatsapp/i.test(ua)) return { utm_source: "whatsapp", utm_medium: "in_app_browser" };
+                if (/linkedinapp/i.test(ua)) return { utm_source: "linkedin", utm_medium: "in_app_browser" };
+                if (refRaw) {
+                    try {
+                        var host = new URL(refRaw).hostname.toLowerCase().replace(/^www\./, "");
+                        if (host && host !== "appsincronia.cl" && host !== "localhost" && host !== "127.0.0.1" && host.indexOf("sincronia-") !== 0) {
+                            if (host.indexOf("instagram.com") !== -1 || host === "ig.me") return { utm_source: "instagram", utm_medium: "referral" };
+                            if (host.indexOf("facebook.com") !== -1 || host.indexOf("fb.com") !== -1 || host === "fb.me") return { utm_source: "facebook", utm_medium: "referral" };
+                            if (host.indexOf("tiktok.com") !== -1) return { utm_source: "tiktok", utm_medium: "referral" };
+                            if (host.indexOf("youtube.com") !== -1 || host === "youtu.be") return { utm_source: "youtube", utm_medium: "referral" };
+                            if (host.indexOf("google.") !== -1) return { utm_source: "google", utm_medium: "organic" };
+                            return { utm_source: host.slice(0, 80), utm_medium: "referral" };
+                        }
+                    } catch (_) {}
+                }
+                return null;
+            }
+
+            if (urlAttr.fbclid && !urlAttr.utm_source) {
+                var igOrFb = inferImplicitSource();
+                urlAttr.utm_source = (igOrFb && igOrFb.utm_source) || "facebook";
+                if (!urlAttr.utm_medium) urlAttr.utm_medium = (igOrFb && igOrFb.utm_medium) || "social";
+            } else if (urlAttr.gclid && !urlAttr.utm_source) {
+                urlAttr.utm_source = "google";
+                if (!urlAttr.utm_medium) urlAttr.utm_medium = "cpc";
+            } else if (urlAttr.ttclid && !urlAttr.utm_source) {
+                urlAttr.utm_source = "tiktok";
+                if (!urlAttr.utm_medium) urlAttr.utm_medium = "social";
+            }
+
             var hasUrlAttr = Object.keys(urlAttr).length > 0;
             var activeParams = {};
+
+            var storedExisting = null;
+            try {
+                var raw = window.localStorage.getItem(STORAGE_KEY);
+                if (raw) {
+                    var parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === "object") {
+                        var ageMs = parsed.capturedAt ? (Date.now() - Date.parse(parsed.capturedAt)) : 0;
+                        if (!Number.isFinite(ageMs) || ageMs <= 30 * 24 * 60 * 60 * 1000) {
+                            storedExisting = parsed;
+                        }
+                    }
+                }
+            } catch (_) {}
 
             if (hasUrlAttr) {
                 activeParams = urlAttr;
@@ -536,30 +587,34 @@
                     landingPath: window.location.pathname || "/",
                     capturedAt: new Date().toISOString()
                 };
-                if (document.referrer) stored.referrer = document.referrer.slice(0, 320);
+                if (refRaw) stored.referrer = refRaw;
                 Object.keys(urlAttr).forEach(function (k) {
                     stored[CAMEL_MAP[k] || k] = urlAttr[k];
                 });
                 try {
                     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
                 } catch (_) {}
+            } else if (storedExisting && (storedExisting.utmSource || storedExisting.utm_source || storedExisting.utmCampaign || storedExisting.fbclid || storedExisting.gclid || storedExisting.ttclid || storedExisting.ref)) {
+                TRACK_KEYS.forEach(function (k) {
+                    var ck = CAMEL_MAP[k] || k;
+                    var v = (storedExisting[ck] || storedExisting[k] || "").trim();
+                    if (v) activeParams[k] = v;
+                });
             } else {
-                try {
-                    var raw = window.localStorage.getItem(STORAGE_KEY);
-                    if (raw) {
-                        var parsed = JSON.parse(raw);
-                        if (parsed && typeof parsed === "object") {
-                            var ageMs = parsed.capturedAt ? (Date.now() - Date.parse(parsed.capturedAt)) : 0;
-                            if (!Number.isFinite(ageMs) || ageMs <= 30 * 24 * 60 * 60 * 1000) {
-                                TRACK_KEYS.forEach(function (k) {
-                                    var ck = CAMEL_MAP[k] || k;
-                                    var v = (parsed[ck] || parsed[k] || "").trim();
-                                    if (v) activeParams[k] = v;
-                                });
-                            }
-                        }
-                    }
-                } catch (_) {}
+                var implicit = inferImplicitSource();
+                if (implicit) {
+                    activeParams = implicit;
+                    var storedImplicit = {
+                        utmSource: implicit.utm_source,
+                        utmMedium: implicit.utm_medium,
+                        landingPath: window.location.pathname || "/",
+                        capturedAt: new Date().toISOString()
+                    };
+                    if (refRaw) storedImplicit.referrer = refRaw;
+                    try {
+                        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(storedImplicit));
+                    } catch (_) {}
+                }
             }
 
             if (Object.keys(activeParams).length === 0) return;

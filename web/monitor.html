@@ -182,6 +182,10 @@
       </div>
       <div id="controls" class="row hidden">
         <span id="db-pill" class="pill">DB: —</span>
+        <label class="pill on" style="cursor:pointer;" title="Oculta cuentas QA, demo, test y REVIEW_PRO_EMAILS">
+          <input id="toggle-real-only" type="checkbox" checked style="width:auto;min-width:0;padding:0;margin:0;accent-color:#14b8a6;" />
+          Solo reales
+        </label>
         <button id="btn-refresh">Actualizar ahora</button>
         <button id="btn-logout" class="secondary">Salir</button>
       </div>
@@ -237,18 +241,18 @@
       </div>
 
       <div class="card">
-        <h2>Últimas Cuentas Sincronía (iOS 1.1, Web y Android)</h2>
-        <div class="sub" style="margin-bottom:10px;">Correos y RUT enmascarados por privacidad. Nunca se muestran fichas clínicas ni claves.</div>
+        <h2>Últimas Cuentas Sincronía (iOS, Web y Android)</h2>
+        <div id="accounts-subtitle" class="sub" style="margin-bottom:10px;">Correos y RUT enmascarados por privacidad. Nunca se muestran fichas clínicas ni claves.</div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Cuenta</th>
                 <th>Acceso</th>
-                <th>Campaña / UTM</th>
+                <th>Campaña / Origen</th>
                 <th>Plan / Origen</th>
-                <th>RUT SII</th>
-                <th>Pacientes · Citas · Pagos · PDFs</th>
+                <th>RUT · Config</th>
+                <th>Datos · Montos</th>
                 <th>Creada (Chile)</th>
                 <th>Última actividad (Chile)</th>
               </tr>
@@ -405,11 +409,18 @@
       return span;
     }
 
+    let lastMetricsData = null;
+
+    function fmtClp(val) {
+      return "$" + Number(val || 0).toLocaleString("es-CL");
+    }
+
     function sourceLabel(src) {
       switch (src) {
         case "apple_iap": return "App Store";
         case "mercadopago": return "Mercado Pago";
         case "google_play": return "Google Play";
+        case "trial": return "Trial 30d";
         case "promo": return "Promo";
         case "review_demo": return "Review Demo";
         default: return src || "Free";
@@ -427,11 +438,18 @@
     }
 
     function renderMetrics(data) {
-      const cw = data.cuentas_web || {};
+      lastMetricsData = data;
+      const realOnlyToggle = document.getElementById("toggle-real-only");
+      const realOnly = realOnlyToggle ? realOnlyToggle.checked : true;
+
+      const cwAll = data.cuentas_web || {};
+      const cw = (realOnly && cwAll.reales) ? cwAll.reales : cwAll;
+      const qa = cwAll.internas_qa || {};
       const planes = cw.planes || {};
       const orig = planes.pro_por_origen || {};
       const met = cw.metodos_acceso || {};
-      const ds = data.datos_sincronizados || {};
+      const dsAll = data.datos_sincronizados || {};
+      const ds = (realOnly && dsAll.reales) ? dsAll.reales : dsAll;
       const d = data.dispositivos || {};
       const b = data.boletas_bhe || {};
       const tm = data.trafico_en_memoria || {};
@@ -444,26 +462,31 @@
 
       document.getElementById("kpi-accounts-total").textContent = String(cw.total ?? 0);
       document.getElementById("kpi-accounts-foot").textContent =
-        "Nuevas hoy: " + (cw.nuevas_hoy ?? 0) + " · 24h: " + (cw.nuevas_24h ?? 0) + " · 7d: " + (cw.nuevas_7d ?? 0);
+        "Nuevas hoy: " + (cw.nuevas_hoy ?? 0) + " · 24h: " + (cw.nuevas_24h ?? 0) + " · 7d: " + (cw.nuevas_7d ?? 0) +
+        (realOnly ? (" · (Ocultas QA: " + (qa.total ?? 0) + ")") : "");
       document.getElementById("kpi-accounts-active").textContent =
-        "Activas hoy: " + (cw.activas_hoy ?? 0) + " · 24h: " + (cw.activas_24h ?? 0) + " · Con datos: " + (cw.con_datos_sincronizados ?? 0);
+        "Activas hoy: " + (cw.activas_hoy ?? 0) + " · 24h: " + (cw.activas_24h ?? 0) + " · 7d: " + (cw.activas_7d ?? 0) +
+        " · Con datos: " + (cw.con_datos_sincronizados ?? 0);
 
+      const pagadas = planes.pro_pagadas ?? ((orig.apple_iap ?? 0) + (orig.mercadopago ?? 0) + (orig.google_play ?? 0));
+      const trials = planes.pro_trial ?? (orig.trial ?? 0);
+      const promos = planes.pro_promo ?? (orig.promo ?? 0);
       document.getElementById("kpi-pro-total").textContent = String(planes.pro_activas ?? 0);
       document.getElementById("kpi-pro-sources").textContent =
-        "App Store: " + (orig.apple_iap ?? 0) +
-        " · MP: " + (orig.mercadopago ?? 0) +
-        " · Play: " + (orig.google_play ?? 0) +
-        " · Promo: " + (orig.promo ?? 0);
+        "Pagadas: " + pagadas + " (AS " + (orig.apple_iap ?? 0) + " · MP " + (orig.mercadopago ?? 0) + " · GP " + (orig.google_play ?? 0) + ")" +
+        " · Trial 30d: " + trials + " · Promo: " + promos;
       document.getElementById("kpi-pro-free").textContent =
         "Free: " + (planes.free ?? 0) +
-        " · PRO expiradas: " + (planes.pro_expiradas ?? 0) +
-        " · Review: " + (orig.review_demo ?? 0);
+        " · PRO exp: " + (planes.pro_expiradas ?? 0) +
+        " · Booking ON: " + (cw.booking_habilitados ?? 0) +
+        " · GCal: " + (cw.google_calendar_conectados ?? 0);
 
       document.getElementById("kpi-sync-patients").textContent = (ds.pacientes ?? 0) + " pac.";
       document.getElementById("kpi-sync-foot").textContent =
-        "Citas: " + (ds.citas ?? 0) + " · Bloqueos: " + (ds.bloqueos ?? 0) + " · Pagos: " + (ds.pagos ?? 0);
+        "Citas: " + (ds.citas ?? 0) + " · Pagos: " + (ds.pagos ?? 0) + " (" + fmtClp(ds.monto_clp ?? 0) + ")";
       document.getElementById("kpi-sync-bhe").textContent =
-        "Con folio: " + (ds.boletas_con_folio ?? 0) + " · PDFs BHE: " + (ds.boletas_con_pdf ?? 0) + " · RUT SII: " + (cw.con_rut_sii ?? 0);
+        "Folio BHE: " + (ds.boletas_con_folio ?? 0) + " · PDFs: " + (ds.boletas_con_pdf ?? 0) +
+        " · Reservas web: " + (ds.reservas_publicas ?? 0) + " · RUT SII: " + (cw.con_rut_sii ?? 0);
 
       document.getElementById("kpi-bhe-today").textContent = String(b.emitidas_hoy ?? 0);
       document.getElementById("kpi-bhe-foot").textContent =
@@ -476,9 +499,11 @@
         "Cuota Web mes: " + (cwUso.emitidas ?? 0) + " em / " + (cwUso.anuladas ?? 0) + " an" +
         " · iOS local: " + (ciUso.emitidas ?? 0) + " em";
 
+      const hasHumanSplit = typeof tm.human_requests === "number";
       document.getElementById("traffic-uptime").textContent =
         "Uptime: " + fmtUptime(tm.uptime_seconds) +
-        " · Requests: " + (tm.total_requests ?? 0) +
+        " · Humanos: " + (hasHumanSplit ? tm.human_requests : (tm.total_requests ?? 0)) +
+        (hasHumanSplit ? (" · Bots: " + (tm.bot_requests ?? 0)) : "") +
         " · 4xx: " + (tm.errors_4xx ?? 0) +
         " · 5xx: " + (tm.errors_5xx ?? 0);
 
@@ -490,15 +515,15 @@
         pill("BHE Web: " + (cat.web_bhe ?? 0), (cat.web_bhe ?? 0) > 0 ? "on" : ""),
         pill("Billing Web: " + (cat.web_billing ?? 0)),
         pill("BHE/Sesión iOS: " + (cat.bhe_ios ?? 0)),
-        pill("App Web /app/: " + (cat.app_web ?? 0)),
-        pill("Landing: " + (cat.landing ?? 0))
+        pill("App Web /app/: " + (tm.app_web_human ?? cat.app_web ?? 0)),
+        pill("Landing humanos: " + (tm.landing_human ?? cat.landing ?? 0) + (typeof tm.landing_bot === "number" ? (" (bots " + tm.landing_bot + ")") : ""))
       );
 
       document.getElementById("auth-methods-line").textContent =
         "Google: " + (met.google ?? 0) +
         " · Clave: " + (met.password ?? 0) +
         " · Solo OTP: " + (met.solo_otp ?? 0) +
-        " · Códigos OTP activos: " + (data.otp_pendientes ?? 0);
+        " · OTP vigentes: " + (data.otp_pendientes ?? 0);
 
       const cfgBox = document.getElementById("config-pills");
       cfgBox.replaceChildren(
@@ -513,15 +538,30 @@
         pill("Retención SII: " + ((Number(cfg.tasa_retencion_vigente || 0) * 100).toFixed(2)) + "%", "on")
       );
 
+      const accSub = document.getElementById("accounts-subtitle");
+      if (accSub) {
+        accSub.textContent =
+          (realOnly ? "Mostrando solo cuentas reales (ocultas " + (qa.total ?? 0) + " QA/demo). " : "Mostrando todas las cuentas (reales + QA/demo). ") +
+          "Correos y RUT enmascarados por privacidad.";
+      }
+
       const accBody = document.getElementById("accounts-body");
       accBody.replaceChildren();
-      const accounts = data.cuentas_recientes || [];
+      const allAccounts = data.cuentas_recientes || [];
+      const realAccounts = data.cuentas_reales_recientes || allAccounts.filter((a) => !a.is_internal);
+      const accounts = realOnly ? realAccounts : allAccounts;
       if (accounts.length === 0) {
-        emptyRow(accBody, 8, "Aún no hay Cuentas Sincronía registradas.");
+        emptyRow(accBody, 8, realOnly ? "Aún no hay Cuentas Sincronía reales registradas." : "Aún no hay Cuentas Sincronía registradas.");
       } else {
         for (const acc of accounts) {
           const tr = document.createElement("tr");
-          tr.appendChild(cell(acc.email_mascarado || acc.user_id || "—"));
+          const tdEmail = document.createElement("td");
+          tdEmail.textContent = acc.email_mascarado || acc.user_id || "—";
+          if (acc.is_internal) {
+            tdEmail.appendChild(document.createTextNode(" "));
+            tdEmail.appendChild(badge("QA", "amber"));
+          }
+          tr.appendChild(tdEmail);
 
           const tdMet = document.createElement("td");
           for (const m of (acc.metodos_acceso || [])) {
@@ -535,7 +575,8 @@
           const utmMed = String(acc.utm_medium || "").trim();
           if (utmSrc || utmCmp || utmMed) {
             const parts = [utmSrc, utmMed, utmCmp].filter(Boolean);
-            tdUtm.appendChild(badge(parts.join(" · "), utmSrc.toLowerCase().includes("insta") ? "pro" : "sky"));
+            const low = utmSrc.toLowerCase();
+            tdUtm.appendChild(badge(parts.join(" · "), (low.includes("insta") || low.includes("ios")) ? "pro" : "sky"));
           } else {
             tdUtm.appendChild(badge("Directo", "free"));
           }
@@ -543,20 +584,32 @@
 
           const tdPlan = document.createElement("td");
           const isPro = acc.plan === "pro";
-          tdPlan.appendChild(badge(isPro ? ("PRO · " + sourceLabel(acc.plan_source)) : "FREE", isPro ? "pro" : "free"));
+          const planVariant = !isPro ? "free" : (acc.plan_source === "trial" ? "sky" : (acc.plan_source === "review_demo" ? "amber" : "pro"));
+          tdPlan.appendChild(badge(isPro ? ("PRO · " + sourceLabel(acc.plan_source)) : "FREE", planVariant));
           tr.appendChild(tdPlan);
 
-          tr.appendChild(cell(acc.rut_configurado ? (acc.rut_mascarado || "Sí") : "No"));
+          const tdCfg = document.createElement("td");
+          tdCfg.appendChild(document.createTextNode(acc.rut_configurado ? (acc.rut_mascarado || "Sí") : "No"));
+          if (acc.booking_enabled) {
+            tdCfg.appendChild(document.createTextNode(" "));
+            tdCfg.appendChild(badge("Sitio ON", "pro"));
+          }
+          if (acc.google_connected) {
+            tdCfg.appendChild(document.createTextNode(" "));
+            tdCfg.appendChild(badge(acc.google_error ? "GCal!" : "GCal", acc.google_error ? "rev" : "sky"));
+          }
+          tr.appendChild(tdCfg);
+
           tr.appendChild(
             cell(
               (acc.pacientes_count ?? 0) + " pac · " +
               (acc.citas_count ?? 0) + " citas · " +
-              (acc.pagos_count ?? 0) + " pagos · " +
-              (acc.pdfs_count ?? 0) + " PDFs"
+              (acc.pagos_count ?? 0) + " pagos (" + fmtClp(acc.monto_clp ?? 0) + ")" +
+              ((acc.reservas_publicas_count ?? 0) > 0 ? (" · " + acc.reservas_publicas_count + " res") : "")
             )
           );
           tr.appendChild(cell(fmtTs(acc.created_at)));
-          tr.appendChild(cell(fmtTs(acc.updated_at)));
+          tr.appendChild(cell(fmtTs(acc.last_activity_at || acc.updated_at)));
           accBody.appendChild(tr);
         }
       }
@@ -661,7 +714,7 @@
       const errBox = document.getElementById("auth-error");
       try {
         const [metricsResp, promosResp] = await Promise.all([
-          fetch("/api/v1/admin/metrics?limit=30", { headers: { "X-Admin-Key": key } }),
+          fetch("/api/v1/admin/metrics?limit=100", { headers: { "X-Admin-Key": key } }),
           fetch("/api/v1/web/admin/promos", { headers: { "X-Admin-Key": key } }),
         ]);
         if (metricsResp.status === 401 || metricsResp.status === 403) {
@@ -701,6 +754,12 @@
       if (ev.key === "Enter") document.getElementById("btn-login").click();
     });
     document.getElementById("btn-refresh").addEventListener("click", loadAll);
+    const toggleRealEl = document.getElementById("toggle-real-only");
+    if (toggleRealEl) {
+      toggleRealEl.addEventListener("change", () => {
+        if (lastMetricsData) renderMetrics(lastMetricsData);
+      });
+    }
     document.getElementById("btn-logout").addEventListener("click", () => {
       sessionStorage.removeItem(STORAGE_KEY);
       document.getElementById("dashboard").classList.add("hidden");

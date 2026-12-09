@@ -4,6 +4,7 @@ import hmac
 import json
 import mimetypes
 import os
+import re
 import sys
 import threading
 import time
@@ -145,6 +146,16 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
         return default
 
 
+_BOT_UA_RE = re.compile(
+    r"(?:bot|crawler|spider|slurp|mediapartners|facebookexternalhit|meta-externalagent|"
+    r"whatsapp|telegrambot|slackbot|twitterbot|linkedinbot|discordbot|"
+    r"python-requests|python-httpx|httpx|aiohttp|curl/|wget/|go-http-client|"
+    r"headlesschrome|playwright|puppeteer|lighthouse|gtmetrix|pingdom|uptimerobot|"
+    r"iphone os 13_2_3)",
+    re.IGNORECASE,
+)
+
+
 class _RuntimeTrafficStats:
     """Contadores en memoria de tráfico HTTP y actividad API reciente (sin IPs ni payloads)."""
 
@@ -157,10 +168,19 @@ class _RuntimeTrafficStats:
         with self._lock:
             self.started_at = time.time()
             self.total_requests = 0
+            self.human_requests = 0
+            self.bot_requests = 0
             self.errors_4xx = 0
             self.errors_5xx = 0
             self.categories: Counter[str] = Counter()
+            self.human_categories: Counter[str] = Counter()
+            self.bot_categories: Counter[str] = Counter()
             self.recent_events: deque[dict] = deque(maxlen=self._max_events)
+
+    @staticmethod
+    def _is_bot_ua(user_agent: str) -> bool:
+        ua = (user_agent or "").strip()
+        return bool(ua and _BOT_UA_RE.search(ua))
 
     @staticmethod
     def _classify_path(path: str) -> str:
@@ -182,12 +202,26 @@ class _RuntimeTrafficStats:
             return "landing"
         return "otros"
 
-    def record(self, method: str, path: str, status_code: int, duration_ms: float) -> None:
+    def record(
+        self,
+        method: str,
+        path: str,
+        status_code: int,
+        duration_ms: float,
+        user_agent: str = "",
+    ) -> None:
         category = self._classify_path(path)
+        is_bot = self._is_bot_ua(user_agent)
         is_tracked_api = path.startswith(("/api/v1/web/", "/api/v1/auth/", "/api/v1/bhe", "/api/v1/apple/"))
         with self._lock:
             self.total_requests += 1
             self.categories[category] += 1
+            if is_bot:
+                self.bot_requests += 1
+                self.bot_categories[category] += 1
+            else:
+                self.human_requests += 1
+                self.human_categories[category] += 1
             if 400 <= status_code < 500:
                 self.errors_4xx += 1
             elif status_code >= 500:
@@ -210,6 +244,12 @@ class _RuntimeTrafficStats:
                 "started_at": self.started_at,
                 "uptime_seconds": max(0, int(now - self.started_at)),
                 "total_requests": self.total_requests,
+                "human_requests": self.human_requests,
+                "bot_requests": self.bot_requests,
+                "landing_human": self.human_categories["landing"],
+                "landing_bot": self.bot_categories["landing"],
+                "app_web_human": self.human_categories["app_web"],
+                "app_web_bot": self.bot_categories["app_web"],
                 "errors_4xx": self.errors_4xx,
                 "errors_5xx": self.errors_5xx,
                 "por_categoria": {
@@ -287,14 +327,15 @@ async def _security_headers_middleware(request: Request, call_next):
     t0 = time.perf_counter()
     raw_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0]
     host = raw_host.split(":")[0].strip().lower()
+    user_agent = request.headers.get("user-agent", "")
     if request.method in ("GET", "HEAD") and host == "www.appsincronia.cl" and request.url.path != "/health":
         target = f"https://appsincronia.cl{request.url.path}"
         if request.url.query:
             target = f"{target}?{request.url.query}"
-        _TRAFFIC_STATS.record(request.method, request.url.path, 301, (time.perf_counter() - t0) * 1000.0)
+        _TRAFFIC_STATS.record(request.method, request.url.path, 301, (time.perf_counter() - t0) * 1000.0, user_agent)
         return RedirectResponse(url=target, status_code=301)
     response = await call_next(request)
-    _TRAFFIC_STATS.record(request.method, request.url.path, response.status_code, (time.perf_counter() - t0) * 1000.0)
+    _TRAFFIC_STATS.record(request.method, request.url.path, response.status_code, (time.perf_counter() - t0) * 1000.0, user_agent)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")

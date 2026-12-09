@@ -7,7 +7,7 @@ import os
 import re
 import time
 import unicodedata
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
@@ -151,6 +151,99 @@ _PRESTACION_MAP = [
     ("dentist", "ODONTOLOGÍA"),
     ("medic", "MEDICINA GENERAL"),
 ]
+
+
+_INTERNAL_HOSTS = {"appsincronia.cl", "www.appsincronia.cl", "localhost", "127.0.0.1"}
+
+_UA_SOURCE_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (re.compile(r"\bsincronia/\d", re.IGNORECASE), "ios_app", "native_app"),
+    (re.compile(r"\binstagram\b", re.IGNORECASE), "instagram", "in_app_browser"),
+    (re.compile(r"\b(?:fban|fbav|fb_iab|facebook)\b", re.IGNORECASE), "facebook", "in_app_browser"),
+    (re.compile(r"\b(?:tiktok|musical_ly|bytedancewebview)\b", re.IGNORECASE), "tiktok", "in_app_browser"),
+    (re.compile(r"\bwhatsapp\b", re.IGNORECASE), "whatsapp", "messaging"),
+    (re.compile(r"\blinkedinapp\b", re.IGNORECASE), "linkedin", "in_app_browser"),
+)
+
+_REFERRER_HOST_SOURCES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("instagram.com", "instagr.am"), "instagram"),
+    (("facebook.com", "fb.com", "fb.me", "messenger.com"), "facebook"),
+    (("tiktok.com",), "tiktok"),
+    (("whatsapp.com", "wa.me"), "whatsapp"),
+    (("linkedin.com", "lnkd.in"), "linkedin"),
+    (("youtube.com", "youtu.be"), "youtube"),
+    (("google.",), "google"),
+    (("bing.com",), "bing"),
+    (("chatgpt.com", "chat.openai.com"), "chatgpt"),
+)
+
+
+def _infer_source_from_referrer_url(raw_url: str) -> tuple[str, str]:
+    clean = str(raw_url or "").strip()
+    if not clean:
+        return "", ""
+    try:
+        host = (urlparse(clean).hostname or "").strip().lower()
+    except Exception:
+        return "", ""
+    if not host or host in _INTERNAL_HOSTS:
+        return "", ""
+    if host.startswith("www."):
+        host = host[4:]
+    for patterns, source_name in _REFERRER_HOST_SOURCES:
+        for pat in patterns:
+            if pat.endswith("."):
+                if host.startswith(pat) or f".{pat}" in host:
+                    return source_name, clean
+            elif host == pat or host.endswith(f".{pat}"):
+                return source_name, clean
+    return host, clean
+
+
+def _enrich_attribution_from_request(
+    attr_data: Optional[dict[str, Any]],
+    request: Request,
+) -> Optional[dict[str, Any]]:
+    data: dict[str, Any] = dict(attr_data or {})
+    ua = str(request.headers.get("user-agent") or "").strip()
+    http_referer = str(request.headers.get("referer") or "").strip()
+
+    if not str(data.get("referrer") or "").strip() and http_referer:
+        ref_source, safe_ref = _infer_source_from_referrer_url(http_referer)
+        if safe_ref:
+            data["referrer"] = safe_ref[:320]
+        elif not str(data.get("utmSource") or "").strip() and ref_source:
+            data["utmSource"] = ref_source[:160]
+
+    if not str(data.get("utmSource") or "").strip():
+        if str(data.get("fbclid") or "").strip():
+            data["utmSource"] = "facebook"
+            data.setdefault("utmMedium", "cpc")
+        elif str(data.get("ttclid") or "").strip():
+            data["utmSource"] = "tiktok"
+            data.setdefault("utmMedium", "cpc")
+        elif str(data.get("gclid") or "").strip():
+            data["utmSource"] = "google"
+            data.setdefault("utmMedium", "cpc")
+        else:
+            for pattern, src, med in _UA_SOURCE_PATTERNS:
+                if pattern.search(ua):
+                    data["utmSource"] = src
+                    if not str(data.get("utmMedium") or "").strip():
+                        data["utmMedium"] = med
+                    break
+
+    if not str(data.get("utmSource") or "").strip():
+        ref_source, _ = _infer_source_from_referrer_url(str(data.get("referrer") or ""))
+        if ref_source:
+            data["utmSource"] = ref_source[:160]
+            if not str(data.get("utmMedium") or "").strip():
+                data["utmMedium"] = "referral"
+
+    if data and not str(data.get("capturedAt") or "").strip():
+        data["capturedAt"] = datetime.now(timezone.utc).isoformat()
+
+    cleaned = {k: v for k, v in data.items() if v is not None and str(v).strip() != ""}
+    return cleaned or None
 
 
 class AttributionPayload(BaseModel):
@@ -794,7 +887,8 @@ def build_web_router(
         full_name = limpiar_y_validar_texto_linea(req.fullName, "fullName")
 
         web_store = get_web_store()
-        attr_data = req.attribution.model_dump(exclude_none=True) if req.attribution else None
+        attr_raw = req.attribution.model_dump(exclude_none=True) if req.attribution else None
+        attr_data = _enrich_attribution_from_request(attr_raw, request)
         account = web_store.register_email_account(
             email_clean,
             req.password,
@@ -862,7 +956,8 @@ def build_web_router(
         sub = str(info.get("sub") or "").strip()
         if not email or not sub:
             raise HTTPException(status_code=401, detail="No se pudo obtener el correo verificado desde Google.")
-        attr_data = req.attribution.model_dump(exclude_none=True) if req.attribution else None
+        attr_raw = req.attribution.model_dump(exclude_none=True) if req.attribution else None
+        attr_data = _enrich_attribution_from_request(attr_raw, request)
         account = get_web_store().upsert_google_account(
             email=email,
             google_sub=sub,
@@ -927,7 +1022,8 @@ def build_web_router(
         full_name = limpiar_y_validar_texto_linea(req.fullName, "fullName")
 
         web_store = get_web_store()
-        attr_data = req.attribution.model_dump(exclude_none=True) if req.attribution else None
+        attr_raw = req.attribution.model_dump(exclude_none=True) if req.attribution else None
+        attr_data = _enrich_attribution_from_request(attr_raw, request)
         try:
             account = web_store.verify_email_code(
                 email_clean,

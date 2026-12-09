@@ -83,6 +83,66 @@ def mascarar_email(email: str) -> str:
     prefix_len = 1 if len(local) <= 2 else 3
     return f"{local[:prefix_len]}***@{domain}"
 
+
+_INTERNAL_MONITOR_DOMAINS = {
+    "sincronia.cl",
+    "consulta360.cl",
+    "appsincronia.cl",
+    "example.com",
+    "example.org",
+    "example.net",
+}
+_INTERNAL_MONITOR_LOCAL_PREFIXES = (
+    "qa.",
+    "qa-",
+    "qa_",
+    "test.",
+    "test-",
+    "test_",
+    "testing.",
+    "testing-",
+    "demo.",
+    "demo-",
+    "review.",
+    "review-",
+    "sandbox.",
+    "staging.",
+)
+_INTERNAL_MONITOR_LOCAL_EXACT = {
+    "qa",
+    "test",
+    "testing",
+    "demo",
+    "review",
+    "reviewer",
+    "apple.review",
+    "applereview",
+}
+
+
+def _env_email_set(var_name: str) -> set[str]:
+    raw = os.getenv(var_name, "")
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def _classify_internal_account(email: str, plan_source: str = "") -> tuple[bool, str]:
+    """Distingue cuentas QA/demo/internas de cuentas clínicas reales sin exponer PII."""
+    clean_email = (email or "").strip().lower()
+    src = (plan_source or "").strip().lower()
+    if src == "review_demo":
+        return True, "review_demo"
+    if clean_email:
+        internal_env = _env_email_set("MONITOR_INTERNAL_EMAILS") | _env_email_set("REVIEW_PRO_EMAILS")
+        if clean_email in internal_env:
+            return True, "env_list"
+        if "@" in clean_email:
+            local, domain = clean_email.split("@", 1)
+            if domain in _INTERNAL_MONITOR_DOMAINS or domain.endswith((".local", ".test", ".invalid")):
+                return True, "internal_domain"
+            if local in _INTERNAL_MONITOR_LOCAL_EXACT or local.startswith(_INTERNAL_MONITOR_LOCAL_PREFIXES):
+                return True, "qa_prefix"
+    return False, ""
+
 DEFAULT_GLOSAS_BOLETA = {
     "prestacionPersonalizada": "",
     "plantillaPresencial": "1x SESIÓN DE {prestacion} (PRESENCIAL) {profesional} RUT {rut} ({fecha})",
@@ -1597,9 +1657,18 @@ class WebStore:
             )
             if rut_sii:
                 self._reconcile_rut_trial_and_promo_tx(conn, user_id=user_id, rut_sii=rut_sii, now=now)
+            self._touch_account_activity_tx(conn, user_id, now)
             return {"profesional": cur_prof, "glosasBoleta": cur_glosas, "plantillasMensajes": cur_tpls}
 
     # --- Helpers compartidos de Tombstones y Sincronización ---
+    def _touch_account_activity_tx(self, conn: Any, user_id: str, now: float) -> None:
+        """Actualiza web_accounts.updated_at como marca de última actividad clínica en la cuenta."""
+        self._exec(
+            conn,
+            "UPDATE web_accounts SET updated_at = ? WHERE user_id = ? AND COALESCE(updated_at, 0) < ?",
+            (now, user_id, now),
+        )
+
     def _clear_tombstone_tx(self, conn: Any, user_id: str, entity_type: str, entity_id: str) -> None:
         self._exec(
             conn,
@@ -1622,6 +1691,7 @@ class WebStore:
             """,
             (user_id, entity_type, entity_id, deleted_at),
         )
+        self._touch_account_activity_tx(conn, user_id, deleted_at)
 
     def _delete_entity_tx(
         self,
@@ -1752,6 +1822,7 @@ class WebStore:
             ),
         )
         self._clear_tombstone_tx(conn, user_id, "patient", pid)
+        self._touch_account_activity_tx(conn, user_id, now)
         saved = self._fetchone(conn, "SELECT * FROM web_patients WHERE user_id = ? AND id = ?", (user_id, pid))
         assert saved is not None
         return self._row_to_patient(saved)
@@ -2275,6 +2346,7 @@ class WebStore:
             ),
         )
         self._clear_tombstone_tx(conn, user_id, "appointment", aid)
+        self._touch_account_activity_tx(conn, user_id, now)
         saved = self._fetchone(conn, "SELECT * FROM web_appointments WHERE user_id = ? AND id = ?", (user_id, aid))
         assert saved is not None
         return self._row_to_appointment(saved)
@@ -2398,7 +2470,9 @@ class WebStore:
     def upsert_block(self, user_id: str, data: dict[str, Any], block_id: Optional[str] = None) -> dict[str, Any]:
         now = time.time()
         with self._tx() as conn:
-            return self._upsert_block_tx(conn, user_id, data, block_id, now)
+            block = self._upsert_block_tx(conn, user_id, data, block_id, now)
+            self._touch_account_activity_tx(conn, user_id, now)
+            return block
 
     def delete_block(self, user_id: str, block_id: str) -> bool:
         now = time.time()
@@ -2562,6 +2636,7 @@ class WebStore:
             ),
         )
         self._clear_tombstone_tx(conn, user_id, "payment", pay_id)
+        self._touch_account_activity_tx(conn, user_id, now)
         saved = self._fetchone(conn, "SELECT * FROM web_payments WHERE user_id = ? AND id = ?", (user_id, pay_id))
         assert saved is not None
         return self._row_to_payment(saved)
@@ -2976,6 +3051,7 @@ class WebStore:
             appts_out = sorted([self._row_to_appointment(r) for r in appts_rows.values()], key=lambda x: x["fecha"], reverse=True)
             blocks_out = sorted([self._row_to_block(r) for r in blocks_rows.values()], key=lambda x: x["fechaInicio"], reverse=True)
             payments_out = sorted([self._row_to_payment(r) for r in payments_rows.values()], key=lambda x: x["fecha"], reverse=True)
+            self._touch_account_activity_tx(conn, user_id, now)
 
             return {
                 "serverTime": now,
@@ -3587,10 +3663,122 @@ class WebStore:
         with self._tx() as conn:
             return self._list_external_calendar_events_tx(conn, user_id, source)
 
+    @staticmethod
+    def _empty_account_segment() -> dict[str, Any]:
+        return {
+            "total": 0,
+            "nuevas_hoy": 0,
+            "nuevas_24h": 0,
+            "nuevas_7d": 0,
+            "activas_hoy": 0,
+            "activas_24h": 0,
+            "activas_7d": 0,
+            "con_rut_sii": 0,
+            "con_datos_sincronizados": 0,
+            "booking_habilitados": 0,
+            "google_calendar_conectados": 0,
+            "google_calendar_con_error": 0,
+            "metodos_acceso": {"google": 0, "password": 0, "solo_otp": 0},
+            "planes": {
+                "pro_activas": 0,
+                "pro_pagadas": 0,
+                "pro_trial": 0,
+                "pro_promo": 0,
+                "pro_expiradas": 0,
+                "free": 0,
+                "pro_por_origen": {
+                    "apple_iap": 0,
+                    "mercadopago": 0,
+                    "google_play": 0,
+                    "trial": 0,
+                    "promo": 0,
+                    "review_demo": 0,
+                },
+            },
+            "por_utm_source": {},
+            "por_utm_campaign": {},
+        }
+
+    @staticmethod
+    def _accumulate_account_segment(
+        seg: dict[str, Any],
+        *,
+        created_at: float,
+        last_activity_at: float,
+        start_today: float,
+        last_24h: float,
+        last_7d: float,
+        has_google: bool,
+        has_password: bool,
+        has_rut: bool,
+        has_data: bool,
+        booking_enabled: bool,
+        google_connected: bool,
+        google_has_error: bool,
+        raw_plan: str,
+        is_pro: bool,
+        plan_source: str,
+        utm_src: str,
+        utm_cmp: str,
+    ) -> None:
+        seg["total"] += 1
+        if created_at >= start_today:
+            seg["nuevas_hoy"] += 1
+        if created_at >= last_24h:
+            seg["nuevas_24h"] += 1
+        if created_at >= last_7d:
+            seg["nuevas_7d"] += 1
+        if last_activity_at >= start_today:
+            seg["activas_hoy"] += 1
+        if last_activity_at >= last_24h:
+            seg["activas_24h"] += 1
+        if last_activity_at >= last_7d:
+            seg["activas_7d"] += 1
+        if has_rut:
+            seg["con_rut_sii"] += 1
+        if has_data:
+            seg["con_datos_sincronizados"] += 1
+        if booking_enabled:
+            seg["booking_habilitados"] += 1
+        if google_connected:
+            seg["google_calendar_conectados"] += 1
+            if google_has_error:
+                seg["google_calendar_con_error"] += 1
+
+        met = seg["metodos_acceso"]
+        if has_google:
+            met["google"] += 1
+        if has_password:
+            met["password"] += 1
+        if not has_google and not has_password:
+            met["solo_otp"] += 1
+
+        planes = seg["planes"]
+        orig = planes["pro_por_origen"]
+        if is_pro:
+            planes["pro_activas"] += 1
+            orig[plan_source] = orig.get(plan_source, 0) + 1
+            if plan_source in ("apple_iap", "mercadopago", "google_play"):
+                planes["pro_pagadas"] += 1
+            elif plan_source == "trial":
+                planes["pro_trial"] += 1
+            elif plan_source == "promo":
+                planes["pro_promo"] += 1
+        else:
+            if raw_plan == "pro":
+                planes["pro_expiradas"] += 1
+            planes["free"] += 1
+
+        utm_map = seg["por_utm_source"]
+        utm_map[utm_src] = utm_map.get(utm_src, 0) + 1
+        if utm_cmp:
+            cmp_map = seg["por_utm_campaign"]
+            cmp_map[utm_cmp] = cmp_map.get(utm_cmp, 0) + 1
+
     def get_admin_metrics(self, now_ts: Optional[float] = None, recent_limit: int = 30) -> dict[str, Any]:
         """Retorna métricas agregadas y enmascaradas de Cuenta Sincronía y datos sincronizados."""
         now = now_ts if now_ts is not None else time.time()
-        limit = max(1, min(int(recent_limit), 100))
+        limit = max(1, min(int(recent_limit), 200))
         start_today = inicio_dia_chile(now)
         last_24h = now - 86400
         last_7d = now - (7 * 86400)
@@ -3610,33 +3798,68 @@ class WebStore:
             )
             profile_rows = self._fetchall(
                 conn,
-                "SELECT user_id, rut_sii FROM web_profiles",
+                "SELECT user_id, rut_sii, updated_at FROM web_profiles",
             )
             patient_rows = self._fetchall(
                 conn,
                 """
                 SELECT user_id,
                        COUNT(*) AS cnt,
-                       SUM(CASE WHEN es_activo = 1 THEN 1 ELSE 0 END) AS active_cnt
+                       SUM(CASE WHEN es_activo = 1 THEN 1 ELSE 0 END) AS active_cnt,
+                       COALESCE(MAX(updated_at), 0) AS max_updated
                 FROM web_patients
                 GROUP BY user_id
                 """,
             )
             appt_rows = self._fetchall(
                 conn,
-                "SELECT user_id, COUNT(*) AS cnt FROM web_appointments GROUP BY user_id",
+                """
+                SELECT user_id,
+                       COUNT(*) AS cnt,
+                       COALESCE(MAX(updated_at), 0) AS max_updated
+                FROM web_appointments
+                GROUP BY user_id
+                """,
             )
-            blocks_row = self._fetchone(conn, "SELECT COUNT(*) AS cnt FROM web_agenda_blocks")
+            block_rows = self._fetchall(
+                conn,
+                """
+                SELECT user_id,
+                       COUNT(*) AS cnt,
+                       COALESCE(MAX(updated_at), 0) AS max_updated
+                FROM web_agenda_blocks
+                GROUP BY user_id
+                """,
+            )
             pay_rows = self._fetchall(
                 conn,
                 """
                 SELECT user_id,
                        COUNT(*) AS cnt,
                        SUM(CASE WHEN boleta_emitida = 1 OR folio_boleta IS NOT NULL THEN 1 ELSE 0 END) AS bhe_cnt,
-                       SUM(CASE WHEN COALESCE(pdf_base64, '') <> '' THEN 1 ELSE 0 END) AS pdf_cnt
+                       SUM(CASE WHEN COALESCE(pdf_base64, '') <> '' THEN 1 ELSE 0 END) AS pdf_cnt,
+                       COALESCE(SUM(monto), 0) AS monto_total,
+                       COALESCE(MAX(updated_at), 0) AS max_updated
                 FROM web_payments
                 GROUP BY user_id
                 """,
+            )
+            booking_set_rows = self._fetchall(
+                conn,
+                "SELECT user_id, enabled, slug, updated_at FROM web_booking_settings",
+            )
+            public_booking_rows = self._fetchall(
+                conn,
+                """
+                SELECT user_id,
+                       COUNT(*) AS cnt
+                FROM web_public_bookings
+                GROUP BY user_id
+                """,
+            )
+            cal_set_rows = self._fetchall(
+                conn,
+                "SELECT user_id, google_connected, google_last_error, updated_at FROM web_calendar_settings",
             )
             otp_row = self._fetchone(
                 conn,
@@ -3648,138 +3871,207 @@ class WebStore:
                 "SELECT active, uses_count, expires_at FROM web_promo_codes",
             )
 
-        rut_por_user = {r["user_id"]: (r.get("rut_sii") or "").strip() for r in profile_rows}
-        con_rut_sii = sum(1 for r in rut_por_user.values() if r)
+        child_max_updated: dict[str, float] = {}
+
+        def _bump_child_ts(uid: str, raw_ts: Any) -> None:
+            ts_val = float(raw_ts or 0)
+            if ts_val > child_max_updated.get(uid, 0.0):
+                child_max_updated[uid] = ts_val
+
+        rut_por_user: dict[str, str] = {}
+        perfil_uids: set[str] = set()
+        for r in profile_rows:
+            uid = r["user_id"]
+            perfil_uids.add(uid)
+            rut_por_user[uid] = (r.get("rut_sii") or "").strip()
+            _bump_child_ts(uid, r.get("updated_at"))
 
         pac_por_user: dict[str, int] = {}
-        pac_total = 0
-        pac_activos = 0
+        pac_activos_por_user: dict[str, int] = {}
         for r in patient_rows:
-            cnt = int(r["cnt"] or 0)
-            pac_por_user[r["user_id"]] = cnt
-            pac_total += cnt
-            pac_activos += int(r["active_cnt"] or 0)
+            uid = r["user_id"]
+            pac_por_user[uid] = int(r["cnt"] or 0)
+            pac_activos_por_user[uid] = int(r["active_cnt"] or 0)
+            _bump_child_ts(uid, r.get("max_updated"))
 
-        citas_por_user = {r["user_id"]: int(r["cnt"] or 0) for r in appt_rows}
-        citas_total = sum(citas_por_user.values())
-        bloqueos_total = int((blocks_row or {}).get("cnt") or 0)
+        citas_por_user: dict[str, int] = {}
+        for r in appt_rows:
+            uid = r["user_id"]
+            citas_por_user[uid] = int(r["cnt"] or 0)
+            _bump_child_ts(uid, r.get("max_updated"))
+
+        bloqueos_por_user: dict[str, int] = {}
+        for r in block_rows:
+            uid = r["user_id"]
+            bloqueos_por_user[uid] = int(r["cnt"] or 0)
+            _bump_child_ts(uid, r.get("max_updated"))
 
         pagos_por_user: dict[str, int] = {}
         bhe_por_user: dict[str, int] = {}
         pdf_por_user: dict[str, int] = {}
-        pagos_total = 0
-        boletas_con_folio = 0
-        boletas_con_pdf = 0
+        monto_por_user: dict[str, int] = {}
         for r in pay_rows:
             uid = r["user_id"]
-            cnt = int(r["cnt"] or 0)
-            bhe_cnt = int(r["bhe_cnt"] or 0)
-            pdf_cnt = int(r["pdf_cnt"] or 0)
-            pagos_por_user[uid] = cnt
-            bhe_por_user[uid] = bhe_cnt
-            pdf_por_user[uid] = pdf_cnt
-            pagos_total += cnt
-            boletas_con_folio += bhe_cnt
-            boletas_con_pdf += pdf_cnt
+            pagos_por_user[uid] = int(r["cnt"] or 0)
+            bhe_por_user[uid] = int(r["bhe_cnt"] or 0)
+            pdf_por_user[uid] = int(r["pdf_cnt"] or 0)
+            monto_por_user[uid] = int(r["monto_total"] or 0)
+            _bump_child_ts(uid, r.get("max_updated"))
 
-        users_con_datos = set(pac_por_user) | set(citas_por_user) | set(pagos_por_user)
+        booking_por_user: dict[str, tuple[bool, str]] = {}
+        for r in booking_set_rows:
+            uid = r["user_id"]
+            booking_por_user[uid] = (bool(int(r.get("enabled") or 0)), str(r.get("slug") or "").strip())
+            _bump_child_ts(uid, r.get("updated_at"))
 
-        nuevas_hoy = nuevas_24h = nuevas_7d = 0
-        activas_hoy = activas_24h = activas_7d = 0
-        metodo_google = metodo_password = metodo_solo_otp = 0
-        pro_activas = pro_expiradas = free_count = 0
-        pro_por_origen: dict[str, int] = {
-            "apple_iap": 0,
-            "mercadopago": 0,
-            "google_play": 0,
-            "promo": 0,
-            "review_demo": 0,
+        reservas_por_user: dict[str, int] = {
+            r["user_id"]: int(r["cnt"] or 0)
+            for r in public_booking_rows
         }
-        por_utm_source: dict[str, int] = {}
-        por_utm_campaign: dict[str, int] = {}
-        cuentas_recientes = []
 
-        for idx, row in enumerate(acc_rows):
+        cal_por_user: dict[str, tuple[bool, str]] = {}
+        for r in cal_set_rows:
+            uid = r["user_id"]
+            cal_por_user[uid] = (
+                bool(int(r.get("google_connected") or 0)),
+                str(r.get("google_last_error") or "").strip(),
+            )
+            _bump_child_ts(uid, r.get("updated_at"))
+
+        seg_global = self._empty_account_segment()
+        seg_real = self._empty_account_segment()
+        seg_internal = self._empty_account_segment()
+        internal_uids: set[str] = set()
+        account_entries: list[tuple[float, float, dict[str, Any]]] = []
+
+        for row in acc_rows:
             uid = row["user_id"]
             created_at = float(row.get("created_at") or 0)
             updated_at = float(row.get("updated_at") or 0)
-            if created_at >= start_today:
-                nuevas_hoy += 1
-            if created_at >= last_24h:
-                nuevas_24h += 1
-            if created_at >= last_7d:
-                nuevas_7d += 1
-            if updated_at >= start_today:
-                activas_hoy += 1
-            if updated_at >= last_24h:
-                activas_24h += 1
-            if updated_at >= last_7d:
-                activas_7d += 1
+            last_activity_at = max(updated_at, child_max_updated.get(uid, 0.0))
 
             has_google = bool((row.get("google_sub") or "").strip())
             has_password = bool((row.get("password_hash") or "").strip())
-            if has_google:
-                metodo_google += 1
-            if has_password:
-                metodo_password += 1
-            if not has_google and not has_password:
-                metodo_solo_otp += 1
-
             raw_plan = (row.get("plan") or "free").strip().lower()
             expires_raw = row.get("plan_expires_at")
             expires_at = float(expires_raw) if expires_raw is not None else None
             is_pro = raw_plan == "pro" and (expires_at is None or expires_at > now)
             plan_source = (row.get("plan_source") or "free").strip() or "free"
+            eff_plan = "pro" if is_pro else "free"
 
-            if is_pro:
-                pro_activas += 1
-                pro_por_origen[plan_source] = pro_por_origen.get(plan_source, 0) + 1
-                eff_plan = "pro"
-            else:
-                if raw_plan == "pro":
-                    pro_expiradas += 1
-                free_count += 1
-                eff_plan = "free"
+            is_internal, internal_reason = _classify_internal_account(row.get("email") or "", plan_source)
+            if is_internal:
+                internal_uids.add(uid)
 
-            utm_src = (row.get("utm_source") or "").strip().lower() or "directo"
-            por_utm_source[utm_src] = por_utm_source.get(utm_src, 0) + 1
+            rut_val = rut_por_user.get(uid, "")
+            has_data = uid in pac_por_user or uid in citas_por_user or uid in pagos_por_user
+            booking_enabled, booking_slug = booking_por_user.get(uid, (False, ""))
+            google_connected, google_error = cal_por_user.get(uid, (False, ""))
+
+            utm_src_raw = (row.get("utm_source") or "").strip()
+            utm_src = utm_src_raw.lower() or "directo"
             utm_cmp = (row.get("utm_campaign") or "").strip()
-            if utm_cmp:
-                por_utm_campaign[utm_cmp] = por_utm_campaign.get(utm_cmp, 0) + 1
 
-            if idx < limit:
-                metodos = []
-                if has_google:
-                    metodos.append("Google")
-                if has_password:
-                    metodos.append("Clave")
-                if not metodos:
-                    metodos.append("OTP")
-                rut_val = rut_por_user.get(uid, "")
-                cuentas_recientes.append(
-                    {
-                        "user_id": uid,
-                        "email_mascarado": mascarar_email(row.get("email") or ""),
-                        "metodos_acceso": metodos,
-                        "plan": eff_plan,
-                        "plan_source": plan_source if is_pro else "free",
-                        "plan_product_id": (row.get("plan_product_id") or "") if is_pro else "",
-                        "plan_expires_at": expires_at if is_pro else None,
-                        "rut_configurado": bool(rut_val),
-                        "rut_mascarado": mascarar_rut(rut_val),
-                        "utm_source": (row.get("utm_source") or "").strip(),
-                        "utm_medium": (row.get("utm_medium") or "").strip(),
-                        "utm_campaign": utm_cmp,
-                        "utm_content": (row.get("utm_content") or "").strip(),
-                        "pacientes_count": pac_por_user.get(uid, 0),
-                        "citas_count": citas_por_user.get(uid, 0),
-                        "pagos_count": pagos_por_user.get(uid, 0),
-                        "boletas_count": bhe_por_user.get(uid, 0),
-                        "pdfs_count": pdf_por_user.get(uid, 0),
-                        "created_at": created_at,
-                        "updated_at": updated_at,
-                    }
-                )
+            common_kwargs = {
+                "created_at": created_at,
+                "last_activity_at": last_activity_at,
+                "start_today": start_today,
+                "last_24h": last_24h,
+                "last_7d": last_7d,
+                "has_google": has_google,
+                "has_password": has_password,
+                "has_rut": bool(rut_val),
+                "has_data": has_data,
+                "booking_enabled": booking_enabled,
+                "google_connected": google_connected,
+                "google_has_error": bool(google_error),
+                "raw_plan": raw_plan,
+                "is_pro": is_pro,
+                "plan_source": plan_source,
+                "utm_src": utm_src,
+                "utm_cmp": utm_cmp,
+            }
+            self._accumulate_account_segment(seg_global, **common_kwargs)
+            self._accumulate_account_segment(seg_internal if is_internal else seg_real, **common_kwargs)
+
+            metodos = []
+            if has_google:
+                metodos.append("Google")
+            if has_password:
+                metodos.append("Clave")
+            if not metodos:
+                metodos.append("OTP")
+
+            entry = {
+                "user_id": uid,
+                "email_mascarado": mascarar_email(row.get("email") or ""),
+                "is_internal": is_internal,
+                "internal_reason": internal_reason,
+                "metodos_acceso": metodos,
+                "plan": eff_plan,
+                "plan_source": plan_source if is_pro else "free",
+                "plan_product_id": (row.get("plan_product_id") or "") if is_pro else "",
+                "plan_expires_at": expires_at if is_pro else None,
+                "rut_configurado": bool(rut_val),
+                "rut_mascarado": mascarar_rut(rut_val),
+                "utm_source": utm_src_raw,
+                "utm_medium": (row.get("utm_medium") or "").strip(),
+                "utm_campaign": utm_cmp,
+                "utm_content": (row.get("utm_content") or "").strip(),
+                "pacientes_count": pac_por_user.get(uid, 0),
+                "citas_count": citas_por_user.get(uid, 0),
+                "pagos_count": pagos_por_user.get(uid, 0),
+                "monto_clp": monto_por_user.get(uid, 0),
+                "boletas_count": bhe_por_user.get(uid, 0),
+                "pdfs_count": pdf_por_user.get(uid, 0),
+                "booking_enabled": booking_enabled,
+                "booking_slug": booking_slug if booking_enabled else "",
+                "reservas_publicas_count": reservas_por_user.get(uid, 0),
+                "google_connected": google_connected,
+                "google_error": google_error[:120] if google_error else "",
+                "created_at": created_at,
+                "updated_at": updated_at,
+                "last_activity_at": last_activity_at,
+            }
+            account_entries.append((last_activity_at, created_at, entry))
+
+        account_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        cuentas_recientes = [item[2] for item in account_entries[:limit]]
+        cuentas_reales_recientes = [item[2] for item in account_entries if not item[2]["is_internal"]][:limit]
+
+        def _sum_counts(mapping: dict[str, int], *, real_only: bool = False) -> int:
+            if not real_only:
+                return sum(mapping.values())
+            return sum(val for uid, val in mapping.items() if uid not in internal_uids)
+
+        datos_global = {
+            "perfiles": len(profile_rows),
+            "pacientes": _sum_counts(pac_por_user),
+            "pacientes_activos": _sum_counts(pac_activos_por_user),
+            "citas": _sum_counts(citas_por_user),
+            "bloqueos": _sum_counts(bloqueos_por_user),
+            "pagos": _sum_counts(pagos_por_user),
+            "monto_clp": _sum_counts(monto_por_user),
+            "boletas_con_folio": _sum_counts(bhe_por_user),
+            "boletas_con_pdf": _sum_counts(pdf_por_user),
+            "reservas_publicas": _sum_counts(reservas_por_user),
+            "booking_habilitados": seg_global["booking_habilitados"],
+            "google_calendar_conectados": seg_global["google_calendar_conectados"],
+        }
+        datos_reales = {
+            "perfiles": sum(1 for uid in perfil_uids if uid not in internal_uids),
+            "pacientes": _sum_counts(pac_por_user, real_only=True),
+            "pacientes_activos": _sum_counts(pac_activos_por_user, real_only=True),
+            "citas": _sum_counts(citas_por_user, real_only=True),
+            "bloqueos": _sum_counts(bloqueos_por_user, real_only=True),
+            "pagos": _sum_counts(pagos_por_user, real_only=True),
+            "monto_clp": _sum_counts(monto_por_user, real_only=True),
+            "boletas_con_folio": _sum_counts(bhe_por_user, real_only=True),
+            "boletas_con_pdf": _sum_counts(pdf_por_user, real_only=True),
+            "reservas_publicas": _sum_counts(reservas_por_user, real_only=True),
+            "booking_habilitados": seg_real["booking_habilitados"],
+            "google_calendar_conectados": seg_real["google_calendar_conectados"],
+        }
 
         promos_activos = sum(
             1
@@ -3791,38 +4083,13 @@ class WebStore:
 
         return {
             "cuentas_web": {
-                "total": len(acc_rows),
-                "nuevas_hoy": nuevas_hoy,
-                "nuevas_24h": nuevas_24h,
-                "nuevas_7d": nuevas_7d,
-                "activas_hoy": activas_hoy,
-                "activas_24h": activas_24h,
-                "activas_7d": activas_7d,
-                "con_rut_sii": con_rut_sii,
-                "con_datos_sincronizados": len(users_con_datos),
-                "metodos_acceso": {
-                    "google": metodo_google,
-                    "password": metodo_password,
-                    "solo_otp": metodo_solo_otp,
-                },
-                "planes": {
-                    "pro_activas": pro_activas,
-                    "pro_expiradas": pro_expiradas,
-                    "free": free_count,
-                    "pro_por_origen": pro_por_origen,
-                },
-                "por_utm_source": por_utm_source,
-                "por_utm_campaign": por_utm_campaign,
+                **seg_global,
+                "reales": seg_real,
+                "internas_qa": seg_internal,
             },
             "datos_sincronizados": {
-                "perfiles": len(profile_rows),
-                "pacientes": pac_total,
-                "pacientes_activos": pac_activos,
-                "citas": citas_total,
-                "bloqueos": bloqueos_total,
-                "pagos": pagos_total,
-                "boletas_con_folio": boletas_con_folio,
-                "boletas_con_pdf": boletas_con_pdf,
+                **datos_global,
+                "reales": datos_reales,
             },
             "otp_pendientes": int((otp_row or {}).get("cnt") or 0),
             "promos_resumen": {
@@ -3831,6 +4098,7 @@ class WebStore:
                 "canjes_totales": canjes_totales,
             },
             "cuentas_recientes": cuentas_recientes,
+            "cuentas_reales_recientes": cuentas_reales_recientes,
         }
 
     # --- Agenda Pública (Nivel 1: reservas online sin intermediación de pagos) ---
@@ -4016,6 +4284,7 @@ class WebStore:
                     now,
                 ),
             )
+            self._touch_account_activity_tx(conn, user_id, now)
             saved = self._fetchone(conn, "SELECT * FROM web_booking_settings WHERE user_id = ?", (user_id,))
             return self._serialize_booking_settings_row(saved, user_id, profile, email)
 
