@@ -295,13 +295,23 @@ async def _autenticar_en_sii(
         if await dv_loc.count() > 0:
             await dv_loc.first.fill(dv)
 
-    clave_loc = page.locator(
-        '#clave:not([type="hidden"]), input[name="clave"]:not([type="hidden"]), input[type="password"]'
-    ).first
-    await clave_loc.fill(clave)
+    clave_loc = await _first_visible_locator(
+        page,
+        ['#clave:not([type="hidden"])', 'input[name="clave"]:not([type="hidden"])', 'input[type="password"]'],
+        timeout_ms=min(10000, timeout_ms),
+    )
+    if clave_loc is None:
+        return False, "error_autenticacion"
+    await clave_loc.fill(clave, timeout=8000)
     pasos.append("Credenciales enviadas al formulario de acceso SII")
 
-    btn = page.locator('#bt_ingresar, button[type="submit"], input[type="submit"]').first
+    btn = await _first_visible_locator(
+        page,
+        ['#bt_ingresar', 'button[type="submit"]', 'input[type="submit"]'],
+        timeout_ms=min(8000, timeout_ms),
+    )
+    if btn is None:
+        return False, "error_autenticacion"
     try:
         async with page.expect_navigation(wait_until="domcontentloaded", timeout=timeout_ms):
             await btn.click()
@@ -1895,6 +1905,25 @@ async def _es_spa_eboleta_vuetify(page: Page) -> bool:
         return False
 
 
+async def _first_visible_locator(page: Page, selectors: list[str], timeout_ms: int):
+    """Retorna el primer locator visible respetando el orden estricto de `selectors` (evita inputs ocultos de modales)."""
+    deadline = asyncio.get_running_loop().time() + max(0.3, timeout_ms / 1000.0)
+    while True:
+        for sel in selectors:
+            try:
+                loc = page.locator(sel)
+                cnt = await loc.count()
+                for idx in range(min(cnt, 8)):
+                    cand = loc.nth(idx)
+                    if await cand.is_visible():
+                        return cand
+            except Exception:
+                continue
+        if asyncio.get_running_loop().time() >= deadline:
+            return None
+        await page.wait_for_timeout(120)
+
+
 async def _autenticar_oauth_eboleta_sii(
     page: Page,
     rut_auth: str,
@@ -1911,28 +1940,61 @@ async def _autenticar_oauth_eboleta_sii(
     if captcha_msg:
         return False, "requiere_captcha", captcha_msg
 
-    rut_in = page.locator("#inputRut, input[name='rut']:not([type='hidden'])").first
-    await rut_in.wait_for(state="visible", timeout=min(15000, timeout_ms))
-    await rut_in.fill(f"{int(cuerpo)}-{dv}")
-    await rut_in.press("Tab")
+    # Nota: en oauthsii-v1 el DOM incluye #MCurrentPass2 dentro del modal oculto #actualizacion ANTES de #inputPass;
+    # por eso buscamos estrictamente candidatos visibles en orden de prioridad y nunca `.first` global.
+    rut_in = await _first_visible_locator(
+        page,
+        ["#inputRut", "input[name='rut']:not([type='hidden'])"],
+        timeout_ms=min(15000, timeout_ms),
+    )
+    if rut_in is None:
+        return False, "error_automatizacion", f"No cargó el campo RUT en e-Boleta OAuth SII (URL: {page.url})."
+    await rut_in.fill(f"{int(cuerpo)}-{dv}", timeout=8000)
+    await rut_in.press("Tab", timeout=5000)
 
-    pass_in = page.locator("#inputPass, #inputPass2, input[type='password']").first
-    await pass_in.wait_for(state="visible", timeout=min(10000, timeout_ms))
-    await pass_in.fill(clave)
+    pass_in = await _first_visible_locator(
+        page,
+        ["#inputPass", "#inputPass2", "input[type='password']:not([id^='M'])", "input[type='password']"],
+        timeout_ms=min(12000, timeout_ms),
+    )
+    if pass_in is None:
+        return False, "error_automatizacion", f"No cargó el campo Clave en e-Boleta OAuth SII (URL: {page.url})."
+    await pass_in.fill(clave, timeout=8000)
 
-    btn = page.locator("#bt_ingresar, button[type='submit']").first
-    # oauthsii-v1 habilita #bt_ingresar tras ~1s (validatePreLogin)
+    btn = await _first_visible_locator(
+        page,
+        ["#bt_ingresar", "button[type='submit']"],
+        timeout_ms=min(10000, timeout_ms),
+    )
+    if btn is None:
+        return False, "error_automatizacion", f"No se encontró el botón Ingresar en e-Boleta OAuth SII (URL: {page.url})."
+
+    # oauthsii-v1 ejecuta validatePreLogin() tras 1000ms y rellena `.box_subtitulo` / reCaptchaEnabled.
     deadline_btn = asyncio.get_running_loop().time() + min(12.0, timeout_ms / 1000.0)
     while asyncio.get_running_loop().time() < deadline_btn:
         try:
-            if await btn.is_enabled():
+            ready = await page.evaluate(
+                """() => {
+                    const b = document.querySelector('#bt_ingresar, button[type="submit"]');
+                    if (!b || b.disabled) return false;
+                    const noAuthModal = document.querySelector('#modal_no_autorizado.show');
+                    if (noAuthModal) return true;
+                    const sub = document.querySelector('.box_subtitulo span');
+                    if (sub && !(sub.innerText || '').trim()) return false;
+                    return true;
+                }"""
+            )
+            if ready and await btn.is_enabled():
                 break
         except Exception:
             pass
         await page.wait_for_timeout(150)
 
     pasos.append("Credenciales enviadas a e-Boleta OAuth SII")
-    await btn.click()
+    try:
+        await btn.click(timeout=6000)
+    except Exception:
+        await page.evaluate("() => { const b = document.querySelector('#bt_ingresar, button[type=\"submit\"]'); if (b) b.click(); }")
 
     deadline_auth = asyncio.get_running_loop().time() + min(25.0, timeout_ms / 1000.0)
     while asyncio.get_running_loop().time() < deadline_auth:
@@ -1949,13 +2011,15 @@ async def _autenticar_oauth_eboleta_sii(
             err_txt = await page.evaluate(
                 """() => {
                     const vis = el => el && (el.offsetParent !== null || el.getBoundingClientRect().width > 0);
-                    const msgs = Array.from(document.querySelectorAll('span, .modal.show, #modalerror.show, .alert'))
+                    const msgs = Array.from(document.querySelectorAll('span, .modal.show, #modalerror.show, #modal_no_autorizado.show, .alert'))
                         .filter(vis)
                         .map(el => (el.innerText || '').trim())
                         .filter(Boolean);
                     return msgs.join(' | ').toLowerCase();
                 }"""
             )
+            if "intente ingresar más tarde" in err_txt or "comprobar tu identidad" in err_txt:
+                return False, "requiere_captcha", "e-Boleta SII solicitó validación adicional temporal. Reintenta en unos minutos."
             if any(
                 k in err_txt
                 for k in (
@@ -1966,6 +2030,12 @@ async def _autenticar_oauth_eboleta_sii(
                     "bloqueada",
                     "no autorizado",
                     "error de autenticación",
+                    "debes obtener clave",
+                    "contribuyente no encontrado",
+                    "certificado digital",
+                    "persona jurídica",
+                    "ha caducado",
+                    "no está disponible",
                 )
             ):
                 return False, "error_autenticacion", "RUT o Clave Tributaria rechazados en e-Boleta SII."
@@ -2020,8 +2090,10 @@ async def _seleccionar_item_vuetify(
         return status, current
 
     slot = page.locator("[data-sync-vsel='target'] .v-input__slot").first
-    await slot.click()
-    await page.evaluate("() => document.querySelectorAll('[data-sync-vsel]').forEach(el => el.removeAttribute('data-sync-vsel'))")
+    try:
+        await slot.click(timeout=6000)
+    finally:
+        await page.evaluate("() => document.querySelectorAll('[data-sync-vsel]').forEach(el => el.removeAttribute('data-sync-vsel'))")
 
     menu_items = page.locator(".v-menu__content.menuable__content__active .v-list-item, .menuable__content__active .v-list-item")
     try:
@@ -2137,10 +2209,12 @@ async def _fill_vuetify_field(
     if not found:
         return False
     loc = page.locator("[data-sync-vfield='target']").first
-    await loc.fill(value)
-    if press_tab:
-        await loc.press("Tab")
-    await page.evaluate("() => document.querySelectorAll('[data-sync-vfield]').forEach(el => el.removeAttribute('data-sync-vfield'))")
+    try:
+        await loc.fill(value, timeout=6000)
+        if press_tab:
+            await loc.press("Tab", timeout=4000)
+    finally:
+        await page.evaluate("() => document.querySelectorAll('[data-sync-vfield]').forEach(el => el.removeAttribute('data-sync-vfield'))")
     return True
 
 
