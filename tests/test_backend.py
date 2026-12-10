@@ -411,6 +411,53 @@ async def _mock_sii_route(route: Route) -> None:
         )
         return
 
+    if "/api/info-contribuyente/info-emisor-usuario/" in url:
+        import json as _json
+        is_emp = "/76192340" in url
+        await route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=_json.dumps({
+                "rut": 76192340 if is_emp else 11111111,
+                "dv": "4" if is_emp else "1",
+                "razonSocial": "Centro Médico Sincronía SpA" if is_emp else "Profesional Independiente",
+                "tiposDte": [{"codigo": 41}] if is_emp else [],
+            }),
+        )
+        return
+
+    if "/eboleta-spa-solo-entry" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <script>
+              setTimeout(() => {
+                window.location.href = 'https://mock-sii.local/oauthsii-v1/?client_id=e0378&redirect_uri=' +
+                  encodeURIComponent('https://mock-sii.local/eboleta-spa-solo-emitir') + '&scope=user_info&state=abc';
+              }, 100);
+            </script>
+            </body></html>""",
+        )
+        return
+
+    if "/eboleta-spa-no-selector-emitir" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <div class="v-application">
+              <div id="keypad">
+                <button onclick="void(0)">0</button><button onclick="void(0)">1</button><button onclick="void(0)">2</button>
+                <button onclick="void(0)">3</button><button onclick="void(0)">4</button><button onclick="void(0)">5</button>
+                <button onclick="void(0)">6</button><button onclick="void(0)">7</button><button onclick="void(0)">8</button>
+                <button onclick="void(0)">9</button><button disabled>Emitir</button>
+              </div>
+            </div>
+            </body></html>""",
+        )
+        return
+
     if "/eboleta-spa-entry" in url:
         await route.fulfill(
             status=200,
@@ -451,7 +498,9 @@ async def _mock_sii_route(route: Route) -> None:
                   document.getElementById('errSpan').style.display = 'inline';
                   return;
                 }
-                window.location.href = 'https://mock-sii.local/eboleta-spa-emitir?code=authcode&state=abc';
+                const redir = new URLSearchParams(window.location.search).get('redirect_uri') || 'https://mock-sii.local/eboleta-spa-emitir';
+                const sep = redir.includes('?') ? '&' : '?';
+                window.location.href = redir + sep + 'code=authcode&state=abc';
               }
             </script>
             </body></html>""",
@@ -470,6 +519,113 @@ async def _mock_sii_route(route: Route) -> None:
                 "pdf_public_url": "https://mock-sii.local/bhe-pdf",
                 "b64encoded_pdf": "data:application/pdf;base64," + b64_pdf,
             }),
+        )
+        return
+
+    if "/eboleta-spa-solo-emitir" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <div class="v-application">
+              <header class="v-app-bar" style="padding:8px">
+                <div class="v-toolbar__extension">
+                  <!-- Vuetify 2 solo con valor autoseleccionado lista[0] NO renderiza <label>Elija emisor</label> -->
+                  <div class="v-input v-text-field v-text-field--solo v-select v-input--is-dirty" id="emisorSoloSelect">
+                    <div class="v-input__prepend-inner" style="display:inline-block;padding:4px 8px" onclick="alert('wrong_prepend')">refresh</div>
+                    <div class="v-input__slot" style="display:inline-block;min-width:260px">
+                      <div class="v-select__slot" style="padding:4px 12px">
+                        <div class="v-select__selections"><span class="v-select__selection" id="emisorSoloVal">11.111.111-1 Profesional Independiente</span></div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </header>
+              <div id="loadingEmisores">Cargando Emisores...</div>
+              <div id="appContent" style="display:none">
+                <div id="keypad" style="margin:12px 0"></div>
+              </div>
+            </div>
+            <div id="menuPortal"></div>
+            <div class="v-dialog v-dialog--active" id="modalBoleta" style="display:none">
+              <div class="v-card">
+                <div>Emitir e-Boleta</div>
+                <!-- Vuetify 2 solo+outlined: empieza disabled con label visible hasta que $nextTick puebla tipoDte -->
+                <div class="v-input v-text-field v-text-field--solo v-select v-input--is-disabled" id="tipoDteSoloSelect">
+                  <div class="v-input__slot"><div class="v-select__slot">
+                    <label id="tipoDteSoloLbl">Elija tipo boleta</label>
+                    <div class="v-select__selections" id="tipoDteSoloSelections"></div>
+                    <input type="text" disabled />
+                  </div></div>
+                </div>
+                <div class="v-input v-input--switch"><div class="v-input--selection-controls__input"><input type="checkbox" id="swDetSolo" onchange="toggleDetSolo()" /></div><label>Detalle</label></div>
+                <div id="detSoloBox" style="display:none"><div class="v-text-field"><label>Detalle</label><input id="inDetSolo" /></div></div>
+                <button id="modalEmitirBtn" onclick="emitirSoloFinal()">Emitir</button>
+                <div id="emitidoSoloBox" style="display:none"><a id="dlPdfSolo" href="https://mock-sii.local/bhe-pdf">Descargar</a></div>
+              </div>
+            </div>
+            <script>
+              let monto = '';
+              let activeTipos = [];
+              function renderKeypad() {
+                monto = '';
+                document.getElementById('keypad').innerHTML =
+                  ['1','2','3','4','5','6','7','8','9','0'].map(d => `<button onclick="addDigit('${d}')">${d}</button>`).join('') +
+                  '<button id="calcEmitirBtn" disabled onclick="openModalSolo()">Emitir</button>';
+              }
+              async function loadEmisor(rutNum) {
+                renderKeypad();
+                const resp = await fetch('https://mock-sii.local/api/info-contribuyente/info-emisor-usuario/' + rutNum + '/11111111');
+                const data = await resp.json();
+                activeTipos = data.tiposDte || [];
+              }
+              setTimeout(async () => {
+                document.getElementById('loadingEmisores').style.display = 'none';
+                document.getElementById('appContent').style.display = 'block';
+                await loadEmisor('11111111');
+              }, 100);
+              document.querySelector('#emisorSoloSelect .v-select__slot').onclick = () => {
+                const portal = document.getElementById('menuPortal');
+                const opts = ['11.111.111-1 Profesional Independiente', '76.192.340-4 Centro Médico Sincronía SpA'];
+                portal.innerHTML = '<div class="v-menu__content menuable__content__active">' +
+                  opts.map(opt => `<div class="v-list-item">${opt}</div>`).join('') + '</div>';
+                portal.querySelectorAll('.v-list-item').forEach(el => {
+                  el.onclick = async () => {
+                    document.getElementById('emisorSoloVal').innerText = el.innerText;
+                    portal.innerHTML = '';
+                    await loadEmisor(el.innerText.includes('76.192.340-4') ? '76192340' : '11111111');
+                  };
+                });
+              };
+              function addDigit(d) {
+                monto += d;
+                const b = document.getElementById('calcEmitirBtn');
+                if (b) b.disabled = false;
+              }
+              function openModalSolo() {
+                document.getElementById('modalBoleta').style.display = 'block';
+                const sel = document.getElementById('tipoDteSoloSelect');
+                const selBox = document.getElementById('tipoDteSoloSelections');
+                const lbl = document.getElementById('tipoDteSoloLbl');
+                selBox.innerHTML = '';
+                if (lbl) lbl.style.display = 'block';
+                setTimeout(() => {
+                  if (activeTipos.some(t => t.codigo === 41)) {
+                    // Simula Vuetify solo: elimina <label> cuando $nextTick asigna tipoDte[0] aunque disabled=true
+                    if (lbl) lbl.remove();
+                    selBox.innerHTML = '<span class="v-select__selection">Boleta exenta</span>';
+                  }
+                }, 90);
+              }
+              function toggleDetSolo() {
+                document.getElementById('detSoloBox').style.display = document.getElementById('swDetSolo').checked ? 'block' : 'none';
+              }
+              async function emitirSoloFinal() {
+                const resp = await fetch('https://mock-sii.local/api/dte/documentos/generar', { method: 'POST' });
+                if (resp.ok) document.getElementById('emitidoSoloBox').style.display = 'block';
+              }
+            </script>
+            </body></html>""",
         )
         return
 
@@ -1179,6 +1335,59 @@ class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res_ok.pdf_bytes, SAMPLE_PDF)
             self.assertTrue(any("76192340-4" in p for p in res_ok.pasos_ejecutados))
             self.assertTrue(any("Exenta IVA, monto $45000" in p for p in res_ok.pasos_ejecutados))
+
+            # 5) Vuetify 2 `solo` real sin <label> (ni en EmpresaSelector ni en Tipo Boleta single-option)
+            res_solo_empresa = await ejecutar_emision_eboleta_sii(
+                rut_emisor="76192340-4",
+                clave_tributaria="secret123",
+                monto_total=45000,
+                glosa="Sesión psicológica empresa",
+                tipo_eboleta="eboleta_exenta",
+                rut_login="11111111-1",
+                razon_social_emisor="Centro Médico Sincronía SpA",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/eboleta-spa-solo-entry",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_solo_empresa.ok, res_solo_empresa.mensaje)
+            self.assertEqual(res_solo_empresa.estado, "emitida")
+            self.assertEqual(res_solo_empresa.folio, 9912)
+            self.assertTrue(any("76192340-4" in p for p in res_solo_empresa.pasos_ejecutados))
+
+            # 6) Emisor con tiposDte vacío devuelve diagnóstico claro sin "solo tiene habilitado ''"
+            res_sin_dte = await ejecutar_emision_eboleta_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret123",
+                monto_total=45000,
+                glosa="Sesión psicológica",
+                tipo_eboleta="eboleta_exenta",
+                rut_login="11111111-1",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/eboleta-spa-solo-entry",
+                sii_portal_url=self.base_url,
+            )
+            self.assertFalse(res_sin_dte.ok)
+            self.assertEqual(res_sin_dte.estado, "error_validacion_formulario")
+            self.assertIn("ningún tipo de boleta", res_sin_dte.mensaje)
+            self.assertNotIn("''", res_sin_dte.mensaje)
+
+            # 7) Representante legal sin selector de empresa no cae silenciosamente al RUT personal
+            res_rep_no_sel = await ejecutar_emision_eboleta_sii(
+                rut_emisor="77999888-7",
+                clave_tributaria="secret123",
+                monto_total=45000,
+                glosa="Sesión empresa",
+                tipo_eboleta="eboleta_exenta",
+                rut_login="11111111-1",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_eboleta_url=f"{self.base_url}/eboleta-spa-no-selector-emitir",
+                sii_portal_url=self.base_url,
+            )
+            self.assertFalse(res_rep_no_sel.ok)
+            self.assertEqual(res_rep_no_sel.estado, "emisor_no_habilitado")
 
 
 class TestApiEndpoints(unittest.TestCase):
