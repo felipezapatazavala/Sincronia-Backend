@@ -518,6 +518,83 @@ class TestCalendarSync(unittest.TestCase):
             self.assertEqual(st["googleCalendarId"], "sincronia-cal-123")
             self.assertEqual(len(fake_state.events_by_cal["sincronia-cal-123"]), 2)
 
+    def test_token_expirado_400_evita_reintentos_background_y_se_recupera_al_reconectar(self):
+        fake_state = _FakeGoogleState()
+        token_refresh_calls = 0
+
+        class _ExpiringGoogleClient(_make_fake_httpx_client_cls(fake_state)):
+            async def post(self, url: str, data=None, json=None, headers=None):
+                nonlocal token_refresh_calls
+                if url == calendar_sync.GOOGLE_OAUTH_TOKEN_URL and (data or {}).get("grant_type") == "refresh_token":
+                    token_refresh_calls += 1
+                    return _FakeResponse(400, {"error": "invalid_grant", "error_description": "Token has been expired or revoked."})
+                return await super().post(url, data=data, json=json, headers=headers)
+
+        with patch.dict(os.environ, self.env, clear=False), patch(
+            "calendar_sync.httpx.AsyncClient", _ExpiringGoogleClient
+        ):
+            headers, pac, _, _, _ = self._register_and_seed_agenda()
+            r_start = self.client.post("/api/v1/web/calendar/google/oauth-start", headers=headers, json={"platform": "web"})
+            from urllib.parse import parse_qs, unquote, urlparse
+
+            state_val = unquote(parse_qs(urlparse(r_start.json()["authUrl"]).query)["state"][0])
+            user_id = calendar_sync.verify_google_oauth_state(state_val)["uid"]
+            r_cb = self.client.get(
+                "/api/v1/web/calendar/google/callback",
+                params={"code": "fake-code", "state": state_val},
+                follow_redirects=False,
+            )
+            self.assertEqual(r_cb.status_code, 302)
+
+            web_store = main.get_web_store()
+            links_before = web_store.list_calendar_event_links(user_id, provider="google")
+            self.assertEqual(len(links_before), 2)
+
+            # Simular access token vencido para forzar refresh_token (HTTP 400 invalid_grant)
+            web_store.update_google_calendar_tokens(
+                user_id,
+                access_token_enc=calendar_sync.encrypt_secret("ya29.expired"),
+                token_expires_at=1.0,
+            )
+
+            r_sync = self.client.post("/api/v1/web/calendar/google/sync", headers=headers)
+            self.assertEqual(r_sync.status_code, 200, r_sync.text)
+            sync_payload = r_sync.json()
+            self.assertFalse(sync_payload["ok"])
+            self.assertTrue(sync_payload["syncResult"]["reconnectRequired"])
+            self.assertTrue(sync_payload["status"]["googleReconnectRequired"])
+            self.assertEqual(token_refresh_calls, 1)
+
+            # Una segunda operación en agenda NO debe seguir spameando oauth2.googleapis.com en background
+            r_appt = self.client.post(
+                "/api/v1/web/appointments",
+                headers=headers,
+                json={
+                    "pacienteID": pac["id"],
+                    "nombrePaciente": pac["nombre"],
+                    "fecha": "2026-12-15T16:00:00Z",
+                    "duracion": 50,
+                    "modalidad": "Online",
+                    "estado": "Agendada",
+                },
+            )
+            self.assertEqual(r_appt.status_code, 200, r_appt.text)
+            self.assertEqual(token_refresh_calls, 1)
+
+            # Al reconectar vía OAuth callback se limpian los errores y se conservan/actualizan los vínculos
+            r_start2 = self.client.post("/api/v1/web/calendar/google/oauth-start", headers=headers, json={"platform": "web"})
+            state_val2 = unquote(parse_qs(urlparse(r_start2.json()["authUrl"]).query)["state"][0])
+            r_cb2 = self.client.get(
+                "/api/v1/web/calendar/google/callback",
+                params={"code": "new-code", "state": state_val2},
+                follow_redirects=False,
+            )
+            self.assertEqual(r_cb2.status_code, 302)
+            st2 = self.client.get("/api/v1/web/calendar/status", headers=headers).json()
+            self.assertFalse(st2["googleReconnectRequired"])
+            self.assertEqual(st2["googleLastError"], "")
+            self.assertEqual(len(web_store.list_calendar_event_links(user_id, provider="google")), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,6 +38,28 @@ class GoogleCalendarApiError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
 
+
+class GoogleCalendarReconnectRequiredError(GoogleCalendarApiError):
+    """Error OAuth cuando Google revocó o expiró el refresh token."""
+
+
+_RECONNECT_ERROR_MARKERS = (
+    "reconecta",
+    "invalid_grant",
+    "http 400",
+    "http 401",
+    "expir",
+    "revocad",
+)
+
+
+def is_google_reconnect_error(error_msg: Optional[str]) -> bool:
+    """Indica si el último error de Google Calendar requiere reautorizar OAuth."""
+    low = (error_msg or "").strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _RECONNECT_ERROR_MARKERS)
+
 PRIVACY_MODES = ("detailed", "initials", "private")
 
 _SYNC_LOCKS: dict[str, asyncio.Lock] = {}
@@ -404,7 +426,20 @@ async def refresh_google_access_token(
             },
         )
     if resp.status_code != 200:
-        raise RuntimeError(f"No se pudo renovar el acceso a Google Calendar (HTTP {resp.status_code}). Reconecta tu cuenta.")
+        err_code = ""
+        try:
+            err_code = str((resp.json() or {}).get("error") or "").strip().lower()
+        except Exception:
+            err_code = ""
+        if resp.status_code in (400, 401) or err_code == "invalid_grant":
+            raise GoogleCalendarReconnectRequiredError(
+                f"La sesión con Google Calendar expiró o fue revocada (HTTP {resp.status_code}). Reconecta tu cuenta desde Mi Consulta (tus eventos vinculados se conservarán).",
+                status_code=resp.status_code,
+            )
+        raise GoogleCalendarApiError(
+            f"No se pudo renovar el acceso a Google Calendar (HTTP {resp.status_code}). Reconecta tu cuenta.",
+            status_code=resp.status_code,
+        )
     data = resp.json()
     if not data.get("access_token"):
         raise RuntimeError("Google OAuth no devolvió un nuevo access_token.")
@@ -428,7 +463,11 @@ async def ensure_valid_google_access_token(web_store: WebStore, user_id: str) ->
     if not refresh_token or not client_id or not client_secret:
         if access_token and expires_at > now + 10:
             return access_token, settings
-        raise RuntimeError("La sesión con Google Calendar expiró o faltan credenciales OAuth del servidor.")
+        if not refresh_token:
+            raise GoogleCalendarReconnectRequiredError(
+                "La sesión con Google Calendar expiró (sin token de renovación). Reconecta tu cuenta desde Mi Consulta."
+            )
+        raise RuntimeError("Faltan credenciales OAuth de Google Calendar en el servidor.")
 
     token_data = await refresh_google_access_token(
         refresh_token=refresh_token,
@@ -666,6 +705,7 @@ async def sync_user_google_calendar(
     user_id: str,
     *,
     force_full: bool = False,
+    skip_if_reconnect_required: bool = False,
 ) -> dict[str, Any]:
     """Sincroniza citas/bloqueos hacia Google Calendar e importa eventos ocupados externos (si 2-vías está activo)."""
     lock = _get_user_sync_lock(user_id)
@@ -673,6 +713,17 @@ async def sync_user_google_calendar(
         settings = web_store.get_calendar_settings(user_id)
         if not settings["googleConnected"]:
             return {"ok": False, "skipped": True, "reason": "Google Calendar no conectado"}
+        if (
+            skip_if_reconnect_required
+            and not force_full
+            and is_google_reconnect_error(settings.get("googleLastError"))
+        ):
+            return {
+                "ok": False,
+                "skipped": True,
+                "reconnectRequired": True,
+                "reason": settings.get("googleLastError") or "Google Calendar requiere reconexión.",
+            }
 
         pushed = 0
         deleted = 0
@@ -861,4 +912,12 @@ async def sync_user_google_calendar(
         except Exception as exc:
             logger.warning("Fallo al sincronizar Google Calendar (%s): %s", user_id, exc)
             web_store.record_google_sync_result(user_id, ok=False, error=str(exc))
-            return {"ok": False, "error": str(exc), "pushed": pushed, "deleted": deleted, "pulled": pulled}
+            return {
+                "ok": False,
+                "error": str(exc),
+                "reconnectRequired": isinstance(exc, GoogleCalendarReconnectRequiredError)
+                or is_google_reconnect_error(str(exc)),
+                "pushed": pushed,
+                "deleted": deleted,
+                "pulled": pulled,
+            }

@@ -19,6 +19,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from calendar_sync import (
+    GoogleCalendarReconnectRequiredError,
     build_google_authorize_url,
     build_ics_feed,
     build_single_appointment_ics,
@@ -27,6 +28,7 @@ from calendar_sync import (
     ensure_valid_google_access_token,
     exchange_google_code,
     fetch_google_user_email,
+    is_google_reconnect_error,
     list_google_calendars,
     sign_google_oauth_state,
     sync_user_google_calendar,
@@ -1368,8 +1370,13 @@ def build_web_router(
 
     def _schedule_google_calendar_sync(background_tasks: BackgroundTasks, web_store: WebStore, user_id: str) -> None:
         settings = web_store.get_calendar_settings(user_id)
-        if settings.get("googleConnected"):
-            background_tasks.add_task(sync_user_google_calendar, web_store, user_id)
+        if settings.get("googleConnected") and not is_google_reconnect_error(settings.get("googleLastError")):
+            background_tasks.add_task(
+                sync_user_google_calendar,
+                web_store,
+                user_id,
+                skip_if_reconnect_required=True,
+            )
 
     # --- Agenda: Citas y Bloqueos ---
     @router.get("/appointments")
@@ -2886,6 +2893,9 @@ def build_web_router(
             "googleLastSyncedAt": settings["googleLastSyncedAt"],
             "googleRedirectUri": _google_calendar_redirect_uri(request),
             "googleLastError": settings["googleLastError"],
+            "googleReconnectRequired": bool(
+                settings["googleConnected"] and is_google_reconnect_error(settings["googleLastError"])
+            ),
             "externalEvents": ext_events,
             "externalBusyCount": len(ext_events),
         }
@@ -3136,6 +3146,9 @@ def build_web_router(
                 for cal in calendars
             ]
             return {"items": scoped}
+        except GoogleCalendarReconnectRequiredError as exc:
+            web_store.record_google_sync_result(account.user_id, ok=False, error=str(exc))
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
