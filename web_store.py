@@ -480,6 +480,7 @@ class WebStore:
         self.is_postgres = self.target.startswith(("postgres://", "postgresql://"))
         self._lock = threading.RLock()
         self._sqlite_conn: Optional[sqlite3.Connection] = None
+        self._seen_touch_cache: dict[str, float] = {}
 
         if self.is_postgres:
             try:
@@ -879,6 +880,53 @@ class WebStore:
                 PRIMARY KEY (user_id, signature)
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS web_app_config (
+                config_key TEXT PRIMARY KEY,
+                config_value TEXT NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_notification_preferences (
+                user_id TEXT PRIMARY KEY REFERENCES web_accounts(user_id) ON DELETE CASCADE,
+                email_inactivity_enabled INTEGER NOT NULL DEFAULT 1,
+                push_inactivity_enabled INTEGER NOT NULL DEFAULT 1,
+                unsubscribe_token TEXT UNIQUE NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES web_accounts(user_id) ON DELETE CASCADE,
+                endpoint TEXT UNIQUE NOT NULL,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                user_agent TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at DOUBLE PRECISION NOT NULL,
+                updated_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_web_push_subs_user_active
+            ON web_push_subscriptions (user_id, active)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS web_inactivity_reminders (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES web_accounts(user_id) ON DELETE CASCADE,
+                channel TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                anchor_activity_at DOUBLE PRECISION NOT NULL,
+                sent_at DOUBLE PRECISION NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_web_inactivity_user_sent
+            ON web_inactivity_reminders (user_id, sent_at)
+            """,
         ]
         with self._tx() as conn:
             for stmt in statements:
@@ -886,6 +934,7 @@ class WebStore:
             if self.is_postgres:
                 for pg_alter in (
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS apple_original_tx_id TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS last_seen_at DOUBLE PRECISION",
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_started_at DOUBLE PRECISION",
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_until DOUBLE PRECISION",
                     "ALTER TABLE web_accounts ADD COLUMN IF NOT EXISTS promo_cycles_paid INTEGER NOT NULL DEFAULT 0",
@@ -942,6 +991,7 @@ class WebStore:
                     ("utm_content", "TEXT NOT NULL DEFAULT ''"),
                     ("utm_term", "TEXT NOT NULL DEFAULT ''"),
                     ("attribution_json", "TEXT NOT NULL DEFAULT ''"),
+                    ("last_seen_at", "DOUBLE PRECISION"),
                 ):
                     if acc_col not in col_names:
                         self._exec(conn, f"ALTER TABLE web_accounts ADD COLUMN {acc_col} {acc_ddl}")
@@ -982,8 +1032,13 @@ class WebStore:
                         self._exec(conn, f"ALTER TABLE web_public_bookings ADD COLUMN {col_name} {col_ddl}")
 
     def reset_for_tests(self) -> None:
+        self._seen_touch_cache.clear()
         with self._tx() as conn:
             for table in (
+                "web_inactivity_reminders",
+                "web_push_subscriptions",
+                "web_notification_preferences",
+                "web_app_config",
                 "web_public_reviews",
                 "web_review_invites",
                 "web_public_bookings",
@@ -3948,7 +4003,8 @@ class WebStore:
             uid = row["user_id"]
             created_at = float(row.get("created_at") or 0)
             updated_at = float(row.get("updated_at") or 0)
-            last_activity_at = max(updated_at, child_max_updated.get(uid, 0.0))
+            last_seen_at = float(row.get("last_seen_at") or 0)
+            last_activity_at = max(updated_at, last_seen_at, child_max_updated.get(uid, 0.0))
 
             has_google = bool((row.get("google_sub") or "").strip())
             has_password = bool((row.get("password_hash") or "").strip())
@@ -5455,3 +5511,415 @@ class WebStore:
                 "UPDATE web_public_bookings SET review_invite_sent_at = NULL WHERE id = ?",
                 (booking_id,),
             )
+
+    # --- Configuración persistente (VAPID / Reel) ---
+    def get_config(self, key: str) -> Optional[str]:
+        with self._tx() as conn:
+            row = self._fetchone(conn, "SELECT config_value FROM web_app_config WHERE config_key = ?", (key,))
+            return str(row["config_value"]) if row else None
+
+    def set_config(self, key: str, value: str, now_ts: Optional[float] = None) -> None:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_app_config (config_key, config_value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(config_key) DO UPDATE SET
+                    config_value = excluded.config_value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+
+    def delete_config(self, key: str) -> None:
+        with self._tx() as conn:
+            self._exec(conn, "DELETE FROM web_app_config WHERE config_key = ?", (key,))
+
+    # --- Actividad pasiva + Preferencias Web Push / Recordatorios 48h ---
+    def touch_user_seen(
+        self,
+        user_id: str,
+        now_ts: Optional[float] = None,
+        *,
+        force: bool = False,
+        min_interval_seconds: float = 300.0,
+    ) -> None:
+        now = now_ts if now_ts is not None else time.time()
+        last_cached = self._seen_touch_cache.get(user_id, 0.0)
+        if not force and now_ts is None and (now - last_cached) < min_interval_seconds:
+            return
+        self._seen_touch_cache[user_id] = now
+        with self._tx() as conn:
+            self._exec(
+                conn,
+                "UPDATE web_accounts SET last_seen_at = ? WHERE user_id = ? AND COALESCE(last_seen_at, 0) < ?",
+                (now, user_id, now),
+            )
+
+    def _ensure_notif_pref_tx(self, conn: Any, user_id: str, now: float) -> dict[str, Any]:
+        row = self._fetchone(
+            conn,
+            "SELECT * FROM web_notification_preferences WHERE user_id = ?",
+            (user_id,),
+        )
+        if row is not None:
+            return row
+        token = secrets.token_urlsafe(24)
+        self._exec(
+            conn,
+            """
+            INSERT INTO web_notification_preferences
+            (user_id, email_inactivity_enabled, push_inactivity_enabled, unsubscribe_token, updated_at)
+            VALUES (?, 1, 1, ?, ?)
+            ON CONFLICT(user_id) DO NOTHING
+            """,
+            (user_id, token, now),
+        )
+        created = self._fetchone(
+            conn,
+            "SELECT * FROM web_notification_preferences WHERE user_id = ?",
+            (user_id,),
+        )
+        assert created is not None
+        return created
+
+    def get_notification_preferences(self, user_id: str) -> dict[str, Any]:
+        now = time.time()
+        with self._tx() as conn:
+            pref = self._ensure_notif_pref_tx(conn, user_id, now)
+            subs = self._fetchall(
+                conn,
+                "SELECT id, endpoint, user_agent, updated_at FROM web_push_subscriptions WHERE user_id = ? AND active = 1 ORDER BY updated_at DESC",
+                (user_id,),
+            )
+            return {
+                "emailInactivityEnabled": bool(int(pref.get("email_inactivity_enabled") or 0)),
+                "pushInactivityEnabled": bool(int(pref.get("push_inactivity_enabled") or 0)),
+                "activePushSubscriptions": len(subs),
+            }
+
+    def update_notification_preferences(
+        self,
+        user_id: str,
+        *,
+        email_inactivity_enabled: Optional[bool] = None,
+        push_inactivity_enabled: Optional[bool] = None,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            cur = self._ensure_notif_pref_tx(conn, user_id, now)
+            next_email = (
+                (1 if email_inactivity_enabled else 0)
+                if email_inactivity_enabled is not None
+                else int(cur.get("email_inactivity_enabled") or 0)
+            )
+            next_push = (
+                (1 if push_inactivity_enabled else 0)
+                if push_inactivity_enabled is not None
+                else int(cur.get("push_inactivity_enabled") or 0)
+            )
+            self._exec(
+                conn,
+                """
+                UPDATE web_notification_preferences
+                SET email_inactivity_enabled = ?, push_inactivity_enabled = ?, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (next_email, next_push, now, user_id),
+            )
+            subs = self._fetchall(
+                conn,
+                "SELECT id FROM web_push_subscriptions WHERE user_id = ? AND active = 1",
+                (user_id,),
+            )
+            return {
+                "emailInactivityEnabled": bool(next_email),
+                "pushInactivityEnabled": bool(next_push),
+                "activePushSubscriptions": len(subs),
+            }
+
+    def unsubscribe_inactivity_by_token(self, token: str, now_ts: Optional[float] = None) -> bool:
+        clean = (token or "").strip()
+        if not clean:
+            return False
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            upd = self._exec(
+                conn,
+                """
+                UPDATE web_notification_preferences
+                SET email_inactivity_enabled = 0, updated_at = ?
+                WHERE unsubscribe_token = ?
+                """,
+                (now, clean),
+            )
+            return upd.rowcount == 1
+
+    def upsert_push_subscription(
+        self,
+        *,
+        user_id: str,
+        endpoint: str,
+        p256dh: str,
+        auth: str,
+        user_agent: str = "",
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        sub_id = str(uuid.uuid4()).upper()
+        with self._tx() as conn:
+            self._ensure_notif_pref_tx(conn, user_id, now)
+            self._exec(
+                conn,
+                """
+                INSERT INTO web_push_subscriptions
+                (id, user_id, endpoint, p256dh, auth, user_agent, active, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(endpoint) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    p256dh = excluded.p256dh,
+                    auth = excluded.auth,
+                    user_agent = excluded.user_agent,
+                    active = 1,
+                    updated_at = excluded.updated_at
+                """,
+                (sub_id, user_id, endpoint, p256dh, auth, (user_agent or "")[:240], now, now),
+            )
+            row = self._fetchone(
+                conn,
+                "SELECT id, endpoint, active, updated_at FROM web_push_subscriptions WHERE endpoint = ?",
+                (endpoint,),
+            )
+            assert row is not None
+            return row
+
+    def deactivate_push_subscription(
+        self,
+        *,
+        endpoint: str,
+        user_id: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> int:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            if user_id:
+                res = self._exec(
+                    conn,
+                    "UPDATE web_push_subscriptions SET active = 0, updated_at = ? WHERE user_id = ? AND endpoint = ?",
+                    (now, user_id, endpoint),
+                )
+            else:
+                res = self._exec(
+                    conn,
+                    "UPDATE web_push_subscriptions SET active = 0, updated_at = ? WHERE endpoint = ?",
+                    (now, endpoint),
+                )
+            return int(res.rowcount or 0)
+
+    def claim_due_inactivity_reminders(
+        self,
+        *,
+        now_ts: Optional[float] = None,
+        inactivity_hours: float = 48.0,
+        min_repeat_hours: float = 120.0,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        """Detecta cuentas inactivas >= 48h y reclama el próximo recordatorio sin duplicados."""
+        now = now_ts if now_ts is not None else time.time()
+        cutoff = now - max(1.0, inactivity_hours) * 3600.0
+        min_repeat_sec = max(24.0, min_repeat_hours) * 3600.0
+        clamped = max(1, min(100, int(limit)))
+
+        with self._tx() as conn:
+            acc_rows = self._fetchall(
+                conn,
+                "SELECT user_id, email, full_name, plan, plan_source, created_at, updated_at, last_seen_at FROM web_accounts",
+            )
+            if not acc_rows:
+                return []
+
+            pac_stats = {
+                r["user_id"]: (int(r["cnt"] or 0), float(r["mx"] or 0.0))
+                for r in self._fetchall(
+                    conn,
+                    "SELECT user_id, COUNT(*) AS cnt, MAX(updated_at) AS mx FROM web_patients GROUP BY user_id",
+                )
+            }
+            cita_stats = {
+                r["user_id"]: (int(r["cnt"] or 0), float(r["mx"] or 0.0), int(r["realized_cnt"] or 0))
+                for r in self._fetchall(
+                    conn,
+                    """
+                    SELECT user_id,
+                           COUNT(*) AS cnt,
+                           MAX(updated_at) AS mx,
+                           SUM(CASE WHEN LOWER(estado) LIKE '%realizada%' THEN 1 ELSE 0 END) AS realized_cnt
+                    FROM web_appointments
+                    GROUP BY user_id
+                    """,
+                )
+            }
+            pago_stats = {
+                r["user_id"]: (int(r["cnt"] or 0), float(r["mx"] or 0.0), int(r["boleta_cnt"] or 0))
+                for r in self._fetchall(
+                    conn,
+                    """
+                    SELECT user_id,
+                           COUNT(*) AS cnt,
+                           MAX(updated_at) AS mx,
+                           SUM(CASE WHEN COALESCE(boleta_emitida, 0) = 1 THEN 1 ELSE 0 END) AS boleta_cnt
+                    FROM web_payments
+                    GROUP BY user_id
+                    """,
+                )
+            }
+            prof_ts = {
+                r["user_id"]: float(r["updated_at"] or 0.0)
+                for r in self._fetchall(conn, "SELECT user_id, updated_at FROM web_profiles")
+            }
+            last_rems = {}
+            for r in self._fetchall(
+                conn,
+                """
+                SELECT user_id, MAX(sent_at) AS last_sent, MAX(anchor_activity_at) AS last_anchor
+                FROM web_inactivity_reminders
+                GROUP BY user_id
+                """,
+            ):
+                last_rems[r["user_id"]] = (float(r["last_sent"] or 0.0), float(r["last_anchor"] or 0.0))
+
+            prefs_map = {
+                r["user_id"]: r
+                for r in self._fetchall(conn, "SELECT * FROM web_notification_preferences")
+            }
+            subs_by_user: dict[str, list[dict[str, str]]] = {}
+            for s in self._fetchall(
+                conn,
+                "SELECT id, user_id, endpoint, p256dh, auth FROM web_push_subscriptions WHERE active = 1",
+            ):
+                subs_by_user.setdefault(s["user_id"], []).append(
+                    {
+                        "id": str(s["id"]),
+                        "endpoint": str(s["endpoint"]),
+                        "p256dh": str(s["p256dh"]),
+                        "auth": str(s["auth"]),
+                    }
+                )
+
+            claims: list[dict[str, Any]] = []
+            for row in acc_rows:
+                if len(claims) >= clamped:
+                    break
+                uid = str(row["user_id"])
+                email = str(row.get("email") or "").strip()
+                plan_source = str(row.get("plan_source") or "free").strip()
+                is_internal, _ = _classify_internal_account(email, plan_source)
+                if is_internal or not email:
+                    continue
+
+                p_cnt, p_mx = pac_stats.get(uid, (0, 0.0))
+                a_cnt, a_mx, realized_cnt = cita_stats.get(uid, (0, 0.0, 0))
+                pay_cnt, pay_mx, boleta_cnt = pago_stats.get(uid, (0, 0.0, 0))
+                last_active = max(
+                    float(row.get("created_at") or 0.0),
+                    float(row.get("updated_at") or 0.0),
+                    float(row.get("last_seen_at") or 0.0),
+                    prof_ts.get(uid, 0.0),
+                    p_mx,
+                    a_mx,
+                    pay_mx,
+                )
+                if last_active <= 0.0 or last_active > cutoff:
+                    continue
+
+                last_sent, last_anchor = last_rems.get(uid, (0.0, 0.0))
+                if last_sent > 0.0:
+                    if (now - last_sent) < min_repeat_sec:
+                        continue
+                    # Si no ha vuelto a tener actividad nueva tras el último recordatorio, esperamos al menos 14 días para un único recordatorio extra
+                    if last_active <= last_anchor + 1.0 and (now - last_sent) < 14 * 86400.0:
+                        continue
+
+                pref = prefs_map.get(uid) or self._ensure_notif_pref_tx(conn, uid, now)
+                email_on = bool(int(pref.get("email_inactivity_enabled") or 0))
+                push_on = bool(int(pref.get("push_inactivity_enabled") or 0))
+                user_subs = subs_by_user.get(uid, []) if push_on else []
+                if not email_on and not user_subs:
+                    continue
+
+                if p_cnt == 0:
+                    stage = "add_patients"
+                elif a_cnt == 0:
+                    stage = "first_appointment"
+                elif boleta_cnt == 0 or realized_cnt > boleta_cnt or pay_cnt == 0:
+                    stage = "emit_boletas"
+                else:
+                    stage = "daily_routine"
+
+                rem_id = str(uuid.uuid4()).upper()
+                channel = "email+push" if (email_on and user_subs) else ("push" if user_subs else "email")
+                self._exec(
+                    conn,
+                    """
+                    INSERT INTO web_inactivity_reminders (id, user_id, channel, stage, anchor_activity_at, sent_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (rem_id, uid, channel, stage, last_active, now),
+                )
+                claims.append(
+                    {
+                        "reminderId": rem_id,
+                        "userId": uid,
+                        "email": email,
+                        "fullName": str(row.get("full_name") or "").strip(),
+                        "stage": stage,
+                        "emailEnabled": email_on,
+                        "unsubscribeToken": str(pref.get("unsubscribe_token") or ""),
+                        "pushSubscriptions": user_subs,
+                        "lastActiveAt": last_active,
+                        "counts": {
+                            "patients": p_cnt,
+                            "appointments": a_cnt,
+                            "payments": pay_cnt,
+                            "boletas": boleta_cnt,
+                        },
+                    }
+                )
+            return claims
+
+    def release_inactivity_claim(self, reminder_id: str) -> None:
+        with self._tx() as conn:
+            self._exec(conn, "DELETE FROM web_inactivity_reminders WHERE id = ?", (reminder_id,))
+
+    def get_inactivity_stats(self, now_ts: Optional[float] = None) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        with self._tx() as conn:
+            total_sent = int(
+                (self._fetchone(conn, "SELECT COUNT(*) AS c FROM web_inactivity_reminders") or {}).get("c") or 0
+            )
+            sent_48h = int(
+                (
+                    self._fetchone(
+                        conn,
+                        "SELECT COUNT(*) AS c FROM web_inactivity_reminders WHERE sent_at >= ?",
+                        (now - 48 * 3600.0,),
+                    )
+                    or {}
+                ).get("c")
+                or 0
+            )
+            push_active = int(
+                (
+                    self._fetchone(conn, "SELECT COUNT(*) AS c FROM web_push_subscriptions WHERE active = 1")
+                    or {}
+                ).get("c")
+                or 0
+            )
+            return {
+                "totalRemindersSent": total_sent,
+                "remindersLast48h": sent_48h,
+                "activePushSubscriptions": push_active,
+            }

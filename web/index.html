@@ -102,6 +102,36 @@
         </div>
     </section>
 
+    <section id="reel" class="section section-white">
+        <div class="container">
+            <div class="reel-showcase">
+                <div class="reel-copy">
+                    <span class="showcase-step">En 30 segundos · Flujo real</span>
+                    <h2 id="landing-reel-title">Así de simple es tu día a día en Sincronía</h2>
+                    <p id="landing-reel-caption" class="reel-lead">Mira en 30 segundos cómo pasas de revisar tu agenda del día a marcar la sesión realizada y emitir la boleta SII.</p>
+                    <ul class="reel-steps">
+                        <li><strong>Revisa tu resumen y agenda diaria</strong> sin planillas paralelas ni doble registro.</li>
+                        <li><strong>Marca la cita realizada</strong> y registra el cobro con un toque desde iPhone, Web o Android.</li>
+                        <li><strong>Emite tu boleta SII</strong> y envía el PDF oficial al paciente al instante.</li>
+                    </ul>
+                    <div class="hero-cta-group" style="justify-content: flex-start; margin-top: 20px;">
+                        <a href="/app/?mode=register" class="btn-trial-primary">Empezar mis 30 días gratis</a>
+                        <a href="/app/?mode=login" class="btn-secondary-web">Ir a la Web App</a>
+                    </div>
+                </div>
+
+                <div class="reel-player-wrap">
+                    <div class="reel-phone-frame">
+                        <video id="landing-reel-video" controls playsinline preload="metadata" poster="/assets/reel-gestion-poster.jpg">
+                            <source id="landing-reel-source" src="/media/reel-dia-a-dia.mp4" type="video/mp4">
+                            Tu navegador no soporta reproducción de video HTML5.
+                        </video>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
     <section id="funciones" class="section">
         <div class="container">
             <div class="section-header">
@@ -675,6 +705,31 @@
                             priceEl.replaceChildren.apply(priceEl, nodes);
                         }
                     });
+                })
+                .catch(function () {});
+        })();
+
+        (function syncLandingReel() {
+            fetch("/api/v1/public/landing-reel")
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (data) {
+                    if (!data || !data.available || !data.videoUrl) return;
+                    var titleEl = document.getElementById("landing-reel-title");
+                    var captionEl = document.getElementById("landing-reel-caption");
+                    var videoEl = document.getElementById("landing-reel-video");
+                    var sourceEl = document.getElementById("landing-reel-source");
+                    if (titleEl && data.title) titleEl.textContent = data.title;
+                    if (captionEl && data.caption) captionEl.textContent = data.caption;
+                    if (videoEl && data.hasCustomReel) {
+                        videoEl.removeAttribute("poster");
+                    }
+                    if (videoEl && sourceEl) {
+                        var currentSrc = sourceEl.getAttribute("src") || "";
+                        if (currentSrc !== data.videoUrl) {
+                            sourceEl.setAttribute("src", data.videoUrl);
+                            videoEl.load();
+                        }
+                    }
                 })
                 .catch(function () {});
         })();

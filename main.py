@@ -46,7 +46,16 @@ from sii_automator import (
 )
 from storekit_verifier import seleccionar_mejor_entitlement
 from tenant_store import QuotaStatus, TenantStore, mascarar_rut, periodo_actual_chile
-from web_routes import build_web_router, is_launch_promo_active, process_due_review_invites
+from web_routes import (
+    _DEFAULT_REEL_PATH,
+    _MAX_LANDING_REEL_BYTES,
+    build_web_router,
+    get_landing_reel_metadata,
+    is_launch_promo_active,
+    process_due_inactivity_reminders,
+    process_due_review_invites,
+    resolve_landing_reel_custom_path,
+)
 from web_store import WebStore
 
 load_dotenv()
@@ -57,11 +66,9 @@ ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").strip().lower() == "true"
 @asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
     scheduler_task: Optional[asyncio.Task] = None
-    enabled = (
-        os.getenv("ENABLE_REVIEW_SCHEDULER", "true").strip().lower() == "true"
-        and "unittest" not in sys.modules
-        and "pytest" not in sys.modules
-    )
+    inactivity_task: Optional[asyncio.Task] = None
+    is_test_env = "unittest" in sys.modules or "pytest" in sys.modules
+    enabled = os.getenv("ENABLE_REVIEW_SCHEDULER", "true").strip().lower() == "true" and not is_test_env
     if enabled:
         poll_raw = os.getenv("REVIEW_EMAIL_POLL_SECONDS", "300").strip()
         try:
@@ -84,15 +91,41 @@ async def _app_lifespan(_app: FastAPI):
 
         scheduler_task = asyncio.create_task(_review_invite_loop())
 
+    inactivity_enabled = (
+        os.getenv("ENABLE_INACTIVITY_SCHEDULER", "true").strip().lower() == "true" and not is_test_env
+    )
+    if inactivity_enabled:
+        inact_poll_raw = os.getenv("INACTIVITY_POLL_SECONDS", "900").strip()
+        try:
+            inact_poll_sec = max(60, int(inact_poll_raw) if inact_poll_raw else 900)
+        except ValueError:
+            inact_poll_sec = 900
+
+        async def _inactivity_reminder_loop() -> None:
+            await asyncio.sleep(45)
+            while True:
+                try:
+                    ws = get_web_store()
+                    if ws.target != ":memory:":
+                        await process_due_inactivity_reminders(ws)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    print(f"Fallo no bloqueante en planificador de recordatorios 48h: {exc}", flush=True)
+                await asyncio.sleep(inact_poll_sec)
+
+        inactivity_task = asyncio.create_task(_inactivity_reminder_loop())
+
     try:
         yield
     finally:
-        if scheduler_task is not None and not scheduler_task.done():
-            scheduler_task.cancel()
-            try:
-                await scheduler_task
-            except asyncio.CancelledError:
-                pass
+        for t in (scheduler_task, inactivity_task):
+            if t is not None and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
 
 
 app = FastAPI(
@@ -1292,6 +1325,26 @@ async def web_asset(asset_name: str):
     return _serve_web_file(f"assets/{asset_name}", cache_seconds=86400)
 
 
+@app.api_route("/media/reel-dia-a-dia.mp4", methods=["GET", "HEAD"], include_in_schema=False)
+async def web_landing_reel_media():
+    custom_path = resolve_landing_reel_custom_path()
+    target = custom_path if (custom_path.is_file() and custom_path.stat().st_size > 0) else _DEFAULT_REEL_PATH
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Reel no disponible.")
+    ext = target.suffix.lower()
+    media_type = "video/webm" if ext == ".webm" else ("video/quicktime" if ext == ".mov" else "video/mp4")
+    return FileResponse(
+        path=target,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=300", "Accept-Ranges": "bytes"},
+    )
+
+
+@app.get("/api/v1/public/landing-reel", include_in_schema=False)
+async def public_landing_reel_info():
+    return get_landing_reel_metadata(get_web_store())
+
+
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {
@@ -1370,9 +1423,112 @@ async def obtener_metricas_en_vivo(
             "tasa_retencion_vigente": _tasa_retencion_actual(),
         },
         "trafico_en_memoria": _TRAFFIC_STATS.snapshot(),
+        "inactividad_48h": web_store.get_inactivity_stats(now_ts=now),
+        "landing_reel": get_landing_reel_metadata(web_store),
         **web_metrics,
         **tenant_metrics,
     }
+
+
+def _is_supported_video_header(head: bytes, content_type: str = "") -> bool:
+    if len(head) < 12:
+        return False
+    # MP4 / M4V / MOV ISO Base Media File (`....ftyp`)
+    if head[4:8] == b"ftyp":
+        return True
+    # WebM / Matroska EBML header
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return True
+    return False
+
+
+@app.post("/api/v1/admin/landing-reel", include_in_schema=False)
+async def admin_upload_landing_reel(
+    request: Request,
+    title: str = Query(default="", max_length=120),
+    caption: str = Query(default="", max_length=280),
+    x_admin_key: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    autenticar_admin(x_admin_key=x_admin_key, x_api_key=x_api_key, authorization=authorization)
+    target = resolve_landing_reel_custom_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    total_bytes = 0
+    header_buf = bytearray()
+
+    try:
+        with open(tmp_path, "wb") as fh:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > _MAX_LANDING_REEL_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="El reel supera el límite de 45 MB. Comprímelo a H.264 MP4 para web.",
+                    )
+                if len(header_buf) < 64:
+                    header_buf.extend(chunk[: 64 - len(header_buf)])
+                fh.write(chunk)
+        if total_bytes < 1024 or not _is_supported_video_header(bytes(header_buf), request.headers.get("content-type", "")):
+            raise HTTPException(
+                status_code=422,
+                detail="Archivo inválido. Sube un video MP4, MOV o WebM válido.",
+            )
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    web_store = get_web_store()
+    clean_title = limpiar_y_validar_texto_linea(title, "title")
+    clean_caption = limpiar_y_validar_texto_linea(caption, "caption")
+    web_store.set_config(
+        "landing_reel_meta",
+        json.dumps(
+            {
+                "title": clean_title,
+                "caption": clean_caption,
+                "updatedAt": time.time(),
+                "sizeBytes": total_bytes,
+            }
+        ),
+    )
+    return {"ok": True, "reel": get_landing_reel_metadata(web_store)}
+
+
+@app.delete("/api/v1/admin/landing-reel", include_in_schema=False)
+async def admin_reset_landing_reel(
+    x_admin_key: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    autenticar_admin(x_admin_key=x_admin_key, x_api_key=x_api_key, authorization=authorization)
+    target = resolve_landing_reel_custom_path()
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        pass
+    web_store = get_web_store()
+    web_store.delete_config("landing_reel_meta")
+    return {"ok": True, "reel": get_landing_reel_metadata(web_store)}
+
+
+@app.post("/api/v1/admin/notifications/run-inactivity", include_in_schema=False)
+async def admin_run_inactivity_notifications(
+    x_admin_key: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    autenticar_admin(x_admin_key=x_admin_key, x_api_key=x_api_key, authorization=authorization)
+    ws = get_web_store()
+    summary = await process_due_inactivity_reminders(ws)
+    return {"ok": True, "summary": summary, "stats": ws.get_inactivity_stats()}
 
 
 @app.post("/api/soporte", include_in_schema=False)

@@ -11,11 +11,12 @@ from urllib.parse import quote, urlparse
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from calendar_sync import (
@@ -42,7 +43,9 @@ from email_service import (
     enviar_invitacion_evaluacion_post_cita,
     enviar_mensaje_paciente_email,
     enviar_notificacion_reserva_publica,
+    enviar_recordatorio_inactividad_48h,
 )
+from web_push import get_or_create_vapid_keys, send_web_push_notification
 from google_play_billing import GooglePlayBillingError, verify_and_acknowledge_subscription
 from public_booking import (
     BookingError,
@@ -583,6 +586,218 @@ async def process_due_review_invites(
     return sent_count
 
 
+_DEFAULT_REEL_PATH = (Path(__file__).resolve().parent / "web" / "assets" / "reel-gestion-diaria.mp4").resolve()
+_DEFAULT_REEL_TITLE = "Así de simple es tu día a día en Sincronía"
+_DEFAULT_REEL_CAPTION = (
+    "Mira en 30 segundos cómo pasas de revisar tu agenda del día a marcar la sesión realizada y emitir la boleta SII."
+)
+_MAX_LANDING_REEL_BYTES = 45 * 1024 * 1024
+
+
+def resolve_landing_reel_custom_path() -> Path:
+    explicit = os.getenv("LANDING_REEL_PATH", "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    if os.path.isdir("/data") and os.access("/data", os.W_OK):
+        return Path("/data/landing_reel_custom.mp4")
+    return (Path(__file__).resolve().parent / "data" / "landing_reel_custom.mp4").resolve()
+
+
+def get_landing_reel_metadata(web_store: WebStore) -> dict[str, Any]:
+    custom_path = resolve_landing_reel_custom_path()
+    has_custom = custom_path.is_file() and custom_path.stat().st_size > 0
+    meta: dict[str, Any] = {}
+    raw_cfg = web_store.get_config("landing_reel_meta")
+    if raw_cfg:
+        try:
+            parsed = json.loads(raw_cfg)
+            if isinstance(parsed, dict):
+                meta = parsed
+        except (TypeError, ValueError):
+            pass
+    default_exists = _DEFAULT_REEL_PATH.is_file() and _DEFAULT_REEL_PATH.stat().st_size > 0
+    if has_custom:
+        updated_at = float(meta.get("updatedAt") or custom_path.stat().st_mtime)
+        size_bytes = int(custom_path.stat().st_size)
+    elif default_exists:
+        updated_at = float(_DEFAULT_REEL_PATH.stat().st_mtime)
+        size_bytes = int(_DEFAULT_REEL_PATH.stat().st_size)
+    else:
+        updated_at = 0.0
+        size_bytes = 0
+    title = str(meta.get("title") or "").strip() if has_custom else ""
+    caption = str(meta.get("caption") or "").strip() if has_custom else ""
+    version_tag = int(updated_at) if updated_at else 1
+    return {
+        "available": has_custom or default_exists,
+        "hasCustomReel": has_custom,
+        "title": title or _DEFAULT_REEL_TITLE,
+        "caption": caption or _DEFAULT_REEL_CAPTION,
+        "updatedAt": updated_at,
+        "sizeBytes": size_bytes,
+        "videoUrl": f"/media/reel-dia-a-dia.mp4?v={version_tag}",
+        "posterUrl": "/assets/reel-gestion-poster.jpg" if not has_custom else "",
+    }
+
+
+def _inactivity_stage_copy(stage: str) -> dict[str, Any]:
+    if stage == "add_patients":
+        return {
+            "asunto": "Sincronía: inicia tu gestión agregando tu primer paciente",
+            "titulo": "Da el primer paso en tu consulta",
+            "mensaje": (
+                "Pasaron más de 48 horas desde tu último ingreso y tu consulta aún espera para despegar. "
+                "Agregar tu primer paciente o importar tu listado te toma menos de dos minutos."
+            ),
+            "pasos": [
+                "Agrega tu primer paciente o importa tu planilla Excel/CSV sin digitar uno a uno.",
+                "Configura tu horario y activa tu Sitio Personal de Reservas.",
+                "Aprovecha tus 30 días gratis de Sincronía PRO para emitir boletas SII.",
+            ],
+            "ctaTexto": "Agregar primer paciente",
+            "ctaPath": "/app/?tab=pacientes",
+            "pushTitle": "Sincronía: agrega tu primer paciente",
+            "pushBody": "Inicia tu gestión hoy agregando pacientes o importando tu planilla Excel/CSV.",
+        }
+    if stage == "first_appointment":
+        return {
+            "asunto": "Sincronía: agenda tu próxima cita o activa reservas online",
+            "titulo": "Tus pacientes están listos: organiza tu agenda",
+            "mensaje": (
+                "Ya cargaste pacientes en Sincronía, pero llevas 48 horas sin registrar actividad. "
+                "Agenda tu primera cita o comparte tu link de reservas para que agenden contigo 24/7."
+            ),
+            "pasos": [
+                "Crea tu próxima cita en Agenda (Presencial u Online).",
+                "Comparte tu Sitio Personal de Reservas para recibir reservas sin topes.",
+                "Envía recordatorios por WhatsApp o correo en un clic.",
+            ],
+            "ctaTexto": "Ir a mi Agenda",
+            "ctaPath": "/app/?tab=agenda",
+            "pushTitle": "Sincronía: organiza tu agenda",
+            "pushBody": "Agenda una cita o activa tu Sitio Personal de Reservas en Sincronía.",
+        }
+    if stage == "emit_boletas":
+        return {
+            "asunto": "Sincronía: registra cobros y emite boletas SII en segundos",
+            "titulo": "Mantén tus cobros y boletas al día",
+            "mensaje": (
+                "Llevas más de 48 horas sin entrar a Sincronía. Recuerda registrar los pagos de tus sesiones "
+                "y emitir tus boletas SII directamente sin perder tiempo en trámites."
+            ),
+            "pasos": [
+                "Marca tus atenciones realizadas y registra pagos pendientes.",
+                "Emite tu Boleta de Honorarios o Boleta SII y envíala en PDF al paciente.",
+                "Revisa tus ingresos y montos por cobrar en Resumen.",
+            ],
+            "ctaTexto": "Ir a Cobros y SII",
+            "ctaPath": "/app/?tab=cobros",
+            "pushTitle": "Sincronía: cobros y boletas SII",
+            "pushBody": "Registra pagos recientes y emite tus boletas SII en un par de clics.",
+        }
+    return {
+        "asunto": "Sincronía: tu consulta te espera — revisa agenda y boletas",
+        "titulo": "¿Revisamos la gestión de tu semana?",
+        "mensaje": (
+            "Pasaron 48 horas desde tu última actividad en Sincronía. Pasa un momento para revisar tus próximas "
+            "citas, confirmaciones y boletas del mes."
+        ),
+        "pasos": [
+            "Revisa tus sesiones programadas para hoy y mañana.",
+            "Confirma pagos pendientes o boletas por emitir.",
+            "Actualiza tus horarios disponibles si abriste nuevos cupos.",
+        ],
+        "ctaTexto": "Abrir Sincronía",
+        "ctaPath": "/app/",
+        "pushTitle": "Tu consulta te espera en Sincronía",
+        "pushBody": "Llevas 48 h sin pasar: revisa tu agenda, pacientes y boletas SII.",
+    }
+
+
+async def process_due_inactivity_reminders(
+    web_store: WebStore,
+    *,
+    base_url: Optional[str] = None,
+    now_ts: Optional[float] = None,
+    inactivity_hours: Optional[float] = None,
+    limit: int = 40,
+) -> dict[str, int]:
+    """Despacha recordatorios por Correo y Web Push a cuentas con >= 48h de inactividad."""
+    hours_val = inactivity_hours if inactivity_hours is not None else float(
+        _env_int("INACTIVITY_REMINDER_HOURS", 48, minimum=1)
+    )
+    min_repeat = float(_env_int("INACTIVITY_REPEAT_HOURS", 120, minimum=24))
+    claims = web_store.claim_due_inactivity_reminders(
+        now_ts=now_ts,
+        inactivity_hours=hours_val,
+        min_repeat_hours=min_repeat,
+        limit=limit,
+    )
+    summary = {"claimed": len(claims), "emails_sent": 0, "pushes_sent": 0, "released": 0}
+    if not claims:
+        return summary
+
+    pub_base = (base_url or os.getenv("APP_PUBLIC_URL", "https://appsincronia.cl")).strip().rstrip("/")
+    vapid_keys = None
+    if any(c["pushSubscriptions"] for c in claims):
+        vapid_keys = get_or_create_vapid_keys(web_store)
+
+    for item in claims:
+        copy = _inactivity_stage_copy(item["stage"])
+        cta_url = f"{pub_base}{copy['ctaPath']}"
+        unsub_url = f"{pub_base}/api/v1/web/notifications/unsubscribe?token={quote(item['unsubscribeToken'], safe='')}"
+        delivered = False
+
+        if item["emailEnabled"]:
+            try:
+                ok_mail, _ = await enviar_recordatorio_inactividad_48h(
+                    destinatario=item["email"],
+                    nombre_profesional=item["fullName"],
+                    asunto=copy["asunto"],
+                    titulo=copy["titulo"],
+                    mensaje_principal=copy["mensaje"],
+                    pasos_sugeridos=copy["pasos"],
+                    cta_texto=copy["ctaTexto"],
+                    cta_url=cta_url,
+                    unsubscribe_url=unsub_url,
+                )
+            except Exception as exc:
+                print(f"Fallo enviando recordatorio 48h email ({item['userId']}): {exc}", flush=True)
+                ok_mail = False
+            if ok_mail:
+                summary["emails_sent"] += 1
+                delivered = True
+
+        if item["pushSubscriptions"] and vapid_keys is not None:
+            for sub in item["pushSubscriptions"]:
+                try:
+                    status, _code, _detail = await send_web_push_notification(
+                        subscription=sub,
+                        payload={
+                            "title": copy["pushTitle"],
+                            "body": copy["pushBody"],
+                            "url": copy["ctaPath"],
+                            "tag": f"sincronia-inactivity-{item['stage']}",
+                        },
+                        vapid_private_pem=vapid_keys["privatePem"],
+                        vapid_public_key_b64u=vapid_keys["publicKeyB64u"],
+                    )
+                except Exception as exc:
+                    print(f"Fallo enviando Web Push 48h ({item['userId']}): {exc}", flush=True)
+                    status = "error"
+                if status == "sent":
+                    summary["pushes_sent"] += 1
+                    delivered = True
+                elif status == "gone":
+                    web_store.deactivate_push_subscription(endpoint=sub["endpoint"], user_id=item["userId"])
+
+        if not delivered:
+            web_store.release_inactivity_claim(item["reminderId"])
+            summary["released"] += 1
+
+    return summary
+
+
 class AnnulWebBHERequest(BaseModel):
     claveTributaria: str = Field(default="", max_length=128)
     motivo: Literal["error_digitacion", "no_pago", "no_prestacion"] = "error_digitacion"
@@ -843,6 +1058,7 @@ def build_web_router(
         account = web_store.get_account_by_id(principal.user_id)
         if account is None:
             raise HTTPException(status_code=401, detail="Cuenta no encontrada o sesión expirada.")
+        web_store.touch_user_seen(account.user_id)
         rate_res = enforce_api_rate_limit(principal, extraer_ip_cliente(request))
         for k, v in headers_rate_limit(rate_res).items():
             response.headers[k] = v
@@ -3884,5 +4100,114 @@ def build_web_router(
             "ok": True,
             "reviewState": res["reviewState"],
         }
+
+    # --- Notificaciones 48h (Web Push + Preferencias Email) ---
+    class NotificationPreferencesUpdateRequest(BaseModel):
+        emailInactivityEnabled: Optional[bool] = None
+        pushInactivityEnabled: Optional[bool] = None
+
+    class WebPushKeysPayload(BaseModel):
+        p256dh: str = Field(min_length=40, max_length=256)
+        auth: str = Field(min_length=12, max_length=128)
+
+    class WebPushSubscribeRequest(BaseModel):
+        endpoint: str = Field(min_length=12, max_length=2048)
+        keys: WebPushKeysPayload
+
+    class WebPushUnsubscribeRequest(BaseModel):
+        endpoint: str = Field(min_length=12, max_length=2048)
+
+    @router.get("/notifications/vapid-public-key")
+    async def get_vapid_public_key():
+        keys = get_or_create_vapid_keys(get_web_store())
+        return {"publicKey": keys["publicKeyB64u"]}
+
+    @router.get("/notifications/preferences")
+    async def get_notification_preferences(
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        return get_web_store().get_notification_preferences(account.user_id)
+
+    @router.put("/notifications/preferences")
+    async def update_notification_preferences(
+        req: NotificationPreferencesUpdateRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        return get_web_store().update_notification_preferences(
+            account.user_id,
+            email_inactivity_enabled=req.emailInactivityEnabled,
+            push_inactivity_enabled=req.pushInactivityEnabled,
+        )
+
+    @router.post("/notifications/push/subscribe")
+    async def subscribe_web_push(
+        req: WebPushSubscribeRequest,
+        request: Request,
+        response: Response,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        endpoint = req.endpoint.strip()
+        if not endpoint.startswith("https://"):
+            raise HTTPException(status_code=422, detail="El endpoint Web Push debe usar HTTPS.")
+        web_store = get_web_store()
+        web_store.upsert_push_subscription(
+            user_id=account.user_id,
+            endpoint=endpoint,
+            p256dh=req.keys.p256dh.strip(),
+            auth=req.keys.auth.strip(),
+            user_agent=request.headers.get("user-agent", ""),
+        )
+        return {
+            "ok": True,
+            **web_store.update_notification_preferences(account.user_id, push_inactivity_enabled=True),
+        }
+
+    @router.delete("/notifications/push/subscribe")
+    async def unsubscribe_web_push(
+        request: Request,
+        response: Response,
+        endpoint: Optional[str] = Query(default=None),
+        req: Optional[WebPushUnsubscribeRequest] = None,
+        authorization: Optional[str] = Header(default=None),
+    ):
+        _, account = _require_web_user(request, response, authorization)
+        target_ep = (req.endpoint if req else endpoint or "").strip()
+        if not target_ep:
+            raise HTTPException(status_code=422, detail="Indica el endpoint a desactivar.")
+        web_store = get_web_store()
+        web_store.deactivate_push_subscription(endpoint=target_ep, user_id=account.user_id)
+        return {"ok": True, **web_store.get_notification_preferences(account.user_id)}
+
+    @router.get("/notifications/unsubscribe", include_in_schema=False)
+    async def unsubscribe_inactivity_emails(token: str = Query(default="")):
+        ok = get_web_store().unsubscribe_inactivity_by_token(token)
+        if not ok:
+            return HTMLResponse(
+                content=(
+                    "<!DOCTYPE html><html lang='es'><body style='font-family:sans-serif;padding:40px;text-align:center;'>"
+                    "<h2>Enlace inválido o vencido</h2>"
+                    "<p>Puedes ajustar tus recordatorios en <strong>Sincronía Web → Mi Consulta → Notificaciones</strong>.</p>"
+                    "<p><a href='/app/?mode=login'>Ir a Sincronía Web</a></p></body></html>"
+                ),
+                status_code=404,
+            )
+        return HTMLResponse(
+            content=(
+                "<!DOCTYPE html><html lang='es'><body style='font-family:sans-serif;padding:40px;text-align:center;background:#F8F7FC;color:#0F172A;'>"
+                "<div style='max-width:460px;margin:0 auto;background:#fff;padding:28px;border-radius:16px;border:1px solid #E2E8F0;'>"
+                "<h2 style='color:#6B21A8;margin-top:0;'>Recordatorios por correo desactivados</h2>"
+                "<p>Ya no recibirás correos de recordatorio cuando pases 48 horas sin ingresar.</p>"
+                "<p><a href='/app/?mode=login' style='color:#8525DE;font-weight:700;'>Volver a Sincronía Web</a></p>"
+                "</div></body></html>"
+            ),
+            status_code=200,
+        )
 
     return router

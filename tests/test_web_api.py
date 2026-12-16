@@ -2550,6 +2550,206 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertTrue(detail_pw.startswith("Ya existe una cuenta registrada con ese correo"))
             self.assertIn("Iniciar Sesión", detail_pw)
 
+    def test_web_push_crypto_rfc8291_y_preferencias_notificaciones(self):
+        import struct
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        from web_push import b64u_decode, b64u_encode, build_vapid_authorization, encrypt_web_push_payload
+
+        with patch.dict(os.environ, self.env, clear=False):
+            # 1. VAPID public key válida (P-256 uncompressed point de 65 bytes)
+            r_vapid = self.client.get("/api/v1/web/notifications/vapid-public-key")
+            self.assertEqual(r_vapid.status_code, 200, r_vapid.text)
+            pub_b64u = r_vapid.json()["publicKey"]
+            pub_raw = b64u_decode(pub_b64u)
+            self.assertEqual(len(pub_raw), 65)
+            self.assertEqual(pub_raw[0], 0x04)
+
+            # 2. Cifrado RFC 8291 round-trip real con par ECDH del navegador
+            ua_priv = ec.generate_private_key(ec.SECP256R1())
+            ua_pub = ua_priv.public_key().public_bytes(
+                encoding=serialization.Encoding.X962,
+                format=serialization.PublicFormat.UncompressedPoint,
+            )
+            auth_secret = os.urandom(16)
+            plaintext = json.dumps({"title": "Hola Sincronía", "body": "Prueba Push"}).encode("utf-8")
+            encrypted = encrypt_web_push_payload(
+                payload_bytes=plaintext,
+                p256dh_b64u=b64u_encode(ua_pub),
+                auth_b64u=b64u_encode(auth_secret),
+            )
+            salt = encrypted[:16]
+            rs = struct.unpack(">I", encrypted[16:20])[0]
+            idlen = encrypted[20]
+            as_pub_raw = encrypted[21 : 21 + idlen]
+            ciphertext = encrypted[21 + idlen :]
+            self.assertEqual(rs, 4096)
+            self.assertEqual(idlen, 65)
+            as_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), as_pub_raw)
+            shared = ua_priv.exchange(ec.ECDH(), as_pub)
+            ikm = HKDF(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=auth_secret,
+                info=b"WebPush: info\x00" + ua_pub + as_pub_raw,
+            ).derive(shared)
+            cek = HKDF(algorithm=hashes.SHA256(), length=16, salt=salt, info=b"Content-Encoding: aes128gcm\x00").derive(ikm)
+            nonce = HKDF(algorithm=hashes.SHA256(), length=12, salt=salt, info=b"Content-Encoding: nonce\x00").derive(ikm)
+            decrypted = AESGCM(cek).decrypt(nonce, ciphertext, None)
+            self.assertEqual(decrypted, plaintext + b"\x02")
+
+            # Verifica formato del header VAPID RFC 8292
+            vapid_cfg = json.loads(main.get_web_store().get_config("vapid_keys_v1") or "{}")
+            auth_hdr = build_vapid_authorization(
+                endpoint="https://fcm.googleapis.com/fcm/send/demo-token",
+                private_pem=vapid_cfg["privatePem"],
+                public_key_b64u=vapid_cfg["publicKeyB64u"],
+            )
+            self.assertTrue(auth_hdr.startswith("vapid t="))
+            self.assertIn(f", k={pub_b64u}", auth_hdr)
+
+            # 3. Endpoints de suscripción Push + preferencias + baja por token
+            reg = self._register("push.user@consulta.cl", "Dra. Push")
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+            r_sub = self.client.post(
+                "/api/v1/web/notifications/push/subscribe",
+                headers=headers,
+                json={
+                    "endpoint": "https://fcm.googleapis.com/fcm/send/sub-1234567890",
+                    "keys": {"p256dh": b64u_encode(ua_pub), "auth": b64u_encode(auth_secret)},
+                },
+            )
+            self.assertEqual(r_sub.status_code, 200, r_sub.text)
+            self.assertEqual(r_sub.json()["activePushSubscriptions"], 1)
+
+            r_pref = self.client.put(
+                "/api/v1/web/notifications/preferences",
+                headers=headers,
+                json={"emailInactivityEnabled": False},
+            )
+            self.assertEqual(r_pref.status_code, 200)
+            self.assertFalse(r_pref.json()["emailInactivityEnabled"])
+
+            r_unsub = self.client.delete(
+                "/api/v1/web/notifications/push/subscribe",
+                headers=headers,
+                params={"endpoint": "https://fcm.googleapis.com/fcm/send/sub-1234567890"},
+            )
+            self.assertEqual(r_unsub.status_code, 200)
+            self.assertEqual(r_unsub.json()["activePushSubscriptions"], 0)
+
+            bad_unsub = self.client.get("/api/v1/web/notifications/unsubscribe?token=invalido")
+            self.assertEqual(bad_unsub.status_code, 404)
+
+    def test_recordatorios_inactividad_48h_etapas_y_dedup(self):
+        import asyncio
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from web_push import b64u_encode
+        from web_routes import process_due_inactivity_reminders
+
+        sent_emails: list[dict] = []
+        sent_pushes: list[dict] = []
+
+        async def fake_inactivity_email(**kwargs):
+            sent_emails.append(kwargs)
+            return True, "ok"
+
+        async def fake_push_send(**kwargs):
+            sent_pushes.append(kwargs)
+            return "sent", 201, "ok"
+
+        with patch.dict(os.environ, self.env, clear=False):
+            # A: 0 pacientes -> "add_patients"
+            u_a = self._register("etapa.a@consulta.cl", "Ps. Ana")
+            uid_a = u_a.json()["account"]["userId"]
+
+            # B: 1 paciente, 0 citas -> "first_appointment"
+            u_b = self._register("etapa.b@consulta.cl", "Ps. Beto")
+            h_b = {"Authorization": f"Bearer {u_b.json()['access_token']}"}
+            uid_b = u_b.json()["account"]["userId"]
+            self.client.post("/api/v1/web/patients", headers=h_b, json={"nombre": "Paciente B", "valorSesion": 35000})
+
+            # C: 1 paciente, 1 cita realizada, 0 boletas SII + Web Push activo -> "emit_boletas"
+            u_c = self._register("etapa.c@consulta.cl", "Ps. Carla")
+            h_c = {"Authorization": f"Bearer {u_c.json()['access_token']}"}
+            uid_c = u_c.json()["account"]["userId"]
+            pac_c = self.client.post("/api/v1/web/patients", headers=h_c, json={"nombre": "Paciente C", "valorSesion": 40000}).json()
+            self.client.post(
+                "/api/v1/web/appointments",
+                headers=h_c,
+                json={"pacienteID": pac_c["id"], "nombrePaciente": "Paciente C", "fecha": "2026-12-10T14:00:00Z", "estado": "Realizada"},
+            )
+            ua_pub = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+                encoding=serialization.Encoding.X962,
+                format=serialization.PublicFormat.UncompressedPoint,
+            )
+            self.client.post(
+                "/api/v1/web/notifications/push/subscribe",
+                headers=h_c,
+                json={
+                    "endpoint": "https://fcm.googleapis.com/fcm/send/carla-48h",
+                    "keys": {"p256dh": b64u_encode(ua_pub), "auth": b64u_encode(os.urandom(16))},
+                },
+            )
+
+            # D: activa recientemente (<48h) -> NO notificar
+            self._register("activa.d@consulta.cl", "Ps. Daniela")
+
+            # QA interna -> ignorada siempre
+            u_qa = self._register("qa.inactiva@consulta.cl", "QA User")
+            uid_qa = u_qa.json()["account"]["userId"]
+
+            ws = main.get_web_store()
+            now = time.time()
+            stale = now - 52 * 3600.0
+            with ws._tx() as conn:
+                for uid in (uid_a, uid_b, uid_c, uid_qa):
+                    ws._exec(conn, "UPDATE web_accounts SET created_at = ?, updated_at = ?, last_seen_at = ? WHERE user_id = ?", (stale, stale, stale, uid))
+                ws._exec(conn, "UPDATE web_patients SET updated_at = ? WHERE user_id IN (?, ?)", (stale, uid_b, uid_c))
+                ws._exec(conn, "UPDATE web_appointments SET updated_at = ? WHERE user_id = ?", (stale, uid_c))
+                ws._exec(conn, "UPDATE web_profiles SET updated_at = ? WHERE user_id IN (?, ?, ?)", (stale, uid_a, uid_b, uid_c))
+                ws._exec(conn, "UPDATE web_push_subscriptions SET updated_at = ? WHERE user_id = ?", (stale, uid_c))
+
+            with (
+                patch("web_routes.enviar_recordatorio_inactividad_48h", fake_inactivity_email),
+                patch("web_routes.send_web_push_notification", fake_push_send),
+            ):
+                res1 = asyncio.run(process_due_inactivity_reminders(ws, now_ts=now))
+                self.assertEqual(res1["claimed"], 3)
+                self.assertEqual(res1["emails_sent"], 3)
+                self.assertEqual(res1["pushes_sent"], 1)
+
+                by_email = {m["destinatario"]: m["asunto"] for m in sent_emails}
+                self.assertIn("primer paciente", by_email["etapa.a@consulta.cl"].lower())
+                self.assertIn("agenda", by_email["etapa.b@consulta.cl"].lower())
+                self.assertIn("boletas sii", by_email["etapa.c@consulta.cl"].lower())
+                self.assertNotIn("activa.d@consulta.cl", by_email)
+                self.assertNotIn("qa.inactiva@consulta.cl", by_email)
+                self.assertEqual(len(sent_pushes), 1)
+                self.assertIn("boletas", sent_pushes[0]["payload"]["title"].lower())
+
+                # Segunda pasada 2h después -> 0 duplicados
+                res2 = asyncio.run(process_due_inactivity_reminders(ws, now_ts=now + 7200.0))
+                self.assertEqual(res2["claimed"], 0)
+
+                # Verifica endpoint admin /notifications/run-inactivity + baja por token en correo de A
+                admin_run = self.client.post(
+                    "/api/v1/admin/notifications/run-inactivity",
+                    headers={"X-Admin-Key": self.env["ADMIN_API_KEY"]},
+                )
+                self.assertEqual(admin_run.status_code, 200)
+                self.assertEqual(admin_run.json()["summary"]["claimed"], 0)
+
+                unsub_url_a = [m["unsubscribe_url"] for m in sent_emails if m["destinatario"] == "etapa.a@consulta.cl"][0]
+                token_a = unsub_url_a.split("token=")[-1]
+                r_unsub = self.client.get(f"/api/v1/web/notifications/unsubscribe?token={token_a}")
+                self.assertEqual(r_unsub.status_code, 200)
+                self.assertIn("desactivados", r_unsub.text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

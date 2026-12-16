@@ -361,6 +361,36 @@
         </div>
         <div id="email-test-result" class="hidden"></div>
       </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Reel en Portada (www.appsincronia.cl)</h2>
+          <div class="sub" id="reel-status-line" style="margin-bottom:10px;">Cargando estado del reel...</div>
+          <div class="row" style="align-items:flex-start;margin-bottom:12px;">
+            <video id="reel-admin-preview" controls playsinline muted style="width:140px;border-radius:12px;background:#0f172a;aspect-ratio:9/16;object-fit:cover;"></video>
+            <div class="grow" style="display:flex;flex-direction:column;gap:8px;min-width:200px;">
+              <input id="reel-title-input" type="text" maxlength="120" placeholder="Título en portada (ej. Así de simple es tu día a día en Sincronía)" />
+              <input id="reel-caption-input" type="text" maxlength="280" placeholder="Descripción breve bajo el título" />
+              <input id="reel-file-input" type="file" accept="video/mp4,video/quicktime,video/webm" />
+              <div class="row">
+                <button id="btn-upload-reel">Subir y publicar reel</button>
+                <button id="btn-reset-reel" class="danger">Restaurar por defecto</button>
+              </div>
+            </div>
+          </div>
+          <div id="reel-upload-feedback" class="hidden"></div>
+        </div>
+
+        <div class="card">
+          <h2>Notificaciones Automáticas (48 h sin uso)</h2>
+          <div class="sub" style="margin-bottom:10px;">El servidor revisa automáticamente cada 15 min y envía Correo + Web Push según avance del profesional (agregar pacientes, agendar, emitir boletas SII).</div>
+          <div class="kpi-foot" id="inactivity-stats-line" style="margin-bottom:12px;">Enviados total: 0 · Últimas 48h: 0 · Web Push activos: 0</div>
+          <div class="row">
+            <button id="btn-run-inactivity" class="secondary">Revisar y enviar pendientes ahora</button>
+          </div>
+          <div id="inactivity-run-feedback" class="hidden"></div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -664,6 +694,33 @@
         " · Activos: " + (pr.activos ?? 0) +
         " · Canjes acumulados: " + (pr.canjes_totales ?? 0);
 
+      const inact = data.inactividad_48h || {};
+      const inactEl = document.getElementById("inactivity-stats-line");
+      if (inactEl) {
+        inactEl.textContent =
+          "Enviados total: " + (inact.totalRemindersSent ?? 0) +
+          " · Últimas 48h: " + (inact.remindersLast48h ?? 0) +
+          " · Web Push activos: " + (inact.activePushSubscriptions ?? 0);
+      }
+
+      const reel = data.landing_reel || {};
+      const reelStatusEl = document.getElementById("reel-status-line");
+      const reelTitleEl = document.getElementById("reel-title-input");
+      const reelCapEl = document.getElementById("reel-caption-input");
+      const reelVidEl = document.getElementById("reel-admin-preview");
+      if (reelStatusEl) {
+        const mb = ((Number(reel.sizeBytes || 0)) / 1048576).toFixed(2);
+        reelStatusEl.textContent =
+          (reel.hasCustomReel ? "Reel personalizado activo" : "Reel pre-cargado por defecto") +
+          " · " + mb + " MB" +
+          (reel.updatedAt ? (" · Actualizado: " + fmtTs(reel.updatedAt)) : "");
+      }
+      if (reelTitleEl && !reelTitleEl.value && reel.title) reelTitleEl.value = reel.title;
+      if (reelCapEl && !reelCapEl.value && reel.caption) reelCapEl.value = reel.caption;
+      if (reelVidEl && reel.videoUrl && reelVidEl.getAttribute("src") !== reel.videoUrl) {
+        reelVidEl.setAttribute("src", reel.videoUrl);
+      }
+
       document.getElementById("status-line").textContent =
         "Actualizado: " + fmtTs(data.generated_at) + " (auto-refresco cada 30 s)";
     }
@@ -860,6 +917,123 @@
     });
     emailInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") document.getElementById("btn-test-email").click();
+    });
+
+    document.getElementById("btn-upload-reel").addEventListener("click", async () => {
+      const key = sessionStorage.getItem(STORAGE_KEY) || "";
+      const fileEl = document.getElementById("reel-file-input");
+      const title = document.getElementById("reel-title-input").value.trim();
+      const caption = document.getElementById("reel-caption-input").value.trim();
+      const out = document.getElementById("reel-upload-feedback");
+      const btn = document.getElementById("btn-upload-reel");
+      const file = fileEl && fileEl.files ? fileEl.files[0] : null;
+      if (!key) {
+        out.className = "err";
+        out.textContent = "Conéctate primero con tu ADMIN_API_KEY.";
+        return;
+      }
+      if (!file) {
+        out.className = "err";
+        out.textContent = "Selecciona un archivo de video .mp4, .mov o .webm.";
+        return;
+      }
+      if (file.size > 45 * 1024 * 1024) {
+        out.className = "err";
+        out.textContent = "El archivo supera los 45 MB permitidos.";
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "Subiendo reel...";
+      out.className = "sub";
+      out.textContent = "Subiendo video (" + (file.size / 1048576).toFixed(1) + " MB)...";
+      try {
+        const qs = new URLSearchParams();
+        if (title) qs.set("title", title);
+        if (caption) qs.set("caption", caption);
+        const resp = await fetch("/api/v1/admin/landing-reel?" + qs.toString(), {
+          method: "POST",
+          headers: { "X-Admin-Key": key, "Content-Type": file.type || "video/mp4" },
+          body: file,
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          out.className = "err";
+          out.textContent = "Error (" + resp.status + "): " + (body.detail || "No se pudo subir el reel.");
+          return;
+        }
+        out.className = "ok";
+        out.textContent = "Reel publicado en vivo en www.appsincronia.cl.";
+        fileEl.value = "";
+        loadAll();
+      } catch (e) {
+        out.className = "err";
+        out.textContent = "Error de red: " + String(e.message || e);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Subir y publicar reel";
+      }
+    });
+
+    document.getElementById("btn-reset-reel").addEventListener("click", async () => {
+      const key = sessionStorage.getItem(STORAGE_KEY) || "";
+      const out = document.getElementById("reel-upload-feedback");
+      if (!key) return;
+      try {
+        const resp = await fetch("/api/v1/admin/landing-reel", {
+          method: "DELETE",
+          headers: { "X-Admin-Key": key },
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          out.className = "err";
+          out.textContent = "Error (" + resp.status + "): " + (body.detail || "No se pudo restaurar.");
+          return;
+        }
+        out.className = "ok";
+        out.textContent = "Restaurado el reel pre-cargado por defecto.";
+        document.getElementById("reel-title-input").value = "";
+        document.getElementById("reel-caption-input").value = "";
+        loadAll();
+      } catch (e) {
+        out.className = "err";
+        out.textContent = "Error de red: " + String(e.message || e);
+      }
+    });
+
+    document.getElementById("btn-run-inactivity").addEventListener("click", async () => {
+      const key = sessionStorage.getItem(STORAGE_KEY) || "";
+      const out = document.getElementById("inactivity-run-feedback");
+      const btn = document.getElementById("btn-run-inactivity");
+      if (!key) return;
+      btn.disabled = true;
+      btn.textContent = "Revisando...";
+      out.className = "sub";
+      out.textContent = "Evaluando cuentas inactivas >= 48 h...";
+      try {
+        const resp = await fetch("/api/v1/admin/notifications/run-inactivity", {
+          method: "POST",
+          headers: { "X-Admin-Key": key },
+        });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          out.className = "err";
+          out.textContent = "Error (" + resp.status + "): " + (body.detail || "No se pudo ejecutar.");
+          return;
+        }
+        const s = body.summary || {};
+        out.className = "ok";
+        out.textContent =
+          "Listo · Detectadas: " + (s.claimed ?? 0) +
+          " · Correos enviados: " + (s.emails_sent ?? 0) +
+          " · Web Push enviados: " + (s.pushes_sent ?? 0);
+        loadAll();
+      } catch (e) {
+        out.className = "err";
+        out.textContent = "Error de red: " + String(e.message || e);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Revisar y enviar pendientes ahora";
+      }
     });
 
     if (sessionStorage.getItem(STORAGE_KEY)) {

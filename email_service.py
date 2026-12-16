@@ -923,3 +923,71 @@ async def enviar_aviso_nueva_evaluacion_profesional(
         reply_to="",
         client=client,
     )
+
+
+async def enviar_recordatorio_inactividad_48h(
+    *,
+    destinatario: str,
+    nombre_profesional: str,
+    asunto: str,
+    titulo: str,
+    mensaje_principal: str,
+    pasos_sugeridos: list[str],
+    cta_texto: str,
+    cta_url: str,
+    unsubscribe_url: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[bool, str]:
+    """Envía recordatorio de reactivación tras 48h sin uso en Sincronía (Email)."""
+    dest = _sanitizar_linea(destinatario)
+    if not dest:
+        return False, "Cuenta sin correo."
+    esc = html.escape
+    prof_mostrar = _sanitizar_linea(nombre_profesional) or "Hola"
+    saludo = f"Hola, {prof_mostrar}" if prof_mostrar.lower() != "hola" else "Hola"
+    pasos_limpios = [_sanitizar_linea(p) for p in pasos_sugeridos if _sanitizar_linea(p)][:4]
+    pasos_html = "".join(
+        f"<li style='margin-bottom:6px;'>{esc(p)}</li>" for p in pasos_limpios
+    )
+    lista_html = (
+        f"<ul style='margin:14px 0 18px;padding-left:20px;color:#334155;'>{pasos_html}</ul>"
+        if pasos_html
+        else ""
+    )
+    cuerpo_html = (
+        "<!DOCTYPE html><html lang='es'><body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#0F172A;background:#F8F7FC;padding:24px;'>"
+        "<div style='max-width:560px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:18px;overflow:hidden;'>"
+        "<div style='background:linear-gradient(135deg,#8525DE 0%,#B040D0 55%,#F06060 100%);padding:20px 24px;color:#FFFFFF;'>"
+        "<div style='font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;opacity:0.9;'>Sincronía · Gestión Clínica</div>"
+        f"<h2 style='margin:6px 0 0;font-size:20px;line-height:1.3;'>{esc(titulo)}</h2>"
+        "</div>"
+        "<div style='padding:22px 24px;font-size:14px;line-height:1.6;'>"
+        f"<p style='margin-top:0;'>{esc(saludo)},</p>"
+        f"<p>{esc(mensaje_principal)}</p>"
+        f"{lista_html}"
+        f"<p style='margin:20px 0;'><a href='{esc(cta_url)}' style='display:inline-block;background:#8525DE;color:#FFFFFF;text-decoration:none;font-weight:700;padding:12px 20px;border-radius:12px;'>{esc(cta_texto)}</a></p>"
+        "<p style='color:#64748B;font-size:12px;margin:18px 0 0;border-top:1px solid #E2E8F0;padding-top:14px;'>"
+        "Recibes este recordatorio porque pasaron más de 48 horas sin actividad en tu consulta Sincronía. "
+        f"<a href='{esc(unsubscribe_url)}' style='color:#6B21A8;'>Desactivar estos recordatorios</a> · "
+        "También puedes administrarlos en Mi Consulta → Notificaciones."
+        "</p>"
+        "</div></div></body></html>"
+    )
+    pasos_txt = "\n".join(f"- {p}" for p in pasos_limpios)
+    cuerpo_txt = (
+        f"{saludo},\n\n"
+        f"{titulo}\n\n"
+        f"{mensaje_principal}\n\n"
+        + (f"{pasos_txt}\n\n" if pasos_txt else "")
+        + f"{cta_texto}: {cta_url}\n\n"
+        + f"Desactivar recordatorios por inactividad: {unsubscribe_url}\n"
+    )
+    return await _despachar_correo_simple(
+        destinatario=dest,
+        asunto=_sanitizar_linea(asunto),
+        cuerpo_texto=cuerpo_txt,
+        cuerpo_html=cuerpo_html,
+        sender_name="Sincronía",
+        reply_to="",
+        client=client,
+    )

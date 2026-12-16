@@ -2233,6 +2233,56 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
         bad_asset = self.client.get("/assets/..%2Fmain.py")
         self.assertEqual(bad_asset.status_code, 404)
 
+        self.assertIn('id="landing-reel-video"', home.text)
+        self.assertIn('/media/reel-dia-a-dia.mp4', home.text)
+
+        reel_meta = self.client.get("/api/v1/public/landing-reel")
+        self.assertEqual(reel_meta.status_code, 200)
+        self.assertTrue(reel_meta.json()["available"])
+        self.assertFalse(reel_meta.json()["hasCustomReel"])
+
+        reel_head = self.client.head("/media/reel-dia-a-dia.mp4")
+        self.assertEqual(reel_head.status_code, 200)
+        self.assertIn("video/", reel_head.headers.get("content-type", ""))
+
+    def test_admin_landing_reel_upload_validacion_y_reset(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            custom_reel = os.path.join(tmpdir, "custom_reel.mp4")
+            with patch.dict(
+                os.environ,
+                {"ADMIN_API_KEY": "admin_reel_key_123", "LANDING_REEL_PATH": custom_reel},
+                clear=False,
+            ):
+                bad = self.client.post(
+                    "/api/v1/admin/landing-reel",
+                    headers={"X-Admin-Key": "admin_reel_key_123"},
+                    content=b"NOT_A_VIDEO_" + b"x" * 2048,
+                )
+                self.assertEqual(bad.status_code, 422)
+
+                fake_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\xab" * 2048
+                ok_up = self.client.post(
+                    "/api/v1/admin/landing-reel?title=Reel+Personalizado&caption=Flujo+Diario",
+                    headers={"X-Admin-Key": "admin_reel_key_123", "Content-Type": "video/mp4"},
+                    content=fake_mp4,
+                )
+                self.assertEqual(ok_up.status_code, 200, ok_up.text)
+                meta = ok_up.json()["reel"]
+                self.assertTrue(meta["hasCustomReel"])
+                self.assertEqual(meta["title"], "Reel Personalizado")
+
+                streamed = self.client.get("/media/reel-dia-a-dia.mp4")
+                self.assertEqual(streamed.status_code, 200)
+                self.assertEqual(streamed.content, fake_mp4)
+
+                reset = self.client.delete(
+                    "/api/v1/admin/landing-reel",
+                    headers={"X-Admin-Key": "admin_reel_key_123"},
+                )
+                self.assertEqual(reset.status_code, 200)
+                self.assertFalse(reset.json()["reel"]["hasCustomReel"])
+
     def test_formulario_soporte_publico_rate_limit_y_honeypot(self):
         with patch.dict(
             os.environ,
