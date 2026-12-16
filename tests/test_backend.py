@@ -2208,6 +2208,8 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
         self.assertEqual(home.status_code, 200)
         self.assertIn("https://apps.apple.com/app/id6833744970", home.text)
         self.assertIn('href="/app/"', home.text)
+        self.assertIn('href="/app/?mode=login"', home.text)
+        self.assertIn("Ir a la Web App", home.text)
         self.assertIn("https://developers.google.com/terms/api-services-user-data-policy", home.text)
 
         privacidad_html = self.client.get("/privacidad").text

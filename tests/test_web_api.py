@@ -2447,6 +2447,109 @@ class TestWebAndAndroidApi(unittest.TestCase):
         self.assertGreaterEqual(traffic["bot_requests"], 1)
         self.assertGreaterEqual(traffic["human_requests"], 1)
 
+    def test_register_409_diferencia_google_y_sincronizacion_inicial_desde_iphone(self):
+        class _FakeTokenInfoResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "aud": "test-google-client-id",
+                    "email_verified": "true",
+                    "email": "terapeuta.google@consulta.cl",
+                    "sub": "sub-google-sync-001",
+                    "name": "Ps. Andrea Google",
+                }
+
+        env_google = {**self.env, "GOOGLE_OAUTH_CLIENT_ID": "test-google-client-id"}
+        with patch.dict(os.environ, env_google, clear=False):
+            # 1. Usuaria crea cuenta en Web vía Google (sin contraseña) y la ve vacía (0 pacientes, 0 citas)
+            with patch("web_routes.httpx.AsyncClient.get", AsyncMock(return_value=_FakeTokenInfoResp())):
+                r_google = self.client.post("/api/v1/web/auth/google", json={"idToken": "fake-google-id-token-0123456789"})
+            self.assertEqual(r_google.status_code, 200, r_google.text)
+            google_body = r_google.json()
+            self.assertFalse(google_body["account"]["hasPassword"])
+            web_headers = {"Authorization": f"Bearer {google_body['access_token']}"}
+            self.assertEqual(self.client.get("/api/v1/web/patients", headers=web_headers).json()["items"], [])
+            self.assertEqual(self.client.get("/api/v1/web/appointments", headers=web_headers).json()["items"], [])
+
+            # 2. Desde iPhone intenta "Crear Cuenta" con ese mismo correo -> 409 con guía específica Google/Código
+            r_dup_google = self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": "terapeuta.google@consulta.cl", "password": "ClaveSegura123!", "fullName": "Andrea"},
+            )
+            self.assertEqual(r_dup_google.status_code, 409)
+            detail_google = r_dup_google.json()["detail"]
+            self.assertTrue(detail_google.startswith("Ya existe una cuenta registrada con ese correo"))
+            self.assertIn("Google", detail_google)
+            self.assertIn("Código", detail_google)
+
+            # 3. Al entrar en iPhone con Código correo sobre la cuenta vacía y sincronizar, los datos aparecen en la Web
+            with patch("web_routes.enviar_codigo_acceso_email", AsyncMock(return_value=(True, "ok"))):
+                r_req = self.client.post(
+                    "/api/v1/web/auth/email-code/request",
+                    json={"email": "terapeuta.google@consulta.cl"},
+                )
+                self.assertEqual(r_req.status_code, 200)
+            otp_code = main.get_web_store().create_email_code(
+                "terapeuta.google@consulta.cl", cooldown_seconds=0
+            )
+            r_ver = self.client.post(
+                "/api/v1/web/auth/email-code/verify",
+                json={"email": "terapeuta.google@consulta.cl", "code": otp_code},
+            )
+            self.assertEqual(r_ver.status_code, 200, r_ver.text)
+            self.assertEqual(r_ver.json()["account"]["userId"], google_body["account"]["userId"])
+
+            ios_headers = {"Authorization": f"Bearer {r_ver.json()['access_token']}"}
+            r_sync = self.client.post(
+                "/api/v1/web/sync",
+                headers=ios_headers,
+                json={
+                    "isInitialSync": True,
+                    "patients": [
+                        {
+                            "id": "11111111-2222-3333-4444-555555555555",
+                            "nombre": "Paciente Desde iPhone",
+                            "rut": "15.222.333-4",
+                            "valorSesion": 45000,
+                            "updatedAt": 1796900000.0,
+                        }
+                    ],
+                    "appointments": [
+                        {
+                            "id": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+                            "pacienteID": "11111111-2222-3333-4444-555555555555",
+                            "nombrePaciente": "Paciente Desde iPhone",
+                            "fecha": "2026-12-17T15:00:00Z",
+                            "estado": "Programada",
+                            "updatedAt": 1796900000.0,
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(r_sync.status_code, 200, r_sync.text)
+
+            patients_after = self.client.get("/api/v1/web/patients", headers=web_headers).json()["items"]
+            appts_after = self.client.get("/api/v1/web/appointments", headers=web_headers).json()["items"]
+            self.assertEqual(len(patients_after), 1)
+            self.assertEqual(patients_after[0]["nombre"], "Paciente Desde iPhone")
+            self.assertEqual(len(appts_after), 1)
+
+            # 4. Cuenta ya creada con contraseña -> 409 guía a Entrar / Iniciar Sesión
+            r_pw_ok = self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": "terapeuta.clave@consulta.cl", "password": "ClaveSegura123!", "fullName": "Ps. Clave"},
+            )
+            self.assertEqual(r_pw_ok.status_code, 200)
+            r_dup_pw = self.client.post(
+                "/api/v1/web/auth/register",
+                json={"email": "terapeuta.clave@consulta.cl", "password": "ClaveSegura123!", "fullName": "Ps. Clave"},
+            )
+            self.assertEqual(r_dup_pw.status_code, 409)
+            detail_pw = r_dup_pw.json()["detail"]
+            self.assertTrue(detail_pw.startswith("Ya existe una cuenta registrada con ese correo"))
+            self.assertIn("Iniciar Sesión", detail_pw)
+
 
 if __name__ == "__main__":
     unittest.main()

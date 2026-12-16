@@ -898,7 +898,22 @@ def build_web_router(
             attribution=attr_data,
         )
         if account is None:
-            raise HTTPException(status_code=409, detail="Ya existe una cuenta registrada con ese correo.")
+            if web_store.email_without_password_exists(email_clean):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Ya existe una cuenta registrada con ese correo (creada con Google o sin contraseña). "
+                        "En vez de crear cuenta nueva, entra usando 'Código' / 'Código correo' o 'Continuar con Google' "
+                        "para sincronizar tus datos."
+                    ),
+                )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Ya existe una cuenta registrada con ese correo. "
+                    "Entra usando 'Entrar' / 'Iniciar Sesión' (o 'Código') con ese mismo correo para sincronizar tus datos."
+                ),
+            )
         return _serialize_session_payload(account, get_store(), web_store)
 
     @router.post("/auth/login")

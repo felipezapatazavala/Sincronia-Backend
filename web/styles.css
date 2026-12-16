@@ -138,6 +138,25 @@ nav {
     box-shadow: 0 8px 20px rgba(15, 23, 42, 0.22);
 }
 
+.btn-header-outline {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--white);
+    color: var(--primary-dark) !important;
+    border: 1px solid rgba(133, 37, 222, 0.28);
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-weight: 700 !important;
+    transition: transform 0.2s, background 0.2s, border-color 0.2s;
+}
+
+.btn-header-outline:hover {
+    transform: translateY(-1px);
+    background: var(--primary-light);
+    border-color: rgba(133, 37, 222, 0.45);
+}
+
 /* Hero */
 .hero {
     padding: 46px 0 60px;
@@ -1023,14 +1042,16 @@ footer p {
     .nav-cta-row {
         width: 100%;
         justify-content: center;
+        flex-wrap: wrap;
         gap: 8px;
         margin-top: 2px;
     }
 
     .btn-header,
-    .btn-header-dark {
-        padding: 8px 14px;
-        font-size: 0.84rem;
+    .btn-header-dark,
+    .btn-header-outline {
+        padding: 8px 12px;
+        font-size: 0.82rem;
         white-space: nowrap;
     }
 
@@ -1162,7 +1183,8 @@ footer p {
     box-shadow: 0 16px 34px rgba(133, 37, 222, 0.36);
 }
 
-.btn-secondary-apple {
+.btn-secondary-apple,
+.btn-secondary-web {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1179,10 +1201,22 @@ footer p {
     transition: background 0.2s, border-color 0.2s, transform 0.2s;
 }
 
-.btn-secondary-apple:hover {
+.btn-secondary-apple:hover,
+.btn-secondary-web:hover {
     background: #F8FAFC;
     border-color: #94A3B8;
     transform: translateY(-1px);
+}
+
+.platform-cta .btn-secondary-web {
+    width: 100%;
+    border-color: rgba(133, 37, 222, 0.28);
+    color: var(--primary-dark);
+}
+
+.platform-cta .btn-secondary-web:hover {
+    background: var(--primary-light);
+    border-color: rgba(133, 37, 222, 0.45);
 }
 
 .hero-micro {
@@ -1586,7 +1620,8 @@ footer p {
     }
 
     .btn-trial-primary,
-    .btn-secondary-apple {
+    .btn-secondary-apple,
+    .btn-secondary-web {
         width: 100%;
     }
 
