@@ -2125,6 +2125,34 @@ class TestWebAndAndroidApi(unittest.TestCase):
             self.assertEqual(r_emit_inas.status_code, 200, r_emit_inas.text)
             self.assertEqual(r_emit_inas.json()["payment"]["folioBoleta"], 777)
 
+            # Si SII falla al emitir desde Web, responde HTTP 400 claro y no marca el cobro como emitido
+            pay_fail = self.client.post(
+                "/api/v1/web/payments",
+                headers=headers,
+                json={"pacienteID": p1["id"], "nombrePaciente": "Paciente Uno", "citaID": c_inas, "fecha": "2026-12-06T12:00:00Z", "monto": 35000},
+            ).json()["id"]
+            mock_fail = AsyncMock(
+                return_value=ResultadoEmisionSII(
+                    ok=False,
+                    estado="boton_emitir_no_encontrado",
+                    mensaje="No se encontró el botón definitivo de emisión en el borrador SII.",
+                    pasos_ejecutados=["Borrador generado en el SII"],
+                    alertas_sii=["Sin confirmación final"],
+                )
+            )
+            with patch("main.ejecutar_emision_sii", mock_fail):
+                r_emit_fail = self.client.post(
+                    f"/api/v1/web/payments/{pay_fail}/emitir-bhe",
+                    headers=headers,
+                    json={"claveTributaria": "clave123", "modoBorrador": False, "enviarCorreo": False},
+                )
+            self.assertEqual(r_emit_fail.status_code, 400, r_emit_fail.text)
+            self.assertIn("No se encontró el botón definitivo de emisión", r_emit_fail.json()["detail"])
+            self.assertIn("Paso: Borrador generado en el SII", r_emit_fail.json()["detail"])
+            pays_after_fail = self.client.get("/api/v1/web/payments", headers=headers).json()["items"]
+            pay_after_obj = next(x for x in pays_after_fail if x["id"] == pay_fail)
+            self.assertFalse(pay_after_obj["boletaEmitida"])
+
             # Async emitir con cuenta free y cuota 0 debe devolver 402 antes de encolar
             with main.get_web_store()._tx() as conn:
                 main.get_web_store()._exec(

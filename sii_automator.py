@@ -215,37 +215,49 @@ async def _buscar_y_clicar_en_frames(
     excluir: Optional[list[str]] = None,
     href_substrs: Optional[list[str]] = None,
 ) -> bool:
-    """Busca un enlace o botón visible en cualquier frame de la página y hace clic."""
+    """Busca un enlace o botón visible en cualquier frame de la página priorizando el orden de `textos`."""
     excluir = [e.lower() for e in (excluir or [])]
-    textos_lower = [t.lower() for t in textos]
-    hrefs_lower = [h.lower() for h in (href_substrs or [])]
+    textos_lower = [t.lower() for t in textos if t]
+    hrefs_lower = [h.lower() for h in (href_substrs or []) if h]
 
     for frame in [page.main_frame, *page.frames]:
         try:
             clicked = await frame.evaluate(
                 """([textos, excluir, hrefs]) => {
                     const els = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], span[role="button"]'));
-                    const matchHref = (el) => {
-                        if (!hrefs || hrefs.length === 0) return false;
-                        const href = (el.getAttribute('href') || '').toLowerCase();
-                        return hrefs.some(h => href.includes(h));
-                    };
+                    const visibles = [];
                     for (const el of els) {
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
                         const rect = el.getBoundingClientRect();
                         if (rect.width === 0 && rect.height === 0) continue;
                         const txt = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').toLowerCase().trim();
                         if (txt.length > 95) continue;
                         if (excluir.some(e => txt.includes(e))) continue;
-                        const isMatch = matchHref(el) || (txt && textos.some(t => txt.includes(t)));
-                        if (!isMatch) continue;
                         if (txt.includes('emisor de boleta') && el.getAttribute('aria-expanded') === 'true') {
                             continue;
                         }
-                        if (el.tagName.toLowerCase() === 'a') {
-                            el.removeAttribute('target');
+                        visibles.push({ el, txt, href: (el.getAttribute('href') || '').toLowerCase() });
+                    }
+
+                    const activar = (item) => {
+                        if (item.el.tagName.toLowerCase() === 'a') {
+                            item.el.removeAttribute('target');
                         }
-                        el.click();
+                        item.el.click();
                         return true;
+                    };
+
+                    if (hrefs && hrefs.length > 0) {
+                        for (const h of hrefs) {
+                            const hit = visibles.find(item => item.href.includes(h));
+                            if (hit) return activar(hit);
+                        }
+                    }
+                    for (const t of textos) {
+                        const exact = visibles.find(item => item.txt === t);
+                        if (exact) return activar(exact);
+                        const partial = visibles.find(item => item.txt && item.txt.includes(t));
+                        if (partial) return activar(partial);
                     }
                     return false;
                 }""",
@@ -819,7 +831,23 @@ async def _rellenar_formulario_bhe(
                 reg_target,
             )
             if reg_selected:
-                await page.wait_for_timeout(500)
+                # Esperar a que el selector de Comuna cargue opciones (0ms si es síncrono, hasta 2.5s si usa AJAX)
+                com_deadline = asyncio.get_running_loop().time() + 2.5
+                while asyncio.get_running_loop().time() < com_deadline:
+                    com_listo = await frame.evaluate(
+                        """() => {
+                            const norm = s => (s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase();
+                            const sel = Array.from(document.querySelectorAll('select')).find(s => {
+                                const n = (s.name + ' ' + s.id).toLowerCase();
+                                const firstOpt = norm(s.options[0]?.text || '');
+                                return (n.includes('comuna') || firstOpt.includes('comuna')) && !n.includes('emisor');
+                            });
+                            return !sel || sel.options.length > 1;
+                        }"""
+                    )
+                    if com_listo:
+                        break
+                    await page.wait_for_timeout(150)
 
             await frame.evaluate(
                 """(target) => {
@@ -1237,7 +1265,15 @@ async def _ejecutar_con_sesion_sii(
                     )
 
                 res = await operacion_fn(page, alertas_sii, timeout_ms)
-                _log_sii_stage("sii_operacion_done", t_start, extra=f"ok={getattr(res, 'ok', False)} estado={getattr(res, 'estado', '')}")
+                extra_log = f"ok={getattr(res, 'ok', False)} estado={getattr(res, 'estado', '')}"
+                if not getattr(res, "ok", False):
+                    url_safe = str(getattr(res, "url_final", "") or "").split("?", 1)[0].split("#", 1)[0][:120]
+                    btns_n = len(getattr(res, "botones_detectados", []) or [])
+                    pasos_res = getattr(res, "pasos_ejecutados", None) or []
+                    extra_log += f" pasos={len(pasos_res)} btns={btns_n}"
+                    if url_safe:
+                        extra_log += f" url={url_safe}"
+                _log_sii_stage("sii_operacion_done", t_start, extra=extra_log)
                 return res
 
             return await asyncio.wait_for(_correr_sesion(), timeout=total_budget)
@@ -1523,6 +1559,142 @@ def _evaluar_texto_resultado_anulacion(
     )
 
 
+_SII_ERROR_KEYWORDS = (
+    "sesión expirada",
+    "sesion expirada",
+    "tiempo de sesión",
+    "no es posible emitir",
+    "no puede emitir",
+    "debe ingresar",
+    "debe seleccionar",
+    "rut del destinatario no",
+    "rut destinatario no",
+    "no se encuentra habilitado",
+    "no corresponde a un contribuyente",
+    "obligatorio",
+    "supera el monto",
+    "no cumple",
+)
+
+
+async def _marcar_frames_formulario_sii(page: Page) -> None:
+    """Marca el documento actual para distinguir navegación real de rechazos client-side en BHE."""
+    for frame in [page.main_frame, *page.frames]:
+        try:
+            await frame.evaluate("() => { window.__sincroniaFormMarked = true; }")
+        except Exception:
+            continue
+
+
+async def _esperar_transicion_borrador_bhe(
+    page: Page,
+    alertas_sii: list[str],
+    alertas_antes: int,
+    timeout_ms: int,
+) -> Page:
+    """Espera tras 'Confirmar Emisión' hasta ver alerta, botón de emisión definitivo o HTML asentado."""
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=min(8000, timeout_ms))
+    except Exception:
+        pass
+
+    wait_budget_s = min(14.0, timeout_ms / 1000.0)
+    t0 = asyncio.get_running_loop().time()
+    deadline = t0 + wait_budget_s
+
+    while asyncio.get_running_loop().time() < deadline:
+        page = await _sincronizar_pagina_activa(page)
+        if len(alertas_sii) > alertas_antes:
+            return page
+
+        probe = None
+        for frame in [page.main_frame, *page.frames]:
+            try:
+                cur = await frame.evaluate(
+                    """() => {
+                        const txt = (document.body?.innerText || '').toLowerCase();
+                        const btns = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], span[role="button"]'))
+                            .filter(el => {
+                                if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                                const r = el.getBoundingClientRect();
+                                return r.width > 0 || r.height > 0;
+                            })
+                            .map(el => (el.innerText || el.value || el.getAttribute('aria-label') || '').toLowerCase().trim())
+                            .filter(Boolean);
+                        const hasConfirm = btns.some(b => b.includes('confirmar emisi'));
+                        const hasPrest = txt.includes('prestaci');
+                        const hasEmit = btns.some(b =>
+                            (b.includes('emitir boleta') || b.includes('emitir'))
+                            && !b.includes('emisor')
+                            && !b.includes('volver')
+                            && !b.includes('cancelar')
+                            && !b.includes('anular')
+                            && !b.includes('corregir')
+                        );
+                        return {
+                            hasConfirm,
+                            hasPrest,
+                            hasEmit,
+                            sameFormDoc: Boolean(window.__sincroniaFormMarked),
+                        };
+                    }"""
+                )
+                if cur:
+                    probe = cur
+                    if cur.get("hasEmit") and not (cur.get("hasConfirm") and cur.get("hasPrest")):
+                        return page
+            except Exception:
+                continue
+
+        elapsed_wait = asyncio.get_running_loop().time() - t0
+        if probe and probe.get("sameFormDoc") and probe.get("hasConfirm") and probe.get("hasPrest") and elapsed_wait >= 2.2:
+            return page
+        if probe and not probe.get("sameFormDoc") and not probe.get("hasConfirm") and elapsed_wait >= 2.5:
+            return page
+        await asyncio.sleep(0.25)
+    return page
+
+
+async def _extraer_mensaje_error_html_sii(page: Page, botones_sii: list[str], resumen_sii: str) -> Optional[str]:
+    """Detecta rechazos o validaciones renderizados en HTML por el SII (sin dialog JS) cuando falta Emitir."""
+    tiene_emitir = any(
+        ("emitir boleta" in b.lower() or "emitir" in b.lower())
+        and not any(x in b.lower() for x in ("emisor", "volver", "cancelar", "anular", "corregir"))
+        for b in botones_sii
+    )
+    if tiene_emitir:
+        return None
+
+    for frame in [page.main_frame, *page.frames]:
+        try:
+            dom_msgs = await frame.evaluate(
+                """() => {
+                    const els = Array.from(document.querySelectorAll(
+                        '.alert, .alert-danger, .alert-warning, [role="alert"], [class*="error" i], [class*="alerta" i], font[color="red"]'
+                    ));
+                    return els
+                        .filter(el => {
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 || r.height > 0;
+                        })
+                        .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
+                        .filter(t => t.length >= 6 && t.length <= 320);
+                }"""
+            )
+            for msg in dom_msgs:
+                low = msg.lower()
+                if any(k in low for k in ("error", "debe", "inválid", "invalido", "no es posible", "no puede", "obligatori", "rut", "sesión", "sesion", "atención", "atencion")):
+                    return msg
+        except Exception:
+            continue
+
+    resumen_clean = " ".join((resumen_sii or "").split())
+    resumen_low = resumen_clean.lower()
+    if any(k in resumen_low for k in _SII_ERROR_KEYWORDS):
+        return resumen_clean[:280]
+    return None
+
+
 async def ejecutar_emision_sii(
     rut_emisor: str,
     clave_tributaria: str,
@@ -1636,24 +1808,76 @@ async def ejecutar_emision_sii(
             )
 
         alertas_antes = len(alertas_sii)
-        await _buscar_y_clicar_en_frames(
+        await _marcar_frames_formulario_sii(page)
+        confirm_clicked = await _buscar_y_clicar_en_frames(
             page,
             ["confirmar emisión", "confirmar emision", "confirmar", "continuar", "borrador", "siguiente"],
+            excluir=["volver", "cancelar", "emisor", "anular"],
         )
-        await page.wait_for_load_state("domcontentloaded")
-        await page.wait_for_timeout(1200)
+        if not confirm_clicked:
+            resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+            captura = (
+                base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                if incluir_screenshot
+                else None
+            )
+            return ResultadoEmisionSII(
+                ok=False,
+                estado="formulario_no_encontrado",
+                mensaje=f"No se encontró el botón para avanzar al borrador BHE en SII (URL: {page.url}).",
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=captura,
+            )
+
+        page = await _esperar_transicion_borrador_bhe(
+            page=page,
+            alertas_sii=alertas_sii,
+            alertas_antes=alertas_antes,
+            timeout_ms=timeout_ms,
+        )
+
+        captcha_post = await _detectar_captcha_o_bloqueo(page)
+        if captcha_post:
+            resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
+            return ResultadoEmisionSII(
+                ok=False,
+                estado="requiere_captcha",
+                mensaje=captcha_post,
+                url_final=page.url,
+                resumen_sii=resumen_sii,
+                botones_detectados=botones_sii,
+                campos_formulario=campos_sii,
+                alertas_sii=alertas_sii,
+                pasos_ejecutados=pasos,
+                screenshot_base64=(
+                    base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
+                    if incluir_screenshot
+                    else None
+                ),
+            )
 
         resumen_sii, botones_sii, campos_sii = await _inspeccionar_vista_sii(page)
         nuevas_alertas = alertas_sii[alertas_antes:]
         sigue_en_formulario = any(
             "confirmar emisi" in b.lower() for b in botones_sii
         ) and any("prestaci" in resumen_sii.lower() for _ in [1])
+        error_html_sii = await _extraer_mensaje_error_html_sii(page, botones_sii, resumen_sii)
 
-        if nuevas_alertas or sigue_en_formulario:
+        if nuevas_alertas or sigue_en_formulario or error_html_sii:
             png_bytes = await page.screenshot(full_page=True)
             _guardar_preview_local_si_corresponde(png_bytes)
             captura = base64.b64encode(png_bytes).decode("ascii") if incluir_screenshot else None
-            motivo = "; ".join(nuevas_alertas) if nuevas_alertas else "El SII mantuvo el formulario sin avanzar al borrador."
+            if nuevas_alertas:
+                motivo = "; ".join(nuevas_alertas)
+            elif error_html_sii:
+                motivo = error_html_sii
+            else:
+                motivo = "El SII mantuvo el formulario sin avanzar al borrador."
             return ResultadoEmisionSII(
                 ok=False,
                 estado="error_validacion_formulario",
@@ -1689,19 +1913,50 @@ async def ejecutar_emision_sii(
         emitido = await _buscar_y_clicar_en_frames(
             page,
             ["emitir boleta", "emitir"],
-            excluir=["emisor"],
+            excluir=["emisor", "volver", "cancelar", "anular", "corregir"],
         )
         if not emitido:
+            _, page = await _esperar_en_frames(
+                page,
+                "() => Array.from(document.querySelectorAll('a, button, input[type=\"submit\"], input[type=\"button\"], span[role=\"button\"]')).some(el => { const txt = (el.innerText || el.value || '').toLowerCase(); return (txt.includes('emitir boleta') || txt.includes('emitir')) && !txt.includes('emisor') && !txt.includes('volver') && !txt.includes('cancelar') && !txt.includes('anular'); })",
+                timeout_s=2.5,
+            )
+            emitido = await _buscar_y_clicar_en_frames(
+                page,
+                ["emitir boleta", "emitir"],
+                excluir=["emisor", "volver", "cancelar", "anular", "corregir"],
+            )
+        if not emitido:
+            resumen_post, botones_post, campos_post = await _inspeccionar_vista_sii(page)
+            err_post = await _extraer_mensaje_error_html_sii(page, botones_post, resumen_post)
             captura = (
                 base64.b64encode(await page.screenshot(full_page=True)).decode("ascii")
                 if incluir_screenshot
                 else None
             )
+            if err_post:
+                return ResultadoEmisionSII(
+                    ok=False,
+                    estado="error_validacion_formulario",
+                    mensaje=f"Validación SII en borrador: {err_post}",
+                    url_final=page.url,
+                    resumen_sii=resumen_post,
+                    botones_detectados=botones_post,
+                    campos_formulario=campos_post,
+                    alertas_sii=alertas_sii,
+                    pasos_ejecutados=pasos,
+                    screenshot_base64=captura,
+                )
+            botones_hint = ", ".join(botones_post[:5]) if botones_post else "ninguno visible"
             return ResultadoEmisionSII(
                 ok=False,
                 estado="boton_emitir_no_encontrado",
-                mensaje="No se encontró el botón definitivo de emisión en el borrador SII.",
+                mensaje=f"No se encontró el botón definitivo de emisión en el borrador SII (Botones visibles: {botones_hint}).",
                 url_final=page.url,
+                resumen_sii=resumen_post,
+                botones_detectados=botones_post,
+                campos_formulario=campos_post,
+                alertas_sii=alertas_sii,
                 pasos_ejecutados=pasos,
                 screenshot_base64=captura,
             )

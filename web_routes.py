@@ -1922,6 +1922,16 @@ def build_web_router(
             idempotency_key=idem_key,
         )
         res = await process_emission(emit_req, idem_key, principal)
+        if not res.ok:
+            detail_parts = [res.mensaje]
+            ultimo_paso = res.pasos_ejecutados[-1].strip() if res.pasos_ejecutados else ""
+            if ultimo_paso and ultimo_paso not in res.mensaje:
+                detail_parts.append(f"(Paso: {ultimo_paso})")
+            if res.alertas_sii:
+                alerta_txt = "; ".join(str(a).strip() for a in res.alertas_sii if str(a).strip())
+                if alerta_txt and alerta_txt not in res.mensaje:
+                    detail_parts.append(f"(SII: {alerta_txt})")
+            raise HTTPException(status_code=400, detail=" ".join(detail_parts))
         if res.ok and res.estado == "emitida" and not req.modoBorrador:
             enviado_ok = bool(res.correo_enviado)
             payment = web_store.upsert_payment(

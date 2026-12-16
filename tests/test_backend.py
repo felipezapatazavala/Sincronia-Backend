@@ -224,6 +224,114 @@ async def _mock_sii_route(route: Route) -> None:
         )
         return
 
+    if "/bhe-borrador-cgi-lento" in url:
+        await asyncio.sleep(1.9)
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h2>Borrador de Boleta de Honorarios</h2>
+            <a href="https://mock-sii.local/bhe-emitida">Emitir boleta de honorarios electrónica</a>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-form-cgi-lento" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <a href="https://mock-sii.local/bhe-wrong-nav">Continuar</a>
+            <form id="bheForm" action="https://mock-sii.local/bhe-borrador-cgi-lento" method="get">
+              <table>
+                <tr><td>Rut Destinatario</td><td><input name="rut_dest" />-<input name="dv_dest" /></td></tr>
+                <tr><td>Nombres Destinatario</td><td><input name="nombre_dest" /></td></tr>
+                <tr><td>Domicilio Destinatario</td><td><input name="txt_domicilio" /></td></tr>
+                <tr><td>Región</td><td>
+                  <select id="sel_reg" name="region" onchange="setTimeout(cargarComunasAsync, 750)">
+                    <option value="">Seleccione Región</option>
+                    <option value="13">REGION METROPOLITANA</option>
+                  </select>
+                </td></tr>
+                <tr><td>Comuna</td><td>
+                  <select id="sel_com" name="comuna">
+                    <option value="">Seleccione Comuna</option>
+                  </select>
+                </td></tr>
+                <tr><td>Prestación 1</td><td><input id="p1" name="txt_p1" /></td><td>Valor 1</td><td><input id="v1" name="valor1" /></td></tr>
+              </table>
+              <button type="submit">Confirmar Emisión</button>
+            </form>
+            <script>
+              function cargarComunasAsync() {
+                document.getElementById('sel_com').innerHTML =
+                  '<option value="">Seleccione Comuna</option><option value="SANTIAGO">SANTIAGO</option>';
+              }
+            </script>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-html-error" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h2>Atención Contribuyente</h2>
+            <div class="alert-danger">No es posible emitir BHE: el RUT del destinatario no es válido ante SII.</div>
+            <a href="https://mock-sii.local/bhe-menu">Volver</a>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-form-html-error" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <form action="https://mock-sii.local/bhe-html-error" method="get">
+              <table>
+                <tr><td>Rut Destinatario</td><td><input name="rut_dest" />-<input name="dv_dest" /></td></tr>
+                <tr><td>Nombres Destinatario</td><td><input name="nombre_dest" /></td></tr>
+                <tr><td>Domicilio Destinatario</td><td><input name="txt_domicilio" /></td></tr>
+                <tr><td>Prestación 1</td><td><input id="p1" name="txt_p1" /></td><td>Valor 1</td><td><input id="v1" name="valor1" /></td></tr>
+              </table>
+              <button type="submit">Confirmar Emisión</button>
+            </form>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-borrador-sin-emitir" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <h2>Borrador de Boleta de Honorarios</h2>
+            <p>Vista generada para revisión.</p>
+            <button type="button">Volver al inicio</button>
+            </body></html>""",
+        )
+        return
+
+    if "/bhe-form-sin-emitir" in url:
+        await route.fulfill(
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body="""<!doctype html><html><body>
+            <form action="https://mock-sii.local/bhe-borrador-sin-emitir" method="get">
+              <table>
+                <tr><td>Rut Destinatario</td><td><input name="rut_dest" />-<input name="dv_dest" /></td></tr>
+                <tr><td>Nombres Destinatario</td><td><input name="nombre_dest" /></td></tr>
+                <tr><td>Domicilio Destinatario</td><td><input name="txt_domicilio" /></td></tr>
+                <tr><td>Prestación 1</td><td><input id="p1" name="txt_p1" /></td><td>Valor 1</td><td><input id="v1" name="valor1" /></td></tr>
+              </table>
+              <button type="submit">Confirmar Emisión</button>
+            </form>
+            </body></html>""",
+        )
+        return
+
     if "/bhe-form" in url:
         await route.fulfill(
             status=200,
@@ -1388,6 +1496,64 @@ class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(res_rep_no_sel.ok)
             self.assertEqual(res_rep_no_sel.estado, "emisor_no_habilitado")
+
+    async def test_bhe_cgi_lento_prioridad_boton_y_diagnostico_html_error(self):
+        with patch("sii_automator.async_playwright", _patched_async_playwright):
+            # 1) Prioriza "Confirmar Emisión" sobre "Continuar" previo, espera Comuna AJAX y CGI borrador > 1.2s
+            res_ok = await ejecutar_emision_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret123",
+                rut_receptor="12345678-5",
+                nombre_receptor="Juan Pérez",
+                direccion_receptor="Av. Providencia 123",
+                monto_bruto=47198,
+                glosa="Atención psicológica",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_bhe_url=f"{self.base_url}/bhe-form-cgi-lento",
+                sii_portal_url=self.base_url,
+            )
+            self.assertTrue(res_ok.ok, res_ok.mensaje)
+            self.assertEqual(res_ok.estado, "emitida")
+            self.assertEqual(res_ok.folio, 4521)
+
+            # 2) Rechazo HTML del SII sin alert JS reporta error_validacion_formulario con mensaje real SII
+            res_html_err = await ejecutar_emision_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret123",
+                rut_receptor="12345678-5",
+                nombre_receptor="Juan Pérez",
+                direccion_receptor="Av. Providencia 123",
+                monto_bruto=47198,
+                glosa="Atención psicológica",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_bhe_url=f"{self.base_url}/bhe-form-html-error",
+                sii_portal_url=self.base_url,
+            )
+            self.assertFalse(res_html_err.ok)
+            self.assertEqual(res_html_err.estado, "error_validacion_formulario")
+            self.assertIn("no es válido ante SII", res_html_err.mensaje)
+            self.assertIn("Volver", res_html_err.botones_detectados)
+
+            # 3) Si falta el botón definitivo Emitir, devuelve botones detectados y resumen para diagnóstico
+            res_sin_emitir = await ejecutar_emision_sii(
+                rut_emisor="11111111-1",
+                clave_tributaria="secret123",
+                rut_receptor="12345678-5",
+                nombre_receptor="Juan Pérez",
+                direccion_receptor="Av. Providencia 123",
+                monto_bruto=47198,
+                glosa="Atención psicológica",
+                modo_borrador=False,
+                sii_login_url=f"{self.base_url}/login",
+                sii_bhe_url=f"{self.base_url}/bhe-form-sin-emitir",
+                sii_portal_url=self.base_url,
+            )
+            self.assertFalse(res_sin_emitir.ok)
+            self.assertEqual(res_sin_emitir.estado, "boton_emitir_no_encontrado")
+            self.assertIn("Volver al inicio", res_sin_emitir.botones_detectados)
+            self.assertIn("Volver al inicio", res_sin_emitir.mensaje)
 
 
 class TestApiEndpoints(unittest.TestCase):
