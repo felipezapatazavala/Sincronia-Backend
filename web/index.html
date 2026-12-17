@@ -88,15 +88,15 @@
                 <div class="showcase-card">
                     <div class="showcase-header">
                         <div class="showcase-header-left">
-                            <span class="showcase-step">En tiempo real</span>
-                            <span class="showcase-title">Tu Agenda Clínica</span>
+                            <span class="showcase-step">Nueva interfaz</span>
+                            <span class="showcase-title">Agenda en Tiempo Real</span>
                         </div>
-                        <span class="showcase-url-pill">Sincronizada con Google</span>
+                        <span class="showcase-url-pill">iPhone y Web App</span>
                     </div>
                     <div class="showcase-media-photo">
-                        <img src="/assets/agenda-clinica-reel.jpg" alt="Agenda Clínica de Sincronía en iPhone mostrando citas confirmadas del miércoles 2 de diciembre junto a bloques de Google Calendar y almuerzo" loading="eager">
+                        <img src="/assets/agenda-clinica-reel.jpg" alt="Nueva interfaz de Agenda en Sincronía mostrando vista Día limpia con sesiones confirmadas, bloqueos y barra inferior Inicio, Agenda, Pacientes, Finanzas y Mi consulta" loading="eager">
                     </div>
-                    <p class="showcase-caption">Cada reserva aparece al instante en tu día junto a Google Calendar, tus bloqueos horarios y el estado de pago.</p>
+                    <p class="showcase-caption">Cada reserva online entra directo a tu vista Día junto a Google Calendar, bloqueos horarios y estado de pago sin saturación visual.</p>
                 </div>
             </div>
         </div>
@@ -106,15 +106,15 @@
         <div class="container">
             <div class="reel-showcase">
                 <div class="reel-copy">
-                    <span class="showcase-step">En 30 segundos · Flujo real</span>
+                    <span class="showcase-step">En 15 segundos · Nueva interfaz</span>
                     <h2 id="landing-reel-title">Así de simple es tu día a día en Sincronía</h2>
-                    <p id="landing-reel-caption" class="reel-lead">Mira en 30 segundos cómo pasas de revisar tu agenda del día a marcar la sesión realizada y emitir la boleta SII.</p>
+                    <p id="landing-reel-caption" class="reel-lead">Mira en 15 segundos cómo confirmas asistencias en Inicio, cobras en un toque desde Finanzas y sigues tus Estadísticas.</p>
                     <ul class="reel-steps">
-                        <li><strong>Revisa tu resumen y agenda diaria</strong> sin planillas paralelas ni doble registro.</li>
-                        <li><strong>Marca la cita realizada</strong> y registra el cobro con un toque desde iPhone, Web o Android.</li>
-                        <li><strong>Emite tu boleta SII</strong> y envía el PDF oficial al paciente al instante.</li>
+                        <li><strong>Abre Inicio y confirma asistencias</strong> al terminar la sesión sin salir de tu pantalla principal.</li>
+                        <li><strong>Registra el cobro en un toque</strong> desde Por cobrar con saldo pendiente siempre actualizado.</li>
+                        <li><strong>Sigue tus Estadísticas y boletas SII</strong> con ingresos, promedio y proyección al instante.</li>
                     </ul>
-                    <div class="hero-cta-group" style="justify-content: flex-start; margin-top: 20px;">
+                    <div class="hero-cta-group reel-cta-group">
                         <a href="/app/?mode=register" class="btn-trial-primary">Empezar mis 30 días gratis</a>
                         <a href="/app/?mode=login" class="btn-secondary-web">Ir a la Web App</a>
                     </div>
@@ -122,8 +122,8 @@
 
                 <div class="reel-player-wrap">
                     <div class="reel-phone-frame">
-                        <video id="landing-reel-video" controls playsinline preload="metadata" poster="/assets/reel-gestion-poster.jpg">
-                            <source id="landing-reel-source" src="/media/reel-dia-a-dia.mp4" type="video/mp4">
+                        <video id="landing-reel-video" controls playsinline preload="metadata" poster="/assets/reel-gestion-poster.jpg?v=20261217">
+                            <source id="landing-reel-source" src="/media/reel-dia-a-dia.mp4?v=20261217" type="video/mp4">
                             Tu navegador no soporta reproducción de video HTML5.
                         </video>
                     </div>
@@ -135,36 +135,71 @@
     <section id="funciones" class="section">
         <div class="container">
             <div class="section-header">
-                <h2>De la reserva online a la boleta SII, en orden</h2>
-                <p>Un flujo pensado para el día a día de tu consulta privada, sin planillas paralelas.</p>
+                <h2>La misma nueva interfaz en iPhone y Web App</h2>
+                <p>Todo reorganizado en cinco pestañas simples: Inicio, Agenda, Pacientes, Finanzas y Mi consulta.</p>
+            </div>
+
+            <div class="ui-strip-grid" aria-label="Vistas reales de la nueva interfaz en iPhone y Web App">
+                <div class="ui-preview-card">
+                    <div class="ui-preview-head">
+                        <span class="ui-preview-tag">iPhone · Inicio</span>
+                    </div>
+                    <div class="ui-preview-media">
+                        <img src="/assets/showcase-inicio-ui.jpg" alt="Nueva pantalla Inicio de Sincronía en iPhone con Hola Camila, tres accesos rápidos, tarjeta Hoy, Pendientes y Este mes" loading="eager">
+                    </div>
+                    <h3>Inicio claro desde que entras</h3>
+                    <p>Tus tres acciones clave, sesiones de hoy, alertas pendientes y el balance de este mes en una vista calmada.</p>
+                </div>
+
+                <div class="ui-preview-card">
+                    <div class="ui-preview-head">
+                        <span class="ui-preview-tag">iPhone · Finanzas</span>
+                    </div>
+                    <div class="ui-preview-media">
+                        <img src="/assets/showcase-finanzas-ui.jpg" alt="Nueva pestaña Finanzas unificada con Por cobrar, Boletas y Estadísticas en Sincronía iOS" loading="eager">
+                    </div>
+                    <h3>Por cobrar, Boletas y Estadísticas</h3>
+                    <p>Agrupa saldos pendientes por paciente, confirma sesiones pasadas y revisa tus ingresos y boletas en un solo lugar.</p>
+                </div>
+
+                <div class="ui-preview-card">
+                    <div class="ui-preview-head">
+                        <span class="ui-preview-tag">Web App · Mac y PC</span>
+                    </div>
+                    <div class="ui-preview-media is-web">
+                        <img src="/assets/webapp-inicio-preview.png" alt="Nueva interfaz de Sincronía Web App con menú lateral Inicio, Agenda, Pacientes, Finanzas y Mi consulta" loading="eager">
+                    </div>
+                    <h3>Sincronizada en computador</h3>
+                    <p>Accede desde cualquier navegador con la misma arquitectura, modo oscuro y datos de pacientes en tiempo real.</p>
+                </div>
             </div>
 
             <div class="workflow-grid">
                 <div class="card workflow-card">
                     <div class="workflow-head">
                         <div class="card-icon" style="margin-bottom: 0;">🗓️</div>
-                        <span class="workflow-num">1 · Recibe reservas</span>
+                        <span class="workflow-num">1 · Agenda online</span>
                     </div>
-                    <h3>Recibe reservas</h3>
-                    <p>Comparte tu Sitio Personal de Reservas 24/7 según tus horarios y modalidades. Bloquea automáticamente topes con tus citas y Google Calendar.</p>
+                    <h3>Recibe reservas 24/7</h3>
+                    <p>Activa tu enlace desde Mi consulta › Agenda online según tus horarios y modalidades. Bloquea automáticamente topes con tu agenda y Google Calendar.</p>
                 </div>
 
                 <div class="card workflow-card">
                     <div class="workflow-head">
                         <div class="card-icon" style="margin-bottom: 0;">🩺</div>
-                        <span class="workflow-num">2 · Organiza tu agenda</span>
+                        <span class="workflow-num">2 · Agenda y Pacientes</span>
                     </div>
-                    <h3>Organiza tu agenda</h3>
-                    <p>Revisa tu calendario por día o mes, agrega bloqueos, envía recordatorios por WhatsApp o correo y mantén fichas de pacientes sin RUT duplicados.</p>
+                    <h3>Organiza sesiones y fichas</h3>
+                    <p>Alterna entre Mes y Día en segundos, registra bloqueos horarios, envía recordatorios por WhatsApp o correo y busca fichas sin distracciones.</p>
                 </div>
 
                 <div class="card workflow-card">
                     <div class="workflow-head">
                         <div class="card-icon" style="margin-bottom: 0;">🧾</div>
-                        <span class="workflow-num">3 · Cobros y SII</span>
+                        <span class="workflow-num">3 · Finanzas y SII</span>
                     </div>
-                    <h3>Registra cobros y emite boletas</h3>
-                    <p>Marca atenciones realizadas o inasistencias, controla pagos pendientes y emite Boletas de Honorarios (BHE) o Boletas SII enviando el PDF oficial.</p>
+                    <h3>Cobra y emite boletas SII</h3>
+                    <p>Confirma asistencias, cobra sesiones pendientes con un toque, revisa el borrador tributario y emite BHE o e-Boletas enviando el PDF oficial.</p>
                 </div>
             </div>
 

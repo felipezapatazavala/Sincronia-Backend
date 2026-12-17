@@ -589,7 +589,7 @@ async def process_due_review_invites(
 _DEFAULT_REEL_PATH = (Path(__file__).resolve().parent / "web" / "assets" / "reel-gestion-diaria.mp4").resolve()
 _DEFAULT_REEL_TITLE = "Así de simple es tu día a día en Sincronía"
 _DEFAULT_REEL_CAPTION = (
-    "Mira en 30 segundos cómo pasas de revisar tu agenda del día a marcar la sesión realizada y emitir la boleta SII."
+    "Mira en 15 segundos cómo confirmas asistencias en Inicio, cobras en un toque desde Finanzas y sigues tus Estadísticas."
 )
 _MAX_LANDING_REEL_BYTES = 45 * 1024 * 1024
 
