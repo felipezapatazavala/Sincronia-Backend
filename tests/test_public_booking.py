@@ -783,6 +783,26 @@ class TestPublicBooking(unittest.TestCase):
             )
             self.assertEqual(r_try_overlap.status_code, 409)
 
+            # Validar reglas libres (sin intervalos ni límites fijos restringidos)
+            r_custom_rules = self.client.put(
+                "/api/v1/web/booking/settings",
+                headers=headers,
+                json={
+                    "slotStepMinutes": 7,
+                    "bufferMinutes": 45,
+                    "minNoticeHours": 5,
+                    "maxAdvanceDays": 240,
+                    "cancelNoticeHours": 18,
+                },
+            )
+            self.assertEqual(r_custom_rules.status_code, 200, r_custom_rules.text)
+            rules_json = r_custom_rules.json()
+            self.assertEqual(rules_json["slotStepMinutes"], 7)
+            self.assertEqual(rules_json["bufferMinutes"], 45)
+            self.assertEqual(rules_json["minNoticeHours"], 5)
+            self.assertEqual(rules_json["maxAdvanceDays"], 240)
+            self.assertEqual(rules_json["cancelNoticeHours"], 18)
+
             # Limpiar cuenta borra reseñas e invitaciones sin dejar rastros
             self.assertEqual(self.client.delete("/api/v1/web/account", headers=headers).status_code, 200)
 

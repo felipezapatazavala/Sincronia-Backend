@@ -467,12 +467,13 @@ async def enviar_consulta_soporte(
     client: Optional[httpx.AsyncClient] = None,
 ) -> tuple[bool, str]:
     """Envía una consulta del formulario web de soporte sin exponer correos en el frontend."""
-    dest_soporte = (
-        _sanitizar_linea(os.getenv("SOPORTE_EMAIL", ""))
-        or _sanitizar_linea(os.getenv("RESEND_REPLY_TO", ""))
-    )
-    if not dest_soporte:
-        return False, "Destino de soporte no configurado (SOPORTE_EMAIL)."
+    raw_soporte = _sanitizar_linea(os.getenv("SOPORTE_EMAIL", ""))
+    if raw_soporte.lower() == "soporte@appsincronia.cl":
+        raw_soporte = ""
+    raw_reply = _sanitizar_linea(os.getenv("RESEND_REPLY_TO", ""))
+    if raw_reply.lower() == "soporte@appsincronia.cl":
+        raw_reply = ""
+    dest_soporte = raw_soporte or raw_reply or "sincroniaboletas@gmail.com"
 
     nombre_limpio = _sanitizar_linea(nombre) or "Usuario Sincronía"
     correo_limpio = _sanitizar_linea(correo_usuario)

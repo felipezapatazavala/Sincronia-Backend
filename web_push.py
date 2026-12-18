@@ -111,7 +111,7 @@ def build_vapid_authorization(
     sub_val = (
         (subject or "").strip()
         or os.getenv("WEB_PUSH_VAPID_SUBJECT", "").strip()
-        or "mailto:soporte@appsincronia.cl"
+        or "mailto:sincroniaboletas@gmail.com"
     )
     now = int(now_ts if now_ts is not None else time.time())
     header_b64 = b64u_encode(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode("utf-8"))

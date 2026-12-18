@@ -1125,14 +1125,47 @@ class TestEmailService(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&lt;script&gt;", payload["html"])
         self.assertIn("Segunda línea", payload["text"])
 
-        with patch.dict(os.environ, {"SOPORTE_EMAIL": "", "RESEND_REPLY_TO": ""}):
-            ok_missing, _ = await enviar_consulta_soporte(
-                nombre="Camila Rojas",
-                correo_usuario="camila@consulta.cl",
-                motivo="Otro",
-                mensaje="Necesito ayuda con mi cuenta.",
-            )
-        self.assertFalse(ok_missing)
+        captured.clear()
+        with patch.dict(
+            os.environ,
+            {
+                "GMAIL_APPS_SCRIPT_URL": "https://script.google.com/macros/s/demo/exec",
+                "GMAIL_APPS_SCRIPT_SECRET": "sec_soporte",
+                "SOPORTE_EMAIL": "",
+                "RESEND_REPLY_TO": "",
+            },
+        ):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                ok_default, _ = await enviar_consulta_soporte(
+                    nombre="Camila Rojas",
+                    correo_usuario="camila@consulta.cl",
+                    motivo="Otro",
+                    mensaje="Necesito ayuda con mi cuenta.",
+                    client=client,
+                )
+        self.assertTrue(ok_default)
+        self.assertEqual(captured[0]["to"], "sincroniaboletas@gmail.com")
+
+        # Si SOPORTE_EMAIL apunta al correo inexistente anterior, redirige a sincroniaboletas@gmail.com
+        captured.clear()
+        with patch.dict(
+            os.environ,
+            {
+                "GMAIL_APPS_SCRIPT_URL": "https://script.google.com/macros/s/demo/exec",
+                "GMAIL_APPS_SCRIPT_SECRET": "sec_soporte",
+                "SOPORTE_EMAIL": "soporte@appsincronia.cl",
+            },
+        ):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                ok_redir, _ = await enviar_consulta_soporte(
+                    nombre="Camila Rojas",
+                    correo_usuario="camila@consulta.cl",
+                    motivo="Otro",
+                    mensaje="Necesito ayuda con mi cuenta.",
+                    client=client,
+                )
+        self.assertTrue(ok_redir)
+        self.assertEqual(captured[0]["to"], "sincroniaboletas@gmail.com")
 
 
 class TestSiiAutomatorPlaywright(unittest.IsolatedAsyncioTestCase):
@@ -2284,17 +2317,20 @@ class TestSecurityMultiUserAndRateLimit(unittest.TestCase):
                 self.assertFalse(reset.json()["reel"]["hasCustomReel"])
 
     def test_formulario_soporte_publico_rate_limit_y_honeypot(self):
-        with patch.dict(
-            os.environ,
-            {
-                "SOPORTE_EMAIL": "",
-                "RESEND_REPLY_TO": "",
-                "RATE_LIMIT_SOPORTE_PER_10MIN": "2",
-            },
+        with (
+            patch("main.enviar_consulta_soporte", AsyncMock(return_value=(False, "Error transitorio"))),
+            patch.dict(
+                os.environ,
+                {
+                    "SOPORTE_EMAIL": "",
+                    "RESEND_REPLY_TO": "",
+                    "RATE_LIMIT_SOPORTE_PER_10MIN": "2",
+                },
+            ),
         ):
-            r_health_off = self.client.get("/health")
-            self.assertEqual(r_health_off.status_code, 200)
-            self.assertFalse(r_health_off.json()["soporte_configured"])
+            r_health_on = self.client.get("/health")
+            self.assertEqual(r_health_on.status_code, 200)
+            self.assertTrue(r_health_on.json()["soporte_configured"])
 
             r_503 = self.client.post(
                 "/api/soporte",

@@ -321,10 +321,10 @@ def sanitize_booking_settings_payload(
         "modalities": modalities,
         "services": services,
         "weeklySchedule": schedule,
-        "bufferMinutes": _clamp_int("bufferMinutes", 10, 0, 60),
-        "slotStepMinutes": _clamp_int("slotStepMinutes", 30, 15, 120),
+        "bufferMinutes": _clamp_int("bufferMinutes", 10, 0, 120),
+        "slotStepMinutes": _clamp_int("slotStepMinutes", 30, 1, 180),
         "minNoticeHours": _clamp_int("minNoticeHours", 2, 0, 168),
-        "maxAdvanceDays": _clamp_int("maxAdvanceDays", 30, 1, 120),
+        "maxAdvanceDays": _clamp_int("maxAdvanceDays", 30, 1, 365),
         "cancelNoticeHours": _clamp_int("cancelNoticeHours", 24, -1, 168),
         "requireRut": bool(payload.get("requireRut", base.get("requireRut", True))),
         "showPrices": bool(payload.get("showPrices", base.get("showPrices", True))),
@@ -466,8 +466,8 @@ def compute_available_slots(
         tz = ZoneInfo(DEFAULT_TIMEZONE)
 
     service, final_modality = resolve_service_for_booking(settings, service_id, modality)
-    dur_minutes = max(15, int(service.get("duracion") or 50))
-    step_minutes = max(15, int(settings.get("slotStepMinutes") or 30))
+    dur_minutes = max(1, int(service.get("duracion") or 50))
+    step_minutes = max(1, int(settings.get("slotStepMinutes") or 30))
     buffer_minutes = max(0, int(settings.get("bufferMinutes") or 0))
     min_notice_hours = max(0, int(settings.get("minNoticeHours") or 0))
     max_advance_days = max(1, int(settings.get("maxAdvanceDays") or 30))

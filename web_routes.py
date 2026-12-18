@@ -486,10 +486,10 @@ class BookingSettingsUpdateRequest(BaseModel):
     modalities: Optional[list[str]] = None
     services: Optional[list[dict[str, Any]]] = None
     weeklySchedule: Optional[dict[str, Any]] = None
-    bufferMinutes: Optional[int] = Field(default=None, ge=0, le=60)
-    slotStepMinutes: Optional[int] = Field(default=None, ge=15, le=120)
+    bufferMinutes: Optional[int] = Field(default=None, ge=0, le=120)
+    slotStepMinutes: Optional[int] = Field(default=None, ge=1, le=180)
     minNoticeHours: Optional[int] = Field(default=None, ge=0, le=168)
-    maxAdvanceDays: Optional[int] = Field(default=None, ge=1, le=120)
+    maxAdvanceDays: Optional[int] = Field(default=None, ge=1, le=365)
     cancelNoticeHours: Optional[int] = Field(default=None, ge=-1, le=168)
     requireRut: Optional[bool] = None
     showPrices: Optional[bool] = None

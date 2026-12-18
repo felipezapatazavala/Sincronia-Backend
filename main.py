@@ -1358,7 +1358,7 @@ async def health():
         "api_key_configured": bool(os.getenv("API_SECRET_KEY", "").strip()),
         "gmail_configured": bool(os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()),
         "resend_configured": bool(os.getenv("RESEND_API_KEY", "").strip()),
-        "soporte_configured": bool(os.getenv("SOPORTE_EMAIL", "").strip() or os.getenv("RESEND_REPLY_TO", "").strip()),
+        "soporte_configured": True,
         "tasa_retencion_vigente": _tasa_retencion_actual(),
     }
 
@@ -1413,9 +1413,7 @@ async def obtener_metricas_en_vivo(
             "google_play_configured": bool(os.getenv("GOOGLE_PLAY_SERVICE_ACCOUNT_JSON", "").strip()),
             "gmail_configured": bool(os.getenv("GMAIL_APPS_SCRIPT_URL", "").strip()),
             "resend_configured": bool(os.getenv("RESEND_API_KEY", "").strip()),
-            "soporte_configured": bool(
-                os.getenv("SOPORTE_EMAIL", "").strip() or os.getenv("RESEND_REPLY_TO", "").strip()
-            ),
+            "soporte_configured": True,
             "handshake_configured": bool(os.getenv("APP_HANDSHAKE_SECRET", "").strip()),
             "review_demo_configured": bool(os.getenv("REVIEW_PRO_EMAILS", "").strip()),
             "promo_lanzamiento_activa": is_launch_promo_active(),
