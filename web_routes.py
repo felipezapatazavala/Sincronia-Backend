@@ -366,7 +366,7 @@ class AppointmentBulkCreateRequest(BaseModel):
     pacienteID: str = Field(min_length=4, max_length=64)
     nombrePaciente: str = Field(min_length=1, max_length=200)
     dates: list[str] = Field(min_length=1, max_length=52)
-    duracion: int = Field(default=60, ge=15, le=480)
+    duracion: int = Field(default=60, ge=1, le=480)
     modalidad: Literal["Presencial", "Online"] = "Presencial"
     estado: Literal["Agendada", "Realizada", "Cancelada", "Inasistencia"] = "Agendada"
     cobrarInasistencia: bool = False
@@ -430,7 +430,7 @@ class AppointmentPayload(BaseModel):
     pacienteID: str = Field(min_length=4, max_length=64)
     nombrePaciente: str = Field(min_length=1, max_length=200)
     fecha: str
-    duracion: int = Field(default=60, ge=15, le=480)
+    duracion: int = Field(default=60, ge=1, le=480)
     modalidad: Literal["Presencial", "Online"] = "Presencial"
     estado: Literal["Agendada", "Realizada", "Cancelada", "Inasistencia"] = "Agendada"
     cobrarInasistencia: bool = False
@@ -2451,7 +2451,7 @@ def build_web_router(
 
         def _appointments_sheet() -> tuple[str, list[str], list[list[Any]]]:
             pay_by_cita = {str(pay.get("citaID")): pay for pay in payments if pay.get("citaID")}
-            headers = ["Fecha", "Hora", "Paciente", "Duración", "Modalidad", "Estado", "Pagado", "Folio SII", "Notas"]
+            headers = ["Fecha", "Hora", "Paciente", "Duración", "Modalidad", "Estado", "Pagado", "Folio SII"]
             rows = []
             for c in sorted(appointments, key=lambda x: str(x.get("fecha") or ""), reverse=True):
                 raw_f = str(c.get("fecha") or "")
@@ -2466,7 +2466,6 @@ def build_web_router(
                         c.get("estado", "Agendada"),
                         "Sí" if pay else "Pendiente",
                         pay.get("folioBoleta") or "" if pay else "",
-                        c.get("notas", ""),
                     ]
                 )
             return ("Agenda y Citas", headers, rows)

@@ -277,7 +277,6 @@ def build_appointments_csv_bytes(appointments: list[dict[str, Any]], payments: l
         "Boleta SII",
         "Folio BHE",
         "Enlace Reunión",
-        "Notas",
         "ID",
     ]
     rows: list[list[Any]] = []
@@ -297,7 +296,6 @@ def build_appointments_csv_bytes(appointments: list[dict[str, Any]], payments: l
                 "Emitida" if (pay and pay.get("boletaEmitida")) else "No",
                 pay.get("folioBoleta") or "" if pay else "",
                 c.get("linkReunion", ""),
-                c.get("notas", ""),
                 c.get("id", ""),
             ]
         )

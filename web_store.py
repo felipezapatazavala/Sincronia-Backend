@@ -2299,7 +2299,7 @@ class WebStore:
             if (excl_a and aid == excl_a) or a["estado"] == "Cancelada":
                 continue
             a_start = parse_iso_timestamp(a["fecha"])
-            a_end = a_start + max(15, int(a["duracion"])) * 60
+            a_end = a_start + max(1, int(a["duracion"])) * 60
             if inicio_ts < (a_end + buf_sec) and (a_start - buf_sec) < fin_ts:
                 return f"Se superpone con la sesión de {a['nombre_paciente']}."
 
@@ -2390,7 +2390,7 @@ class WebStore:
                 str(data.get("pacienteID") or (existing["paciente_id"] if existing else "")).upper(),
                 str(data.get("nombrePaciente") or (existing["nombre_paciente"] if existing else "")).strip(),
                 fecha,
-                max(15, int(data.get("duracion", 60))),
+                max(1, int(data.get("duracion", 60))),
                 modalidad,
                 estado,
                 cobrar_inasist,
@@ -5043,7 +5043,7 @@ class WebStore:
             }
 
         appt_start = parse_iso_timestamp(appt["fecha"])
-        appt_end = appt_start + max(15, int(appt.get("duracion") or 50)) * 60.0
+        appt_end = appt_start + max(1, int(appt.get("duracion") or 50)) * 60.0
         if appt["estado"] == "Realizada" or now >= appt_end:
             return {
                 "reviewsEnabled": reviews_enabled,
@@ -5447,7 +5447,7 @@ class WebStore:
                     continue
 
                 appt_start = parse_iso_timestamp(row["a_fecha"])
-                dur_min = max(15, int(row.get("a_duracion") or 50))
+                dur_min = max(1, int(row.get("a_duracion") or 50))
                 appt_end = appt_start + dur_min * 60.0
                 delay_h = max(1, min(72, int(row.get("s_delay_hours") if row.get("s_delay_hours") is not None else 2)))
                 if (appt_end + delay_h * 3600.0) > now:

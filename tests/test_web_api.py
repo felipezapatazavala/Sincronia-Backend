@@ -2750,6 +2750,48 @@ class TestWebAndAndroidApi(unittest.TestCase):
                 self.assertEqual(r_unsub.status_code, 200)
                 self.assertIn("desactivados", r_unsub.text.lower())
 
+    def test_duracion_libre_1_a_90_y_repeticion_semanal_sin_notas(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            reg = self._register("duracion90@consulta.cl", "Ps. Duración")
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+            pac = self.client.post(
+                "/api/v1/web/patients",
+                headers=headers,
+                json={"nombre": "Paciente Breve", "rut": "16420315-8", "valorSesion": 35000},
+            ).json()
+
+            # Acepta duraciones entre 1 y 90 minutos sin clamplear a 15 min
+            r_7min = self.client.post(
+                "/api/v1/web/appointments",
+                headers=headers,
+                json={
+                    "pacienteID": pac["id"],
+                    "nombrePaciente": pac["nombre"],
+                    "fecha": "2026-12-20T09:00:00Z",
+                    "duracion": 7,
+                    "modalidad": "Presencial",
+                },
+            )
+            self.assertEqual(r_7min.status_code, 200, r_7min.text)
+            self.assertEqual(r_7min.json()["duracion"], 7)
+
+            # 09:08 no colisiona con una sesión de 7 minutos que terminó a las 09:07
+            r_bulk = self.client.post(
+                "/api/v1/web/appointments/bulk",
+                headers=headers,
+                json={
+                    "pacienteID": pac["id"],
+                    "nombrePaciente": pac["nombre"],
+                    "dates": ["2026-12-20T09:08:00Z", "2026-12-27T09:08:00Z"],
+                    "duracion": 12,
+                    "modalidad": "Online",
+                },
+            )
+            self.assertEqual(r_bulk.status_code, 200, r_bulk.text)
+            self.assertEqual(r_bulk.json()["createdCount"], 2)
+            self.assertEqual(r_bulk.json()["created"][0]["duracion"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()

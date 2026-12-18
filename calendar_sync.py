@@ -187,8 +187,6 @@ def format_calendar_event_details(
             desc_lines.append(f"Enlace videollamada: {link}")
         elif not is_online and direccion:
             desc_lines.append(f"Dirección: {direccion}")
-        if notas:
-            desc_lines.append(f"Notas: {notas}")
         if prof_name:
             desc_lines.append(f"Profesional: {prof_name}")
         desc_lines.append("Sincronizado desde Sincronía Agenda Clínica")
@@ -260,7 +258,7 @@ def _appointment_to_ics_vevent(
     dtstamp: str,
 ) -> list[str]:
     start_ts = parse_iso_timestamp(cita.get("fecha"))
-    dur_min = max(15, int(cita.get("duracion") or 60))
+    dur_min = max(1, int(cita.get("duracion") or 60))
     end_ts = start_ts + dur_min * 60
     details = format_calendar_event_details("appointment", cita, privacy_mode, prof)
     uid = f"cita-{str(cita['id']).upper()}@appsincronia.cl"
@@ -592,7 +590,7 @@ def _compute_entity_sync_hash(
         payload = {
             "cal": calendar_id,
             "start": normalize_iso(item.get("fecha")),
-            "dur": max(15, int(item.get("duracion") or 60)),
+            "dur": max(1, int(item.get("duracion") or 60)),
             **details,
         }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -612,7 +610,7 @@ def _build_google_event_body(
         dur_min = max(15, int(item.get("duracionMinutos") or 60))
     else:
         start_ts = parse_iso_timestamp(item.get("fecha"))
-        dur_min = max(15, int(item.get("duracion") or 60))
+        dur_min = max(1, int(item.get("duracion") or 60))
     start_iso = datetime.fromtimestamp(start_ts, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     end_iso = datetime.fromtimestamp(start_ts + dur_min * 60, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     body: dict[str, Any] = {
